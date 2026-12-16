@@ -14,6 +14,10 @@ pub struct Record {
     pub name: String,
     pub workspace: PathBuf,
     pub template: String,
+    /// What the template resolved to when the sandbox was made (an image
+    /// manifest digest). Empty for records from before templates were images.
+    #[serde(default)]
+    pub image: String,
     pub cpus: u32,
     pub memory_mib: u64,
     pub created_at_unix: i64,
@@ -147,6 +151,7 @@ mod tests {
             name: name.into(),
             workspace: "/w".into(),
             template: "base".into(),
+            image: String::new(),
             cpus: 2,
             memory_mib: 2048,
             created_at_unix: 0,

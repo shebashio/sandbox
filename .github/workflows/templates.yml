@@ -1,0 +1,134 @@
+name: templates
+
+# Builds the sandbox templates in templates/<name>/ with apko from the
+# committed lockfile and scans them with Trivy. On main, publishes each to
+# ghcr.io/shebashio/sandbox/<name>, signs it with cosign (keyless), attests
+# provenance and per-arch SBOMs with actions/attest, verifies all three, and
+# only then tags it `latest`. sbxd's built-in trust rule names this workflow
+# file on main as the signer, so renaming it breaks verification.
+#
+# Provenance is SLSA Build Level 2: the build does not run in an isolated
+# reusable workflow (standard sec-provenance §3).
+
+on:
+  pull_request:
+    paths:
+      - templates/**
+      - scripts/template.sh
+      - .github/workflows/templates.yml
+  push:
+    branches: [main]
+    paths:
+      - templates/**
+      - scripts/template.sh
+      - .github/workflows/templates.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: templates-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TEMPLATE: base
+  IMAGE: ghcr.io/shebashio/sandbox/base
+
+jobs:
+  scan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/template.sh scan "$TEMPLATE"
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to ghcr.io
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan and push (pushed images must be the scanned ones)
+        id: push
+        run: |
+          scripts/template.sh publish "$TEMPLATE" "sha-$GITHUB_SHA" | tee publish.out
+          grep -E '^[a-z0-9_]+=sha256:[0-9a-f]{64}$' publish.out >>"$GITHUB_OUTPUT"
+
+      - name: Sign
+        run: scripts/template.sh sign "$TEMPLATE" "$DIGEST"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+
+      - name: Attest provenance
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SBOM (aarch64)
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.aarch64_digest }}
+          sbom-path: target/templates/${{ env.TEMPLATE }}-sbom/sbom-aarch64.spdx.json
+          push-to-registry: true
+
+      - name: Attest SBOM (x86_64)
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.x86_64_digest }}
+          sbom-path: target/templates/${{ env.TEMPLATE }}-sbom/sbom-x86_64.spdx.json
+          push-to-registry: true
+
+      - name: Verify attestations
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" --owner shebashio \
+            --signer-workflow shebashio/sandbox/.github/workflows/templates.yml
+          for d in "$ARM64" "$AMD64"; do
+            gh attestation verify "oci://$IMAGE@$d" --owner shebashio \
+              --predicate-type https://spdx.dev/Document/v2.3 \
+              --signer-workflow shebashio/sandbox/.github/workflows/templates.yml
+          done
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          ARM64: ${{ steps.push.outputs.aarch64_digest }}
+          AMD64: ${{ steps.push.outputs.x86_64_digest }}
+
+      # The same Rust verifier sbxd runs, anonymously, as sbxd pulls. It fails
+      # while the package is private: sbxd could not pull it either.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Verify signature as sbxd does
+        run: |
+          cargo run --locked --quiet -p sbx-image --example verify -- \
+            "$IMAGE" "$DIGEST" | tee verify.out
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+
+      - name: Promote to latest
+        run: scripts/template.sh promote "$TEMPLATE" "$DIGEST"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+
+      - name: Keep verification evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.TEMPLATE }}-evidence
+          path: |
+            publish.out
+            verify.out
+            target/templates/${{ env.TEMPLATE }}-sbom/

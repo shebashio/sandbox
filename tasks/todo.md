@@ -19,10 +19,31 @@ Each milestone ends in something runnable and tested. Tracked in digin project L
 - [ ] Register the self-hosted Apple Silicon runner (label `sbx-vm`) and set repo variable `SBX_VM_RUNNER` so CI runs the smoke job
 
 ## M2 — Templates · LAB-6
-- [ ] Pull OCI image → ext4 disk built in a builder VM, cached by digest; APFS clonefile per sandbox
-- [ ] State disk for `$HOME` and `/var/lib/docker`
-- [ ] Guest kernel config + build (arm64), `base` template built with apko from Wolfi
-- [ ] Cosign verify templates before use
+Templates are OCI images. `sbxd` pulls them, flattens the layers on the host in pure Rust
+(never unpacking onto the host filesystem), injects `sbx-init`, and turns the result into an
+ext4 disk inside a short-lived builder VM (keeps `mkfs.ext4` off the host). Disks are cached by
+(manifest digest, sbx-init digest); each sandbox gets an APFS clone.
+
+Slice 1 — pull and flatten (`sbx-image`)
+- [x] Reference parsing; anonymous pull for linux/arm64; blobs stored by digest and verified while written
+- [x] Size limits (layers, total bytes); gzip and uncompressed layers, clear error on others
+- [x] Flatten layers into one tar with OCI whiteouts (`.wh.`, opaque dirs), path normalisation, `..` rejected
+- [x] Inject `/.sbx/sbx-init`; drop entries under a symlink; clear owner names; unit tests for whiteouts, opaque dirs, dir/file replacement, hardlinks, traversal
+
+Slice 2 — convert in a builder VM and boot from it
+- [x] `VmSpec` extra disks (read-only flag) in `driver-vz` and the fake driver
+- [x] Builder disk (`builder.img`: wolfi-base + e2fsprogs + sbx-init) replaces `root.img` in guest assets
+- [x] `sbxd` template cache: per-key lock, builder VM runs `mkfs.ext4`, `sbx-init mount`, busybox `tar -x`, `e2fsck` from the flat tar disk; atomic rename
+- [x] `sbx run <template>` takes a built-in name (`base`) or an OCI reference; resolved digest recorded
+- [x] Smoke test boots `base` from the converted wolfi-base disk
+
+Slice 3 — state disk
+- [x] Per-sandbox state disk (64 GiB sparse) cloned from a cached empty ext4; `sbx-init` mounts it for `/root` (seeded from the image) and `/var/lib/docker`; boot stops if it cannot mount
+
+Slice 4 — verify and publish
+- [x] Cosign (keyless) verification of templates before conversion: trust policy (built-in Chainguard rule + `trust.json`), digest-bound, refused before network when uncovered; live tests (`--ignored`) and smoke
+- [x] `base` template built with apko from Wolfi (lockfile-pinned), Trivy gate, SBOM, cosign signed, provenance + SBOM attested, verified before `latest`: `templates/base`, `scripts/template.sh`, `templates.yml`; built-in trust rule for `ghcr.io/shebashio/sandbox/`
+- [ ] First publish to `ghcr.io/shebashio/sandbox/base` (needs `main` and the package made public), then pin the built-in `base` to its digest and point the smoke test at it
 
 ## M3 — Workspace · LAB-7
 - [ ] virtio-fs mount at the same absolute path; uid/gid mapping

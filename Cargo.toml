@@ -7,6 +7,7 @@ members = [
   "crates/sbx-driver",
   "crates/driver-vz",
   "crates/sbx-init",
+  "crates/sbx-image",
 ]
 
 [workspace.package]
@@ -19,6 +20,8 @@ publish = false
 [workspace.dependencies]
 # Versions vetted with Sonatype on 2026-12-15 (all policy-compliant).
 anyhow = "1.0.105"
+flate2 = "1.1.11"
+oci-client = { version = "0.18.0", default-features = false, features = ["rustls-tls"] }
 async-trait = "0.1.92"
 block2 = "0.6.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -34,6 +37,8 @@ objc2-foundation = "0.3.2"
 objc2-virtualization = "0.3.2"
 prost = "0.14.6"
 protox = "0.10.0"
+tar = { version = "0.4.47", default-features = false }
+sigstore = { version = "0.15.1", default-features = false, features = ["cosign", "rustls-tls", "sigstore-trust-root"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -51,6 +56,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 
 sbx-proto = { path = "crates/sbx-proto" }
 sbx-driver = { path = "crates/sbx-driver" }
+sbx-image = { path = "crates/sbx-image" }
 driver-vz = { path = "crates/driver-vz" }
 
 [workspace.lints.rust]

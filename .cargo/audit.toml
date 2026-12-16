@@ -1,0 +1,5 @@
+# Mirrors the advisory exceptions in deny.toml (see the reasons there).
+[advisories]
+ignore = [
+  "RUSTSEC-2023-0071", # rsa via sigstore -> openidconnect; no private-key RSA operations in sbxd
+]

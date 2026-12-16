@@ -7,7 +7,7 @@ BIN := target/$(PROFILE)
 SBX_HOME ?= $(HOME)/Library/Application Support/sbx
 ENTITLEMENTS := crates/sbxd/sbxd.entitlements
 
-.PHONY: help build sbx sbxd guest guest-install test lint deny smoke clean-guest
+.PHONY: help build sbx sbxd guest guest-install test lint deny smoke clean-guest template-lock template-scan
 
 help: ## Show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -26,9 +26,9 @@ sbxd: ## Build sbxd and sign it with the virtualization entitlement (ad hoc)
 guest: ## Build the guest kernel and root disk (Docker) into target/guest
 	guest/build.sh
 
-guest-install: ## Copy the guest kernel and root disk into $SBX_HOME/guest
+guest-install: ## Copy the guest kernel, builder disk and init into $SBX_HOME/guest
 	install -d -m 700 "$(SBX_HOME)" "$(SBX_HOME)/guest"
-	install -m 600 target/guest/Image target/guest/root.img "$(SBX_HOME)/guest/"
+	install -m 600 target/guest/Image target/guest/builder.img target/guest/sbx-init "$(SBX_HOME)/guest/"
 	@echo "installed guest into $(SBX_HOME)/guest"
 
 test: ## Unit and integration tests (no VM)
@@ -45,6 +45,14 @@ deny: ## Licences, advisories, sources
 
 smoke: build ## Boot a real VM and run commands in it (needs `make guest`)
 	scripts/vm-smoke.sh
+
+TEMPLATE ?= base
+
+template-lock: ## Re-pin a template to the newest Wolfi packages (TEMPLATE=base)
+	scripts/template.sh lock $(TEMPLATE)
+
+template-scan: ## Build a template from its lockfile and Trivy-scan it (TEMPLATE=base)
+	scripts/template.sh scan $(TEMPLATE)
 
 clean-guest: ## Remove built guest assets
 	rm -rf target/guest
