@@ -24,6 +24,9 @@ pub struct Record {
     /// Extra workspaces, fixed at creation. Empty for older records.
     #[serde(default)]
     pub mounts: Vec<Mount>,
+    /// The workspace is cloned into the sandbox, not mounted (`--clone`).
+    #[serde(default)]
+    pub git_clone: bool,
 }
 
 /// An extra workspace: a host directory and where the guest sees it.
@@ -171,6 +174,7 @@ mod tests {
                 target: "/opt/data".into(),
                 read_only: true,
             }],
+            git_clone: false,
         }
     }
 

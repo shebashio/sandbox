@@ -10,9 +10,9 @@ Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 > real Virtualization.framework microVM on Apple Silicon with exec/shell over
 > vsock, templates pulled from OCI registries and turned into disks in a
 > builder VM after their cosign signature is verified, a per-sandbox state
-> disk, and workspaces shared live at their host paths with commands running as
-> an unprivileged `agent` user. No `--clone`, network or credentials yet
-> (M3–M5).
+> disk, workspaces shared live at their host paths (or cloned with `--clone`)
+> with commands running as an unprivileged `agent` user. No network or
+> credentials yet (M4–M5).
 
 ## Layout
 
@@ -180,6 +180,20 @@ run as `agent` (passwordless sudo, home `/home/agent` on the state disk) with
 your uid/gid, so files it writes are yours; `-u root` runs as root, `-w DIR`
 picks the working directory. Extra mounts are fixed when the sandbox is created:
 `sbx rm` it to change them. See [design §6](docs/design.md#6-workspace).
+
+`--clone` gives the agent its own copy instead of your live folder (git
+repositories only, as in Docker Sandboxes). Your repository is shared
+read-only at `/run/sandbox/source`, cloned once onto the sandbox's state disk
+and mounted at the same path; uncommitted files stay on the host. `sbx run`
+adds a remote `sandbox-<name>` to your repository, and `git fetch
+sandbox-<name>` brings the agent's commits back through `git-remote-sbx`, which
+is built next to `sbx` and must be on your `PATH`. Fetch only: pushing into a
+sandbox is refused. `sbx rm` removes the remote.
+
+```bash
+target/debug/sbx run --clone base ~/code/myproject
+PATH="$PWD/target/debug:$PATH" git -C ~/code/myproject fetch sandbox-myproject-base
+```
 
 ### Why `sbxd` must be signed
 

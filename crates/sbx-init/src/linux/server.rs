@@ -146,7 +146,7 @@ impl Guest for GuestSvc {
     ) -> Result<Response<PrepareWorkspacesResponse>, Status> {
         let req = req.into_inner();
         // Mounting and rewriting /etc are blocking filesystem work.
-        tokio::task::spawn_blocking(move || workspace::prepare(req.uid, req.gid, &req.mounts))
+        tokio::task::spawn_blocking(move || workspace::prepare(&req))
             .await
             .map_err(|e| Status::internal(format!("prepare task failed: {e}")))?
             .map_err(Status::failed_precondition)?;

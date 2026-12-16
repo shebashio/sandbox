@@ -198,7 +198,7 @@ Modelled on Docker Sandboxes. Two modes:
 | Mode | Backend | How |
 |---|---|---|
 | direct mount (default) | vz, kvm | virtio-fs share of each workspace, mounted at the **same absolute path** in the guest. Live, two-way. |
-| `--clone` (M3 slice 2) | any | Git repos only. The host repo is shared read-only at `/run/sandbox/source`; the agent works on a clone in the guest; the host gets a `sandbox-<name>` remote to fetch its branches. |
+| `--clone` | any | Git repos only. The host repo is shared read-only at `/run/sandbox/source`; the agent works on a clone in the guest; the host gets a `sandbox-<name>` remote to fetch its branches. |
 
 **As built (direct mount).** `sbx run TEMPLATE [PATH...]`: the first path is
 the primary workspace (default: the current folder), mounted read-write at its
@@ -225,6 +225,19 @@ with `:ro`. The CLI canonicalizes host paths; sbxd validates them again.
   nor in, at or above system paths (`/bin`, `/etc`, `/usr`, `/proc`, `/home/agent`,
   `/.sbx`, `/var/lib/docker`, …), so a mount cannot shadow the guest's own
   files.
+- **As built (`--clone`).** The primary must be a repository's main checkout
+  (`.git` a directory; worktrees and submodules are refused). Its share
+  (`ws0`) is read-only at the VZ level. `PrepareWorkspaces` carries
+  `git_clone`: sbx-init mounts `ws0` at `/run/sandbox/source`, runs `git
+  clone` as the agent into `/.sbx/state/workspace` (via a scratch directory
+  and a rename, so an interrupted clone is redone), and bind-mounts it at the
+  workspace's path. The clone's `origin` is the read-only source, so `git
+  fetch origin` picks up new host commits. On the host, the CLI adds remote
+  `sandbox-<name>` = `sbx::<name>`; git runs `git-remote-sbx`, which offers
+  only `connect`, and on `connect git-upload-pack` pipes stdin/stdout to `git
+  upload-pack <workspace>` run as the agent over the exec stream (starting the
+  sandbox if needed). `connect git-receive-pack` is refused. `sbx rm` removes
+  the remote only if it still points at the sandbox.
 - **Fixed at creation.** Mounts are part of the sandbox record. `sbx run`
   with no extras resumes it with its own; a different set is refused with a
   hint to `sbx rm` it.
@@ -293,6 +306,7 @@ pulls go through the same egress policy. No host Docker socket is ever exposed.
 ```text
 sbx run claude [path...]        create-or-resume sandbox for path + agent, attach
                                 extra paths: PATH[:TARGET][:ro]
+sbx run --clone claude [path]   work on a clone; `git fetch sandbox-<name>`
 sbx run --template ./tpl codex  run with a custom template
 sbx ls                          list sandboxes (state, template, uptime, cpu/mem)
 sbx exec [-u U] [-w D] <sbx> -- <cmd>  run a command (as agent; -u root)

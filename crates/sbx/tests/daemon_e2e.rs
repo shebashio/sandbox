@@ -340,6 +340,64 @@ async fn workspaces_reach_the_vm_and_the_guest() {
 }
 
 #[tokio::test]
+async fn clone_shares_the_repository_read_only() {
+    let mut h = harness().await;
+    let plain = h.create_req();
+    let req = CreateRequest {
+        git_clone: true,
+        ..plain.clone()
+    };
+    let c = &mut h.client.sandboxes;
+
+    // --clone needs a repository's main checkout.
+    let err = c.create(req.clone()).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(
+        err.message().contains("not a git repository"),
+        "{}",
+        err.message()
+    );
+
+    std::fs::create_dir(h.workspace.path().join(".git")).unwrap();
+    let s = c.create(req.clone()).await.unwrap().into_inner();
+    assert!(s.git_clone);
+    let spec = h.driver.spec(&s.id).unwrap();
+    assert!(
+        spec.shares[0].read_only,
+        "the host repository must be read-only"
+    );
+
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    let prepared = h.driver.prepared(&s.id).unwrap();
+    assert!(prepared.git_clone);
+    assert_eq!(prepared.mounts[0].target, s.workspace);
+    assert!(prepared.mounts[0].read_only);
+
+    // Leaving --clone out resumes it as a clone.
+    let again = c.create(plain.clone()).await.unwrap().into_inner();
+    assert_eq!((again.id.as_str(), again.git_clone), (s.id.as_str(), true));
+
+    // Asking for --clone on a sandbox that mounts its workspace is refused.
+    c.remove(RemoveRequest {
+        sandbox: s.id.clone(),
+        force: true,
+    })
+    .await
+    .unwrap();
+    let mounted = c.create(plain).await.unwrap().into_inner();
+    assert!(!mounted.git_clone);
+    let err = c.create(req).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("--clone"), "{}", err.message());
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn rejects_bad_mounts() {
     let mut h = harness().await;
     let extra = tempfile::tempdir().unwrap();

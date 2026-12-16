@@ -15,7 +15,7 @@ use tracing::info;
 use super::system::cmdline_value;
 use crate::tree;
 
-const STATE_MOUNT: &str = "/.sbx/state";
+pub(crate) const STATE_MOUNT: &str = "/.sbx/state";
 
 /// Paths kept on the state disk: (directory on the disk, path in the guest,
 /// seed from the image on first use).

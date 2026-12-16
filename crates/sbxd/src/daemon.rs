@@ -73,6 +73,8 @@ pub struct CreateSpec {
     pub memory_mib: u64,
     /// Extra workspaces as asked for (validated in [`Daemon::create`]).
     pub mounts: Vec<sbx_proto::v1::Mount>,
+    /// Clone the workspace instead of mounting it.
+    pub git_clone: bool,
 }
 
 #[derive(Debug)]
@@ -254,6 +256,9 @@ impl Daemon {
         self.templates.validate(&template)?;
         let workspace = validate_workspace(&req.workspace)?;
         let mounts = workspaces::resolve(&workspace, &req.mounts)?;
+        if req.git_clone {
+            workspaces::check_clone_source(&workspace)?;
+        }
         let id = sandbox_id(&workspace, &template);
 
         let lock = self.lock_for(&id);
@@ -264,6 +269,14 @@ impl Daemon {
             if !req.mounts.is_empty() && mounts != existing.mounts {
                 return Err(Error::Precondition(format!(
                     "sandbox {} was created with other extra workspaces; remove it (sbx rm {}) to change them",
+                    existing.name, existing.name
+                )));
+            }
+            // Same rule for --clone: leaving it out resumes a clone sandbox,
+            // asking for it on a mounted one is refused.
+            if req.git_clone && !existing.git_clone {
+                return Err(Error::Precondition(format!(
+                    "sandbox {} mounts this workspace; remove it (sbx rm {}) to recreate it with --clone",
                     existing.name, existing.name
                 )));
             }
@@ -334,6 +347,7 @@ impl Daemon {
             memory_mib,
             created_at_unix: now_unix(),
             mounts,
+            git_clone: req.git_clone,
         };
         let dir = self.paths.sandbox_dir(&id);
         let result = async {
@@ -381,9 +395,11 @@ impl Daemon {
             guest::prepare_workspaces(
                 &self.driver,
                 &rec.id,
-                nix::unistd::getuid().as_raw(),
-                nix::unistd::getgid().as_raw(),
-                workspaces::guest_mounts(&rec),
+                workspaces::guest_request(
+                    &rec,
+                    nix::unistd::getuid().as_raw(),
+                    nix::unistd::getgid().as_raw(),
+                ),
             )
             .await
         };

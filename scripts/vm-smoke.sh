@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Boots a real microVM through sbxd and checks template verification and conversion, exec, exit
-# codes, workspace mounts and the agent user, stop and rm. The first run pulls the `base` image and builds its disk
+# codes, workspace mounts and the agent user, --clone and fetching from it with
+# git-remote-sbx, stop and rm. The first run pulls the `base` image and builds its disk
 # in a builder VM, so it needs network access to ghcr.io and Sigstore's TUF CDN.
 # Uses a throwaway SBX_HOME so it never touches your sandboxes.
 set -euo pipefail
@@ -17,11 +18,12 @@ work="$(mktemp -d)"
 work2="$(mktemp -d)"
 extra_ro="$(mktemp -d)"
 extra_rw="$(mktemp -d)"
+repo="$(mktemp -d)"
 log="${home}/sbxd.log"
 export SBX_HOME="${home}/h"
 cleanup() {
   [[ -n "${pid:-}" ]] && kill "${pid}" 2>/dev/null && wait "${pid}" 2>/dev/null || true
-  rm -rf "${home}" "${work}" "${work2}" "${extra_ro}" "${extra_rw}"
+  rm -rf "${home}" "${work}" "${work2}" "${extra_ro}" "${extra_rw}" "${repo}"
 }
 trap cleanup EXIT
 
@@ -129,5 +131,37 @@ sbx start "${name}" >/dev/null || fail "restart"
 [[ "$(sbx exec -T "${name}" -- cat h.txt < /dev/null)" == $'from-host\nmore' ]] || fail "workspace not remounted after restart"
 sbx rm --force "${name}" >/dev/null || fail "rm"
 [[ "$(sbx ls | wc -l | tr -d ' ')" == 1 ]] || fail "sandbox still listed"
+
+echo "==> clone"
+g() { git -C "${repo}" -c user.name=host -c user.email=host@example.invalid "$@"; }
+g init -q -b main
+echo one > "${repo}/a.txt"
+g add a.txt && g commit -qm one
+echo dirty > "${repo}/uncommitted.txt"
+sbx run --clone base "${repo}" -- true < /dev/null || fail "run --clone"
+cname="$(sbx ls | awk 'NR>1 {print $1; exit}')"
+remote="sandbox-${cname}"
+rp="$(cd "${repo}" && pwd -P)"
+[[ "$(g config --get "remote.${remote}.url")" == "sbx::${cname}" ]] || fail "host remote ${remote} not added"
+mounts="$(sbx exec -T "${cname}" -- cat /proc/mounts < /dev/null)"
+grep -q "^ws0 /run/sandbox/source virtiofs ro," <<<"${mounts}" || fail "source not mounted read-only: ${mounts}"
+grep -q " ${rp} ext4 " <<<"${mounts}" || fail "clone not at the workspace path: ${mounts}"
+[[ "$(sbx exec -T "${cname}" -- git log --format=%s < /dev/null)" == one ]] || fail "clone does not have the host history"
+[[ "$(sbx exec -T "${cname}" -- git branch --show-current < /dev/null)" == main ]] || fail "clone not on the host's branch"
+sbx exec -T "${cname}" -- test ! -e uncommitted.txt < /dev/null || fail "uncommitted host file is in the clone"
+sbx exec -T "${cname}" -- sh -c 'echo two > b.txt && git add b.txt && git -c user.name=agent -c user.email=agent@example.invalid commit -qm two' < /dev/null \
+  || fail "commit in the sandbox"
+[[ ! -e "${repo}/b.txt" ]] || fail "agent's change reached the host working tree"
+set +e; sbx exec -T -u root "${cname}" -- sh -c 'echo x > /run/sandbox/source/x' < /dev/null 2>/dev/null; code=$?; set -e
+[[ ${code} != 0 && ! -e "${repo}/x" ]] || fail "host repository writable from the sandbox"
+PATH="${bin}:${PATH}" g fetch -q "${remote}" || fail "git fetch ${remote}"
+[[ "$(g log --format=%s "${remote}/main")" == $'two\none' ]] || fail "agent's commit not fetched"
+[[ ! -e "${repo}/b.txt" && "$(g log -1 --format=%s)" == one ]] || fail "fetch changed the host checkout"
+set +e; refused="$(PATH="${bin}:${PATH}" g push "${remote}" main 2>&1)"; code=$?; set -e
+[[ ${code} != 0 && "${refused}" == *"not supported"* ]] || fail "push into the sandbox was not refused: ${refused}"
+sbx stop "${cname}" >/dev/null && sbx start "${cname}" >/dev/null || fail "restart clone"
+[[ "$(sbx exec -T "${cname}" -- git log -1 --format=%s < /dev/null)" == two ]] || fail "clone did not survive stop/start"
+sbx rm --force "${cname}" >/dev/null || fail "rm clone"
+! g config --get "remote.${remote}.url" >/dev/null || fail "rm left remote ${remote} behind"
 
 echo "PASS"
