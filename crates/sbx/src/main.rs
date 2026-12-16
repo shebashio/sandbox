@@ -52,6 +52,12 @@ enum Cmd {
         /// Memory in MiB.
         #[arg(long)]
         memory: Option<u64>,
+        /// Publish a sandbox port on the host (repeatable):
+        /// [[HOST_IP:]HOST_PORT:]SANDBOX_PORT[/tcp], on 127.0.0.1 unless
+        /// HOST_IP is given. Applied when the sandbox is created; ignored
+        /// when re-attaching (use `sbx port publish`).
+        #[arg(short = 'p', long = "publish", value_name = "SPEC")]
+        publish: Vec<String>,
         /// Working directory in the sandbox (default: the primary workspace).
         #[arg(short = 'w', long)]
         workdir: Option<String>,
@@ -95,6 +101,11 @@ enum Cmd {
         #[command(flatten)]
         session: SessionArgs,
         sandbox: String,
+    },
+    /// Host ports published into a sandbox.
+    Port {
+        #[command(subcommand)]
+        cmd: sbx::ports::PortCmd,
     },
     /// Egress policy: what sandboxes may reach on the network.
     Policy {
@@ -143,20 +154,35 @@ fn auto_tty() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+fn ports_cell(s: &Sandbox) -> String {
+    if s.ports.is_empty() {
+        "-".into()
+    } else {
+        s.ports
+            .iter()
+            .map(sbx::ports::display)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 fn print_table(sandboxes: &[Sandbox]) {
+    let ports: Vec<String> = sandboxes.iter().map(ports_cell).collect();
+    let pw = ports.iter().map(String::len).max().unwrap_or(0).max(5);
     println!(
-        "{:<28} {:<12} {:<9} {:<10} {:>4} {:>7}  WORKSPACE",
-        "NAME", "ID", "STATE", "TEMPLATE", "CPUS", "MEM"
+        "{:<28} {:<12} {:<9} {:<10} {:>4} {:>7}  {:<pw$}  WORKSPACE",
+        "NAME", "ID", "STATE", "TEMPLATE", "CPUS", "MEM", "PORTS"
     );
-    for s in sandboxes {
+    for (s, ports) in sandboxes.iter().zip(&ports) {
         println!(
-            "{:<28} {:<12} {:<9} {:<10} {:>4} {:>6}M  {}",
+            "{:<28} {:<12} {:<9} {:<10} {:>4} {:>6}M  {:<pw$}  {}",
             s.name,
             s.id,
             state_name(s.state),
             s.template,
             s.cpus,
             s.memory_mib,
+            ports,
             s.workspace
         );
         if !s.error.is_empty() {
@@ -202,6 +228,7 @@ async fn run(cli: Cli) -> Result<i32> {
             name,
             cpus,
             memory,
+            publish,
             workdir,
             command,
         } => {
@@ -217,6 +244,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     memory_mib: memory.unwrap_or(0),
                     mounts,
                     git_clone: clone,
+                    publish: publish.clone(),
                 })
                 .await
                 .map_err(status_error)?
@@ -225,6 +253,17 @@ async fn run(cli: Cli) -> Result<i32> {
                 link_clone(&s);
             }
             let s = ensure_running(&mut c, s).await?;
+            for p in &s.ports {
+                if p.state == "failed" {
+                    eprintln!(
+                        "sbx: warning: port {} not published: {}",
+                        sbx::ports::display(p),
+                        p.error
+                    );
+                } else if !publish.is_empty() {
+                    eprintln!("Published {}", sbx::ports::display(p));
+                }
+            }
             let session = exec::Session {
                 argv: command,
                 tty: auto_tty(),
@@ -307,6 +346,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let session = session.session(Vec::new(), auto_tty());
             Ok(exec::run(&mut c.sandboxes, &sandbox, session).await?.code)
         }
+        Cmd::Port { cmd } => sbx::ports::run(&mut c, cmd).await,
         Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
         Cmd::Doctor => unreachable!("handled above"),
     }

@@ -27,6 +27,9 @@ pub struct Record {
     /// The workspace is cloned into the sandbox, not mounted (`--clone`).
     #[serde(default)]
     pub git_clone: bool,
+    /// Host ports forwarded into the sandbox while it runs.
+    #[serde(default)]
+    pub ports: Vec<crate::ports::Port>,
 }
 
 /// An extra workspace: a host directory and where the guest sees it.
@@ -182,6 +185,7 @@ mod tests {
                 read_only: true,
             }],
             git_clone: false,
+            ports: Vec::new(),
         }
     }
 

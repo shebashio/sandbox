@@ -243,6 +243,23 @@ dropped first) and starts empty when sbxd restarts; sbxd's own log has every
 event as `gateway.conn` and `gateway.lookup`. A sandbox's rows go when it is
 removed.
 
+### Published ports
+
+A server in a sandbox is reachable from the host only on ports you publish,
+as in Docker Sandboxes. The service must listen on `0.0.0.0` in the guest.
+
+```bash
+target/debug/sbx run -p 8080:3000 base .         # at create; ignored when re-attaching
+target/debug/sbx port publish myproject-base 3000   # the OS picks the host port
+target/debug/sbx port ls myproject-base             # PORT / STATE; --json
+target/debug/sbx port unpublish myproject-base 3000 # every host port for sandbox port 3000
+```
+
+Published ports listen on 127.0.0.1 unless you name another address
+(`0.0.0.0:8080:3000` exposes it to your network). They are kept across
+`sbx stop`/`start` (an OS-picked port changes) and released by `sbx rm`.
+TCP over IPv4 only.
+
 See [design §7](docs/design.md#7-network-and-egress-policy).
 
 ### Why `sbxd` must be signed

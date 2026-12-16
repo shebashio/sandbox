@@ -26,7 +26,8 @@ use crate::filter::{self, Frame};
 use crate::sni::{self, Peek};
 use crate::upstream::Conn;
 use crate::{
-    Config, DNS_PORT, GATEWAY_IP, GATEWAY_MAC, HOST_ALIAS, PREFIX_LEN, PolicySource, Upstream,
+    Config, DNS_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, HOST_ALIAS, Inbound, PREFIX_LEN,
+    PolicySource, Upstream,
 };
 
 /// Largest frame the device carries (see `sbx_driver::MAX_FRAME`).
@@ -52,8 +53,14 @@ const IDLE: Duration = Duration::from_secs(1);
 /// Retry delay when the VM's receive buffer is full.
 const TX_BACKOFF: Duration = Duration::from_millis(1);
 
-/// A guest connection: its source port, and where it is going.
+/// A guest connection: its source port, and where it is going. A
+/// connection the gateway opens to the guest (a published port) is keyed
+/// (gateway port, [`GUEST_IP`], guest port): the guest never sends its own
+/// address a SYN over the wire, so the two kinds cannot meet.
 type FlowKey = (u16, Ipv4Addr, u16);
+
+/// Source ports the gateway uses for connections to the guest.
+const DIAL_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
 
 /// The in-memory device between the frame socket and smoltcp: one received
 /// frame at a time (the loop hands frames in singly, after checking them),
@@ -137,7 +144,16 @@ struct Flow {
 enum FlowState {
     /// Resolving and connecting upstream; the guest's SYN waits unanswered.
     Connecting,
+    /// Connecting to the guest for a published port; relayed once the
+    /// guest accepts. Dropped (closing the host side) if it refuses.
+    Dialing(Option<Box<dyn Conn>>),
     Relaying(Relay),
+}
+
+impl std::fmt::Debug for dyn Conn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Conn")
+    }
 }
 
 #[derive(Debug)]
@@ -196,6 +212,7 @@ enum Event {
     Writable,
     Woken,
     Connected(Connected),
+    Inbound(Inbound),
     Idle,
 }
 
@@ -214,6 +231,9 @@ pub(crate) struct Stack {
     connects: JoinSet<Connected>,
     relays: JoinSet<()>,
     wake: Arc<Notify>,
+    /// Host connections to published ports, to open into the guest.
+    inbound: mpsc::Receiver<Inbound>,
+    next_dial_port: u16,
     epoch: std::time::Instant,
     /// The VM's receive buffer was full at the last flush.
     tx_blocked: bool,
@@ -230,7 +250,11 @@ fn smol(d: Duration) -> smoltcp::time::Duration {
 }
 
 impl Stack {
-    pub(crate) fn new(socket: UnixDatagram, config: Config) -> Self {
+    pub(crate) fn new(
+        socket: UnixDatagram,
+        config: Config,
+        inbound: mpsc::Receiver<Inbound>,
+    ) -> Self {
         let epoch = std::time::Instant::now();
         let mut wire = Wire::default();
         let mut cfg = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
@@ -271,6 +295,8 @@ impl Stack {
             connects: JoinSet::new(),
             relays: JoinSet::new(),
             wake: Arc::new(Notify::new()),
+            inbound,
+            next_dial_port: *DIAL_PORTS.start(),
             epoch,
             tx_blocked: false,
         }
@@ -319,10 +345,12 @@ impl Stack {
                     Err(_) => Event::Woken,
                 },
                 Some(_) = self.relays.join_next(), if !self.relays.is_empty() => Event::Woken,
+                Some(i) = self.inbound.recv() => Event::Inbound(i),
                 () = tokio::time::sleep(delay) => Event::Idle,
             };
             match event {
                 Event::Connected(c) => self.connected(c),
+                Event::Inbound(i) => self.dial(i),
                 Event::Frames | Event::Writable | Event::Woken | Event::Idle => {}
             }
         }
@@ -501,24 +529,73 @@ impl Stack {
             }
         };
         socket.pause_synack(false);
-        let (to_up, to_up_rx) = mpsc::channel(CHANNEL_DEPTH);
-        let (from_up_tx, from_up) = mpsc::channel(CHANNEL_DEPTH);
-        let task = self
-            .relays
-            .spawn(relay(conn, to_up_rx, from_up_tx, self.wake.clone()));
-        flow.state = FlowState::Relaying(Relay {
-            to_up: Some(to_up),
-            outgoing: None,
-            from_up,
-            incoming: None,
-            up_done: false,
-            closing: false,
-            inspect: flow.check_sni.then(Vec::new),
-            sni: None,
-            bytes_up: 0,
-            bytes_down: 0,
-            task,
-        });
+        flow.state = FlowState::Relaying(start_relay(
+            &mut self.relays,
+            &self.wake,
+            conn,
+            flow.check_sni,
+        ));
+    }
+
+    /// Opens a connection from the gateway to a published port in the
+    /// guest, to relay `conn` once the guest accepts it.
+    fn dial(&mut self, Inbound { port, conn }: Inbound) {
+        if self.flows.len() >= MAX_FLOWS {
+            info!(event = "gateway.inbound", sandbox = %self.sandbox, port, result = "too many open connections");
+            return;
+        }
+        // A free source port: one no flow to this guest port is using.
+        let span = usize::from(DIAL_PORTS.end() - DIAL_PORTS.start()) + 1;
+        let mut local = None;
+        for _ in 0..span {
+            let p = self.next_dial_port;
+            self.next_dial_port = if p == *DIAL_PORTS.end() {
+                *DIAL_PORTS.start()
+            } else {
+                p + 1
+            };
+            if !self.flows.contains_key(&(p, GUEST_IP, port)) {
+                local = Some(p);
+                break;
+            }
+        }
+        let Some(local) = local else {
+            return;
+        };
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        );
+        socket.set_nagle_enabled(false);
+        socket.set_timeout(Some(smol(TCP_TIMEOUT)));
+        if socket
+            .connect(
+                self.iface.context(),
+                (IpAddress::Ipv4(GUEST_IP), port),
+                (IpAddress::Ipv4(GATEWAY_IP), local),
+            )
+            .is_err()
+        {
+            return;
+        }
+        debug!(event = "gateway.inbound", sandbox = %self.sandbox, port, local);
+        let handle = self.sockets.add(socket);
+        self.flows.insert(
+            (local, GUEST_IP, port),
+            Flow {
+                handle,
+                dest: GUEST_IP.to_string(),
+                port,
+                check_sni: false,
+                rule: None,
+                reason: "published port".into(),
+                at: SystemTime::now(),
+                started: std::time::Instant::now(),
+                // Inbound connections are not egress decisions.
+                logged: true,
+                state: FlowState::Dialing(Some(conn)),
+            },
+        );
     }
 
     /// Moves bytes between guest sockets and relay tasks, and answers DNS.
@@ -530,10 +607,18 @@ impl Stack {
             policy,
             sandbox,
             events,
+            relays,
+            wake,
             ..
         } = self;
         for flow in flows.values_mut() {
             let socket = sockets.get_mut::<tcp::Socket>(flow.handle);
+            if let FlowState::Dialing(conn) = &mut flow.state
+                && socket.state() == tcp::State::Established
+                && let Some(conn) = conn.take()
+            {
+                flow.state = FlowState::Relaying(start_relay(relays, wake, conn, false));
+            }
             if let FlowState::Relaying(relay) = &mut flow.state
                 && let Err(refusal) = pump(socket, relay, &flow.dest, flow.port, &**policy, sandbox)
             {
@@ -883,6 +968,32 @@ fn emit(events: &dyn EventSink, ev: ConnEvent) {
 }
 
 /// The host side of one connection.
+/// Starts the host side of a connection; `inspect` holds the guest's first
+/// bytes back until its TLS ClientHello has been checked.
+fn start_relay(
+    relays: &mut JoinSet<()>,
+    wake: &Arc<Notify>,
+    conn: Box<dyn Conn>,
+    inspect: bool,
+) -> Relay {
+    let (to_up, to_up_rx) = mpsc::channel(CHANNEL_DEPTH);
+    let (from_up_tx, from_up) = mpsc::channel(CHANNEL_DEPTH);
+    let task = relays.spawn(relay(conn, to_up_rx, from_up_tx, wake.clone()));
+    Relay {
+        to_up: Some(to_up),
+        outgoing: None,
+        from_up,
+        incoming: None,
+        up_done: false,
+        closing: false,
+        inspect: inspect.then(Vec::new),
+        sni: None,
+        bytes_up: 0,
+        bytes_down: 0,
+        task,
+    }
+}
+
 async fn relay(
     conn: Box<dyn Conn>,
     mut to_up: mpsc::Receiver<Vec<u8>>,

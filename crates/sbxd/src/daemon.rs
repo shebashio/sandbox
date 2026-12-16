@@ -2,20 +2,22 @@
 //! The gRPC layer (`api.rs`) is a thin translation over this.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sbx_driver::{Disk, Driver, DriverError, StopMode, VmSpec, VmStatus};
-use sbx_gateway::{Gateway, HostNetwork, Upstream};
+use sbx_gateway::{Dialer, Gateway, HostNetwork, Upstream};
 use sbx_proto::v1::guest_client::GuestClient;
 use sha2::{Digest, Sha256};
 use tonic::transport::Channel;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::connlog::ConnLog;
 use crate::paths::Paths;
 use crate::policy::PolicyStore;
+use crate::ports::{self, Port};
 use crate::store::{Record, Store, StoreError};
 use crate::templates::Templates;
 use crate::{guest, workspaces};
@@ -64,6 +66,59 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct View {
     pub record: Record,
     pub status: VmStatus,
+    /// Its published ports, and whether each is forwarding.
+    pub ports: Vec<PortView>,
+}
+
+/// Whether a published port is forwarding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortState {
+    /// Listening on this host address.
+    Active(SocketAddr),
+    /// The sandbox is not running.
+    Inactive,
+    /// The sandbox is running but the host port could not be had.
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortView {
+    pub port: Port,
+    pub state: PortState,
+}
+
+impl PortView {
+    pub fn bound(&self) -> Option<u16> {
+        match self.state {
+            PortState::Active(addr) => Some(addr.port()),
+            _ => None,
+        }
+    }
+}
+
+/// Aborts its task when dropped.
+#[derive(Debug)]
+struct Task(tokio::task::JoinHandle<()>);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A published port's host listener, while its sandbox runs.
+#[derive(Debug)]
+struct Listener {
+    port: Port,
+    state: Result<(SocketAddr, Task), String>,
+}
+
+/// What a running sandbox holds on the host: its gateway, and the
+/// listeners for its published ports. Dropping it stops them all.
+#[derive(Debug)]
+struct Running {
+    gateway: Gateway,
+    listeners: Vec<Listener>,
 }
 
 /// Request to create a sandbox, already decoded from the API.
@@ -78,6 +133,9 @@ pub struct CreateSpec {
     pub mounts: Vec<sbx_proto::v1::Mount>,
     /// Clone the workspace instead of mounting it.
     pub git_clone: bool,
+    /// Ports to publish, as `[[HOST_IP:]HOST_PORT:]SANDBOX_PORT[/PROTOCOL]`.
+    /// Applied when the sandbox is created; ignored when it already exists.
+    pub publish: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -90,8 +148,8 @@ pub struct Daemon {
     /// What the gateways decided, for `sbx policy log`.
     pub connlog: Arc<ConnLog>,
     store: Store,
-    /// The egress gateway of each running sandbox, its only network.
-    gateways: Mutex<HashMap<String, Gateway>>,
+    /// The egress gateway and port listeners of each running sandbox.
+    running: Mutex<HashMap<String, Running>>,
     upstream: Arc<dyn Upstream>,
     /// Serialises lifecycle operations per sandbox id.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -192,37 +250,180 @@ impl Daemon {
             policy,
             connlog: Arc::new(ConnLog::default()),
             store,
-            gateways: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
             upstream: Arc::new(HostNetwork),
             locks: Mutex::new(HashMap::new()),
         })
     }
 
-    fn gateways(&self) -> std::sync::MutexGuard<'_, HashMap<String, Gateway>> {
-        self.gateways.lock().unwrap_or_else(|p| p.into_inner())
+    fn live(&self) -> std::sync::MutexGuard<'_, HashMap<String, Running>> {
+        self.running.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Connects a just-started VM's network device to a new gateway,
-    /// replacing (and so stopping) any left from an earlier boot.
-    async fn attach_gateway(&self, id: &str) -> Result<()> {
-        let frames = self.driver.take_network(id).await?;
+    /// replacing (and so stopping) any left from an earlier boot, and
+    /// listens on its published ports. A port that cannot be had is
+    /// reported in `sbx port ls`; it does not stop the sandbox starting.
+    async fn attach_gateway(&self, rec: &Record) -> Result<()> {
+        let frames = self.driver.take_network(&rec.id).await?;
         let gateway = Gateway::spawn(
             frames,
             sbx_gateway::Config {
-                sandbox: id.to_owned(),
+                sandbox: rec.id.clone(),
                 policy: self.policy.clone(),
                 upstream: self.upstream.clone(),
                 events: self.connlog.clone(),
             },
         )
         .map_err(io_err("starting the network gateway"))?;
-        self.gateways().insert(id.to_owned(), gateway);
+        let dialer = gateway.dialer();
+        // Release the last boot's ports before taking them again.
+        self.live().remove(&rec.id);
+        let mut listeners = Vec::new();
+        for port in &rec.ports {
+            let l = listen(*port, dialer.clone(), &rec.id).await;
+            if let Err(why) = &l.state {
+                warn!(event = "port.unavailable", sandbox = %rec.id, port = %port.display(None), error = %why);
+            }
+            listeners.push(l);
+        }
+        self.live()
+            .insert(rec.id.clone(), Running { gateway, listeners });
         Ok(())
     }
 
-    /// Stops a sandbox's gateway, and with it every connection it relays.
+    /// Stops a sandbox's gateway, every connection it relays, and its port
+    /// listeners.
     fn detach_gateway(&self, id: &str) {
-        self.gateways().remove(id);
+        self.live().remove(id);
+    }
+
+    /// Each of a sandbox's published ports, and whether it is forwarding.
+    fn port_views(&self, rec: &Record) -> Vec<PortView> {
+        let running = self.live();
+        let live = running.get(&rec.id);
+        rec.ports
+            .iter()
+            .map(|port| {
+                let state = match live.and_then(|r| r.listeners.iter().find(|l| l.port == *port)) {
+                    None => PortState::Inactive,
+                    Some(Listener {
+                        state: Ok((addr, _)),
+                        ..
+                    }) => PortState::Active(*addr),
+                    Some(Listener { state: Err(e), .. }) => PortState::Failed(e.clone()),
+                };
+                PortView { port: *port, state }
+            })
+            .collect()
+    }
+
+    /// Checks ports about to be published for `id` against its own and
+    /// every other sandbox's.
+    fn check_ports(&self, id: &str, existing: &[Port], new: &[Port]) -> Result<()> {
+        for (i, p) in new.iter().enumerate() {
+            if existing.contains(p) || new[..i].contains(p) {
+                return Err(Error::Invalid(format!(
+                    "{} is already published",
+                    p.display(None)
+                )));
+            }
+            if let Some(q) = existing.iter().chain(&new[..i]).find(|q| q.overlaps(p)) {
+                return Err(Error::Invalid(format!(
+                    "{} and {} want the same host port",
+                    q.display(None),
+                    p.display(None)
+                )));
+            }
+            for other in self.store.list().into_iter().filter(|r| r.id != id) {
+                if let Some(q) = other.ports.iter().find(|q| q.overlaps(p)) {
+                    return Err(Error::Precondition(format!(
+                        "host port {}:{} is already published by sandbox {} ({})",
+                        p.host_ip,
+                        p.host_port,
+                        other.name,
+                        q.display(None)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Publishes more ports. While the sandbox runs they are listened on at
+    /// once, all or none; otherwise from its next start.
+    pub async fn publish(&self, query: &str, specs: &[String]) -> Result<Vec<PortView>> {
+        let new = parse_ports(specs)?;
+        let mut rec = self.store.resolve(query)?;
+        let lock = self.lock_for(&rec.id);
+        let _guard = lock.lock().await;
+        rec = self.store.resolve(&rec.id)?;
+        self.check_ports(&rec.id, &rec.ports, &new)?;
+        let dialer = self.live().get(&rec.id).map(|r| r.gateway.dialer());
+        if let Some(dialer) = dialer {
+            let mut bound = Vec::new();
+            for port in &new {
+                let l = listen(*port, dialer.clone(), &rec.id).await;
+                if let Err(why) = &l.state {
+                    // Dropping what was bound releases it.
+                    return Err(Error::Unavailable(why.clone()));
+                }
+                bound.push(l);
+            }
+            if let Some(r) = self.live().get_mut(&rec.id) {
+                r.listeners.extend(bound);
+            }
+        }
+        rec.ports.extend(&new);
+        self.store.insert(rec.clone())?;
+        let views = self.port_views(&rec);
+        for v in views.iter().filter(|v| new.contains(&v.port)) {
+            info!(event = "port.publish", sandbox = %rec.id, port = %v.port.display(v.bound()));
+        }
+        Ok(views)
+    }
+
+    /// Stops publishing every port a spec matches; refused, changing
+    /// nothing, if some spec matches none.
+    pub async fn unpublish(&self, query: &str, specs: &[String]) -> Result<Vec<PortView>> {
+        let specs = specs
+            .iter()
+            .map(|s| ports::parse(s).map_err(Error::Invalid))
+            .collect::<Result<Vec<_>>>()?;
+        if specs.is_empty() {
+            return Err(Error::Invalid("name at least one port".into()));
+        }
+        let mut rec = self.store.resolve(query)?;
+        let lock = self.lock_for(&rec.id);
+        let _guard = lock.lock().await;
+        rec = self.store.resolve(&rec.id)?;
+        let views = self.port_views(&rec);
+        let matched = |v: &PortView| specs.iter().any(|s| s.matches(&v.port, v.bound()));
+        if let Some(s) = specs
+            .iter()
+            .find(|s| !views.iter().any(|v| s.matches(&v.port, v.bound())))
+        {
+            return Err(Error::Invalid(format!(
+                "sandbox {} publishes nothing that matches {s}",
+                rec.name
+            )));
+        }
+        let removed: Vec<PortView> = views.into_iter().filter(|v| matched(v)).collect();
+        rec.ports.retain(|p| !removed.iter().any(|v| v.port == *p));
+        self.store.insert(rec.clone())?;
+        if let Some(r) = self.live().get_mut(&rec.id) {
+            r.listeners.retain(|l| rec.ports.contains(&l.port));
+        }
+        for v in &removed {
+            info!(event = "port.unpublish", sandbox = %rec.id, port = %v.port.display(v.bound()));
+        }
+        Ok(removed)
+    }
+
+    /// A sandbox's published ports.
+    pub fn ports(&self, query: &str) -> Result<Vec<PortView>> {
+        let rec = self.store.resolve(query)?;
+        Ok(self.port_views(&rec))
     }
 
     /// Registers every stored sandbox with the driver. VMs do not outlive
@@ -274,7 +475,12 @@ impl Daemon {
             Ok(s) => s,
             Err(e) => VmStatus::Error(e.to_string()),
         };
-        View { record, status }
+        let ports = self.port_views(&record);
+        View {
+            record,
+            status,
+            ports,
+        }
     }
 
     /// The record `query` names (id, name or unique id prefix).
@@ -315,6 +521,7 @@ impl Daemon {
             workspaces::check_clone_source(&workspace)?;
         }
         let id = sandbox_id(&workspace, &template);
+        let ports = parse_ports(&req.publish)?;
 
         let lock = self.lock_for(&id);
         let _guard = lock.lock().await;
@@ -403,7 +610,9 @@ impl Daemon {
             created_at_unix: now_unix(),
             mounts,
             git_clone: req.git_clone,
+            ports,
         };
+        self.check_ports(&id, &[], &record.ports)?;
         let dir = self.paths.sandbox_dir(&id);
         let result = async {
             std::fs::create_dir_all(&dir).map_err(io_err(format!("creating {}", dir.display())))?;
@@ -446,7 +655,7 @@ impl Daemon {
         self.driver.start(&rec.id).await?;
         info!(event = "sandbox.start", sandbox = %rec.id);
         let ready = async {
-            self.attach_gateway(&rec.id).await?;
+            self.attach_gateway(&rec).await?;
             guest::wait_ready(&self.driver, &rec.id, BOOT_TIMEOUT).await?;
             guest::prepare_workspaces(
                 &self.driver,
@@ -554,6 +763,60 @@ impl Daemon {
                 format!("{s:?}").to_lowercase(),
                 rec.name
             ))),
+        }
+    }
+}
+
+fn parse_ports(specs: &[String]) -> Result<Vec<Port>> {
+    specs
+        .iter()
+        .map(|s| {
+            ports::parse(s)
+                .map(|spec| spec.port())
+                .map_err(Error::Invalid)
+        })
+        .collect()
+}
+
+/// Listens on a published port's host address and hands each connection
+/// to the sandbox's gateway.
+async fn listen(port: Port, dialer: Dialer, sandbox: &str) -> Listener {
+    let state = match tokio::net::TcpListener::bind((port.host_ip, port.host_port)).await {
+        Ok(l) => match l.local_addr() {
+            Ok(addr) => Ok((
+                addr,
+                Task(tokio::spawn(accept(l, dialer, port, sandbox.to_owned()))),
+            )),
+            Err(e) => Err(format!("{}: {e}", port.display(None))),
+        },
+        Err(e) => Err(format!(
+            "cannot listen on {}:{}: {e}",
+            port.host_ip, port.host_port
+        )),
+    };
+    Listener { port, state }
+}
+
+async fn accept(listener: tokio::net::TcpListener, dialer: Dialer, port: Port, sandbox: String) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
+                match dialer.forward(port.sandbox_port, Box::new(stream)) {
+                    Ok(()) => {
+                        debug!(event = "port.accept", sandbox = %sandbox, peer = %peer, sandbox_port = port.sandbox_port)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotConnected => return,
+                    Err(e) => {
+                        warn!(event = "port.dropped", sandbox = %sandbox, peer = %peer, sandbox_port = port.sandbox_port, error = %e)
+                    }
+                }
+            }
+            Err(e) => {
+                // Out of file descriptors, say: back off rather than spin.
+                warn!(event = "port.accept_failed", sandbox = %sandbox, error = %e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 }

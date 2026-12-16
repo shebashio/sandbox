@@ -102,8 +102,8 @@ Slice 3 — audit and log
 - [x] Tests: gateway events end to end, ConnLog unit, CLI rendering, daemon e2e from a guest DNS frame to the API; smoke checks the table and `--json`
 
 Slice 4 — inbound ports
-- [ ] `sbx run -p [[HOST_IP:]HOST_PORT:]SANDBOX_PORT` (create-time), `sbx port publish|ls|unpublish`; default bind 127.0.0.1; ephemeral host port when omitted; overlapping bindings refused; mappings kept across stop
-- [ ] Gateway dials the guest over smoltcp; smoke: a server in the guest on 0.0.0.0 reachable from the host on 127.0.0.1 only
+- [x] `sbx run -p [[HOST_IP:]HOST_PORT:]SANDBOX_PORT[/tcp]` (create-time), `sbx port publish|ls|unpublish`; default bind 127.0.0.1; ephemeral host port when omitted; overlapping bindings refused (across sandboxes, 0.0.0.0 overlaps every address); all-or-none publish on a running sandbox; mappings kept across stop; `tcp6`/`udp` refused with the reason; PORTS column in `sbx ls`
+- [x] Gateway dials the guest over smoltcp (`Dialer::forward`, from 10.0.2.2, same relay as egress, no egress event); smoke: a server in the guest on 0.0.0.0 reachable from the host on 127.0.0.1 only, ephemeral and fixed ports, unpublish, inactive while stopped, back after start, released by rm
 
 Later (not M4): approval requests for blocked hosts (Docker's balanced/deny-all flow), UDP egress (experimental in Docker), HTTP method/path rules and TLS termination (M5, with credentials).
 

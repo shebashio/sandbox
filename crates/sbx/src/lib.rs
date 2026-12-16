@@ -7,6 +7,7 @@ pub mod exec;
 pub mod git;
 pub mod mounts;
 pub mod policy;
+pub mod ports;
 pub mod remote_helper;
 
 use std::path::{Path, PathBuf};

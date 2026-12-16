@@ -303,6 +303,7 @@ mod tests {
                 read_only: true,
             }],
             git_clone: false,
+            ports: Vec::new(),
         };
         let s = shares(&rec);
         let req = guest_request(&rec, 501, 20);
@@ -321,6 +322,7 @@ mod tests {
         // --clone: the repository is shared read-only and marked for cloning.
         let rec = Record {
             git_clone: true,
+            ports: Vec::new(),
             ..rec
         };
         let req = guest_request(&rec, 501, 20);

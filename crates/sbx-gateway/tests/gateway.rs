@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sbx_gateway::{
-    Config, Conn, ConnEvent, EventSink, GATEWAY_IP, GUEST_IP, Gateway, HOST_ALIAS, PolicySource,
-    Upstream,
+    Config, Conn, ConnEvent, Dialer, EventSink, GATEWAY_IP, GUEST_IP, Gateway, HOST_ALIAS,
+    PolicySource, Upstream,
 };
 use sbx_policy::{Decision, Policy, Preset};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
@@ -190,6 +190,7 @@ struct Guest {
     epoch: std::time::Instant,
     next_port: u16,
     events: Arc<Recorder>,
+    dialer: Dialer,
     _gateway: Gateway,
 }
 
@@ -238,6 +239,7 @@ impl Guest {
             epoch: std::time::Instant::now(),
             next_port: 49152,
             events,
+            dialer: gateway.dialer(),
             _gateway: gateway,
         }
     }
@@ -735,4 +737,61 @@ async fn every_decision_is_recorded() {
         .filter(|e| e.port == Some(443) && e.host == "api.github.com")
         .count();
     assert_eq!(n, 2, "one finished, one refused");
+}
+
+#[tokio::test]
+async fn published_ports_reach_the_guest() {
+    // Inbound needs no egress rule: deny-all still lets it in.
+    let mut g = Guest::start(policy(Preset::DenyAll, &[]), Arc::new(FakeNet::default()));
+    let mut listener = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 65536]),
+        tcp::SocketBuffer::new(vec![0; 65536]),
+    );
+    listener.listen(8080).unwrap();
+    let h = g.sockets.add(listener);
+
+    let (mut host, end) = tokio::io::duplex(64 * 1024);
+    g.dialer.forward(8080, Box::new(end)).unwrap();
+    let peer = g
+        .until(|set| {
+            let s = set.get::<tcp::Socket>(h);
+            (s.state() == tcp::State::Established).then(|| s.remote_endpoint())
+        })
+        .await
+        .expect("the guest never saw the connection")
+        .unwrap();
+    assert_eq!(
+        peer.addr,
+        IpAddress::Ipv4(GATEWAY_IP),
+        "comes from the gateway"
+    );
+
+    host.write_all(b"ping from the host").await.unwrap();
+    assert_eq!(g.recv(h, 18).await, b"ping from the host");
+    g.send(h, b"pong").await;
+    let mut got = [0u8; 4];
+    tokio::time::timeout(WAIT, host.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"pong");
+
+    // The host hanging up closes the guest's side.
+    drop(host);
+    g.until(|set| (!set.get::<tcp::Socket>(h).may_recv()).then_some(()))
+        .await
+        .expect("guest not told the host closed");
+
+    // Nothing listening: the guest resets, and the host side is closed.
+    let (mut host, end) = tokio::io::duplex(1024);
+    g.dialer.forward(9090, Box::new(end)).unwrap();
+    let read = tokio::spawn(async move { host.read(&mut [0u8; 16]).await });
+    g.until(|_| read.is_finished().then_some(()))
+        .await
+        .expect("host side left open");
+    assert_eq!(read.await.unwrap().unwrap(), 0);
+    assert!(
+        g.events.0.lock().unwrap().is_empty(),
+        "inbound connections are not egress decisions"
+    );
 }

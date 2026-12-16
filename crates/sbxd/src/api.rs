@@ -8,8 +8,9 @@ use futures::{Stream, StreamExt, future, stream};
 use sbx_driver::VmStatus;
 use sbx_proto::v1::{
     Check, CreateRequest, ExecInput, ExecOutput, GetRequest, InfoRequest, InfoResponse,
-    ListRequest, ListResponse, RemoveRequest, RemoveResponse, Sandbox, StartRequest, State,
-    StopRequest, exec_input, sandboxes_server::Sandboxes, system_server::System,
+    ListRequest, ListResponse, PortsRequest, PortsResponse, PublishedPort, RemoveRequest,
+    RemoveResponse, Sandbox, StartRequest, State, StopRequest, exec_input,
+    sandboxes_server::Sandboxes, system_server::System,
 };
 use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
@@ -24,7 +25,7 @@ use sbx_proto::v1::{
 use tokio::sync::broadcast;
 
 use crate::connlog::Entry;
-use crate::daemon::{CreateSpec, Daemon, Error, View};
+use crate::daemon::{CreateSpec, Daemon, Error, PortState, PortView, View};
 
 impl From<Error> for Status {
     fn from(e: Error) -> Self {
@@ -46,6 +47,29 @@ impl From<Error> for Status {
             Error::Store(_) | Error::Driver(_) | Error::Io { .. } => Status::internal(msg),
         }
     }
+}
+
+fn port_proto(v: PortView) -> PublishedPort {
+    let (state, bound_port, error) = match v.state {
+        PortState::Active(addr) => ("active", u32::from(addr.port()), String::new()),
+        PortState::Inactive => ("inactive", 0, String::new()),
+        PortState::Failed(e) => ("failed", 0, e),
+    };
+    PublishedPort {
+        host_ip: v.port.host_ip.to_string(),
+        host_port: v.port.host_port.into(),
+        sandbox_port: v.port.sandbox_port.into(),
+        protocol: "tcp4".into(),
+        state: state.into(),
+        bound_port,
+        error,
+    }
+}
+
+fn ports_response(ports: Vec<PortView>) -> Response<PortsResponse> {
+    Response::new(PortsResponse {
+        ports: ports.into_iter().map(port_proto).collect(),
+    })
 }
 
 fn to_proto(v: View) -> Sandbox {
@@ -78,6 +102,7 @@ fn to_proto(v: View) -> Sandbox {
             })
             .collect(),
         git_clone: r.git_clone,
+        ports: v.ports.into_iter().map(port_proto).collect(),
     }
 }
 
@@ -131,9 +156,35 @@ impl Sandboxes for Api {
                 memory_mib: r.memory_mib,
                 mounts: r.mounts,
                 git_clone: r.git_clone,
+                publish: r.publish,
             })
             .await?;
         Ok(Response::new(self.sandbox(v)))
+    }
+
+    async fn publish_ports(
+        &self,
+        req: Request<PortsRequest>,
+    ) -> Result<Response<PortsResponse>, Status> {
+        let r = req.into_inner();
+        Ok(ports_response(self.d.publish(&r.sandbox, &r.specs).await?))
+    }
+
+    async fn unpublish_ports(
+        &self,
+        req: Request<PortsRequest>,
+    ) -> Result<Response<PortsResponse>, Status> {
+        let r = req.into_inner();
+        Ok(ports_response(
+            self.d.unpublish(&r.sandbox, &r.specs).await?,
+        ))
+    }
+
+    async fn list_ports(
+        &self,
+        req: Request<GetRequest>,
+    ) -> Result<Response<PortsResponse>, Status> {
+        Ok(ports_response(self.d.ports(&req.into_inner().sandbox)?))
     }
 
     async fn get(&self, req: Request<GetRequest>) -> Result<Response<Sandbox>, Status> {
