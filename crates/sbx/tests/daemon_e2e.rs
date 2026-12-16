@@ -595,6 +595,72 @@ async fn egress_policy_lifecycle() {
     h.shutdown().await;
 }
 
+/// Plays the guest on a VM's network device: an ARP request for the
+/// gateway, which a live gateway answers with its own MAC address.
+async fn gateway_answers(driver: &FakeDriver, id: &str) -> bool {
+    use sbx_gateway::{GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
+    let fd = driver
+        .take_guest_network(id)
+        .expect("the VM has a network device");
+    let std = std::os::unix::net::UnixDatagram::from(fd);
+    std.set_nonblocking(true).unwrap();
+    let guest = tokio::net::UnixDatagram::from_std(std).unwrap();
+    let mac = [0x02, 0, 0, 0, 0, 0x15];
+    let mut arp = vec![0xff; 6];
+    arp.extend(mac);
+    arp.extend([0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, 0, 1]);
+    arp.extend(mac);
+    arp.extend(GUEST_IP.octets());
+    arp.extend([0; 6]);
+    arp.extend(GATEWAY_IP.octets());
+    guest.send(&arp).await.unwrap();
+    let mut buf = [0u8; 2048];
+    let Ok(Ok(n)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), guest.recv(&mut buf)).await
+    else {
+        return false;
+    };
+    let reply = &buf[..n];
+    n >= 42
+        && reply[12..14] == [0x08, 0x06]
+        && reply[20..22] == [0, 2]
+        && reply[22..28] == GATEWAY_MAC
+}
+
+#[tokio::test]
+async fn each_boot_gets_a_gateway() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    let spec = h.driver.spec(&s.id).unwrap();
+    assert!(spec.network);
+    assert!(
+        spec.cmdline.contains(&sbx_gateway::guest_cmdline()),
+        "{}",
+        spec.cmdline
+    );
+
+    for _boot in 0..2 {
+        c.start(StartRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap();
+        assert!(
+            gateway_answers(&h.driver, &s.id).await,
+            "no gateway on the VM's network"
+        );
+        c.stop(StopRequest {
+            sandbox: s.name.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    }
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn rejects_bad_mounts() {
     let mut h = harness().await;

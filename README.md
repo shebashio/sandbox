@@ -6,14 +6,15 @@ disk, no path back to the host. CLI `sbx`, daemon `sbxd`. Rust throughout.
 Design: [docs/design.md](docs/design.md) · Plan: [tasks/todo.md](tasks/todo.md) ·
 Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 
-> Status: **M0–M2 done, M3 in progress** — daemon, API, CLI, fake driver, a
+> Status: **M0–M3 done, M4 in progress** — daemon, API, CLI, fake driver, a
 > real Virtualization.framework microVM on Apple Silicon with exec/shell over
 > vsock, templates pulled from OCI registries and turned into disks in a
 > builder VM after their cosign signature is verified, a per-sandbox state
 > disk, workspaces shared live at their host paths (or cloned with `--clone`)
-> with commands running as an unprivileged `agent` user, and an egress policy
-> (presets and allow/deny rules) ready for the network gateway. No guest
-> network or credentials yet (M4–M5).
+> with commands running as an unprivileged `agent` user, and a guest network
+> that is only a userspace gateway enforcing the egress policy (presets and
+> allow/deny rules). No connection log, published ports or credentials yet
+> (M4 slices 3–4, M5).
 
 ## Layout
 
@@ -24,6 +25,8 @@ Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 | `crates/sbx-proto` | Protobuf API (`sbx.v1`): host API + guest channel, compiled with `protox` (no `protoc` needed) |
 | `crates/sbx-driver` | `Driver` trait every backend implements, plus `FakeDriver` for tests |
 | `crates/driver-vz` | macOS backend on Apple Virtualization.framework (`objc2-virtualization`) |
+| `crates/sbx-policy` | Egress policy: presets, allow/deny rules, hard denies (pure, no I/O) |
+| `crates/sbx-gateway` | A sandbox's whole network: userspace TCP/IP (`smoltcp`) on the VM's only NIC, DNS, policy per connection |
 | `crates/sbx-image` | OCI pull (blobs verified by digest, size-capped) and layer flattening with whiteouts |
 | `crates/sbx-init` | PID 1 in the guest: mounts, reaping, PTY/pipe exec, `Guest` API on vsock |
 | `guest/` | Guest kernel config and the Docker build for the kernel, builder disk and `sbx-init` |
@@ -211,9 +214,22 @@ target/debug/sbx policy ls
 
 Deny beats allow. Private networks, the host, link-local and cloud metadata
 are blocked under every preset. The `balanced` list is in
-`crates/sbx-policy/src/presets.rs`. See [design §7](docs/design.md#7-network-and-egress-policy).
-(The guest has no network device yet; the gateway that enforces this is M4
-slice 2.)
+`crates/sbx-policy/src/presets.rs`. Changes apply to the next DNS lookup and
+connection in every running sandbox.
+
+Inside a sandbox, only TCP gets out, and only where the policy says:
+
+- A name no rule allows does not resolve (NXDOMAIN); an allowed name on a port
+  no rule allows is refused (connection reset). Literal IP addresses need an
+  IP or CIDR rule.
+- TLS connections that ask the server for a different name (SNI) than the one
+  connected to are cut unless that name is allowed too.
+- UDP (other than DNS to the gateway), ICMP and IPv6 do not leave the VM, so
+  `ping` and QUIC fail.
+- The host is `host.docker.internal`, reachable only on ports you allow as
+  `localhost:PORT`: `sbx policy allow network localhost:3000`.
+
+See [design §7](docs/design.md#7-network-and-egress-policy).
 
 ### Why `sbxd` must be signed
 
@@ -245,9 +261,13 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 
 ## Security notes
 
-- **Boundary**: each sandbox is a hardware-virtualized VM. The guest has no
-  network device at all; its only channel to the host is vsock, and the guest
-  API accepts connections only from the host CID.
+- **Boundary**: each sandbox is a hardware-virtualized VM. Its channels to
+  the host are vsock (the guest API accepts connections only from the host
+  CID) and one virtio-net device whose other end is sbxd's userspace gateway,
+  not the host's network: no bridge, NAT or vmnet. Every DNS answer and TCP
+  connection is decided there against the egress policy; the gateway resolves
+  names on the host and checks the resolved addresses again, so DNS rebinding
+  cannot reach private, loopback or metadata addresses.
 - **Local API**: `sbxd` listens on `$SBX_HOME/sbxd.sock` inside a `0700`
   directory; the socket is `0600` and every call is checked against the
   caller's uid (`SO_PEERCRED`/`getpeereid`). sbxd refuses to start if

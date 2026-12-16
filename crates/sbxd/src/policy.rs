@@ -3,7 +3,7 @@
 //! it takes effect.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sbx_policy::{Decision, Destination, Policy, PolicyError, Preset, Resource, Rule, Verdict};
 use tracing::info;
@@ -20,10 +20,13 @@ impl From<PolicyError> for Error {
     }
 }
 
+/// The live policy. Each change swaps in a new [`Arc`], so a reader (the
+/// gateways, on every DNS query and connection) takes a snapshot without
+/// holding the lock.
 #[derive(Debug)]
 pub struct PolicyStore {
     path: PathBuf,
-    policy: Mutex<Policy>,
+    policy: Mutex<Arc<Policy>>,
 }
 
 impl PolicyStore {
@@ -35,26 +38,26 @@ impl PolicyStore {
         };
         Ok(Self {
             path: path.to_owned(),
-            policy: Mutex::new(policy),
+            policy: Mutex::new(Arc::new(policy)),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Policy> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Arc<Policy>> {
         self.policy.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn get(&self) -> Policy {
-        self.lock().clone()
+        Policy::clone(&self.lock())
     }
 
     /// Applies `f` to a copy, saves the copy, and only then makes it live: a
     /// change that fails, or cannot be saved, changes nothing.
     fn update<T>(&self, f: impl FnOnce(&mut Policy) -> Result<T>) -> Result<T> {
         let mut live = self.lock();
-        let mut next = live.clone();
+        let mut next = Policy::clone(&live);
         let out = f(&mut next)?;
         write_json_atomic(&self.path, &next)?;
-        *live = next;
+        *live = Arc::new(next);
         Ok(out)
     }
 
@@ -144,6 +147,12 @@ impl PolicyStore {
 
     pub fn check(&self, dest: &Destination, port: u16, sandbox: Option<&str>) -> Verdict {
         self.lock().check(dest, port, sandbox)
+    }
+}
+
+impl sbx_gateway::PolicySource for PolicyStore {
+    fn current(&self) -> Arc<Policy> {
+        self.lock().clone()
     }
 }
 

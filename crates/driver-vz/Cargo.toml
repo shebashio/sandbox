@@ -45,6 +45,10 @@ objc2-virtualization = { workspace = true, features = [
   "VZEntropyDeviceConfiguration",
   "VZVirtioEntropyDeviceConfiguration",
   "VZMemoryBalloonDeviceConfiguration",
+  "VZNetworkDeviceAttachment",
+  "VZFileHandleNetworkDeviceAttachment",
+  "VZNetworkDeviceConfiguration",
+  "VZVirtioNetworkDeviceConfiguration",
   "VZVirtioTraditionalMemoryBalloonDeviceConfiguration",
 ] }
 sbx-driver.workspace = true

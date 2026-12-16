@@ -297,6 +297,8 @@ impl OciTemplates {
             disks: all,
             shares: Vec::new(),
             console_log: console.to_owned(),
+            // Builds pull nothing: the image is already unpacked.
+            network: false,
         };
         self.driver.create(&spec).await?;
         let result = async {

@@ -17,6 +17,7 @@ hyper-util.workspace = true
 libc.workspace = true
 nix.workspace = true
 sbx-driver.workspace = true
+sbx-gateway.workspace = true
 sbx-image.workspace = true
 sbx-policy.workspace = true
 sbx-proto.workspace = true

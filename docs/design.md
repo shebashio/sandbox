@@ -282,13 +282,61 @@ takes effect) and serves it over the `Policies` API.
   by default; exits 1 when denied), `rm network --id|--resource`, `init`,
   `reset`.
 
-**Gateway (slice 2).** DNS answers allowed names with addresses from
-198.18.0.0/15 mapped to the name per sandbox; a flow to such an address is
-checked by its name and resolved on the host at connect time, and the resolved
-address is checked against hard denies and CIDR denies. This makes policy
-exact per name and stops DNS rebinding. A TLS ClientHello's SNI, when it
-differs from the flow's name, must be allowed too. Raw-IP flows need an IP or
-CIDR rule. UDP and ICMP are dropped.
+**Gateway (as built, slice 2).** `crates/sbx-gateway`, one per running
+sandbox, started by sbxd after the VM boots and stopped with it.
+
+- **Wire**: the driver makes an `AF_UNIX`/`SOCK_DGRAM` socket pair per boot
+  (one Ethernet frame per datagram; send buffer 1 MiB, receive 4 MiB as
+  Virtualization.framework asks). The VM end goes to
+  `VZFileHandleNetworkDeviceAttachment` on a virtio-net device; sbxd takes the
+  host end (`Driver::take_network`). Builder VMs get no device.
+- **Guest addressing**: static, from the kernel command line
+  (`ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off`; `CONFIG_IP_PNP`, no DHCP
+  client). sbx-init writes `/etc/resolv.conf` naming only 10.0.2.2 from
+  `sbx.dns=`.
+- **Frame filter**, before the stack: ARP; IPv4 TCP from 10.0.2.15; UDP to
+  10.0.2.2:53. Everything else (IPv6, ICMP, other UDP, IP fragments, spoofed
+  sources) is dropped unanswered.
+- **Stack**: `smoltcp` with AnyIP and a default route through its own
+  10.0.2.2, so every destination terminates at the gateway. Frames go to it
+  one at a time, so a new listening socket takes exactly the SYN it was made
+  for.
+- **DNS**: a small codec of our own (one question, no compression in the
+  query). An A query for a name `Policy::resolves` allows gets an address from
+  198.18.0.0/15 that stands for that name for this boot (TTL 60 s; the pool
+  wraps after 131 070 names); AAAA and other types for it are NOERROR with no
+  answer; everything else is NXDOMAIN. `host.docker.internal` is 10.0.2.2.
+  Nothing is forwarded.
+- **A SYN** is decided before anything is answered: to a pool address, by its
+  name (`Policy::check`); to 10.0.2.2, as the host's loopback
+  (`Policy::check_host_loopback`: only an allow rule written exactly
+  `localhost:PORT`); otherwise by the literal address (an IP or CIDR rule, and
+  never a hard-denied one, so an unassigned pool address is refused too).
+  Denied: no socket, so the stack answers with RST. Allowed: a listening
+  socket with its SYN-ACK paused while the gateway resolves the name on the
+  host, checks each address again (`Policy::check_resolved`: hard denies and
+  CIDR deny rules) and connects to the first that passes. Only then does the
+  guest get its SYN-ACK; if no address passes or connects (30 s overall), it
+  gets RST, as from a closed port. Server-first protocols work because
+  upstream is connected before the guest's handshake completes.
+- **SNI**: for named and literal-address flows (not the host), the first bytes
+  the guest sends are held until a TLS ClientHello is read (one record, at
+  most 16 KiB). A server name that differs from the connected name must be
+  allowed on that port too; a ClientHello that cannot be read is refused.
+  Other protocols pass unchanged.
+- **Relay**: a Tokio task per connection on a host `TcpStream`, joined to the
+  stack by bounded channels (8 × 16 KiB each way) and one `Notify`;
+  half-closes are carried both ways. At most 1024 connections per sandbox.
+- **Live policy**: the gateway reads a snapshot of sbxd's policy for each DNS
+  query and each new connection; open connections are not cut by a change.
+- **Logs**: `gateway.blocked` (info: sandbox, destination, port, reason,
+  rule) for every refused connection, `gateway.upstream_failed`,
+  `gateway.allowed` and DNS answers at debug.
+
+Parsers (frame, DNS, SNI) have randomized and mutated-input no-panic tests on
+stable Rust; coverage-guided `cargo-fuzz` targets need a nightly toolchain and
+are still to do. `crates/sbx-gateway/tests/gateway.rs` plays the guest with a
+second smoltcp stack over a real socket pair.
 
 **Audit (slice 3)**: one event per connection (sandbox, host, SNI, port,
 rule, verdict, reason, bytes, duration) and `sbx policy log`.

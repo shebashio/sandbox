@@ -104,9 +104,28 @@ pub fn setup() -> std::io::Result<()> {
     {
         warn!(error = %e, "cannot set hostname");
     }
+    if let Some(dns) = cmdline_value(&cmdline, "sbx.dns") {
+        match resolv_conf(dns) {
+            Some(conf) => {
+                if let Err(e) = super::workspace::replace("/etc/resolv.conf", &conf, 0o644) {
+                    warn!(error = %e, "cannot write resolv.conf");
+                }
+            }
+            None => warn!(dns, "ignoring bad sbx.dns"),
+        }
+    }
     super::state::setup(&cmdline).map_err(std::io::Error::other)?;
     info!(kernel = %kernel_release(), "system ready");
     Ok(())
+}
+
+/// `/etc/resolv.conf` naming the sandbox gateway, which answers every query:
+/// one server, no search domains, and no retry against anything else.
+pub fn resolv_conf(dns: &str) -> Option<String> {
+    let ip: std::net::IpAddr = dns.parse().ok()?;
+    Some(format!(
+        "# Written by sbx-init: the sandbox gateway answers all DNS.\nnameserver {ip}\noptions attempts:2 timeout:2\n"
+    ))
 }
 
 /// Value of `key=value` on the kernel command line.
@@ -165,7 +184,18 @@ pub fn fatal() -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::cmdline_value;
+    #![allow(clippy::unwrap_used)]
+    use super::{cmdline_value, resolv_conf};
+
+    #[test]
+    fn resolv_conf_names_only_the_gateway() {
+        let conf = resolv_conf("10.0.2.2").unwrap();
+        assert!(conf.contains("nameserver 10.0.2.2\n"));
+        assert_eq!(conf.matches("nameserver").count(), 1);
+        assert!(!conf.contains("search"));
+        assert_eq!(resolv_conf("10.0.2.2\nnameserver 8.8.8.8"), None);
+        assert_eq!(resolv_conf("gateway"), None);
+    }
 
     #[test]
     fn reads_cmdline_values() {
