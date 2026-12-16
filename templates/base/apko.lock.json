@@ -2,7 +2,7 @@
   "version": "v1",
   "config": {
     "name": "templates/base/apko.yaml",
-    "checksum": "sha256-lXR1RBMnkQgp8sTlrICv5ShV9dCTyY+HQ61gs+3A8WU="
+    "checksum": "sha256-wPM8XfjfLwAQC+GCvS1t+b46FHJ39kfDrOZ5g0Xspyo="
   },
   "contents": {
     "keyring": [
@@ -997,6 +997,25 @@
         "checksum": "Q1+hFSIzQCQh6mEoLE2NUvuI6xwIk="
       },
       {
+        "name": "sudo",
+        "url": "https://packages.wolfi.dev/os/aarch64/sudo-1.9.17_p2-r13.apk",
+        "version": "1.9.17_p2-r13",
+        "architecture": "aarch64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-18231",
+          "checksum": "sha1-xq1LptZ/RO67IdD+C1ixQIBQiF0="
+        },
+        "data": {
+          "range": "bytes=18232-1182003",
+          "checksum": "sha256-N5IHrtoKMw0ZO00rhY8CslPkoIiAp+/mPJFlwcPc2kc="
+        },
+        "checksum": "Q1xq1LptZ/RO67IdD+C1ixQIBQiF0="
+      },
+      {
         "name": "wolfi-baselayout",
         "url": "https://packages.wolfi.dev/os/x86_64/wolfi-baselayout-20230201-r31.apk",
         "version": "20230201-r31",
@@ -1964,6 +1983,25 @@
           "checksum": "sha256-YbYX4rVcAIOMXwb88I+TKiN13sRRgTMuT2KLN5rooyE="
         },
         "checksum": "Q1Bhy0aoCeV9uUS7p1SuCleVdSDzk="
+      },
+      {
+        "name": "sudo",
+        "url": "https://packages.wolfi.dev/os/x86_64/sudo-1.9.17_p2-r13.apk",
+        "version": "1.9.17_p2-r13",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-18196",
+          "checksum": "sha1-i4UeTUg6a1IsoGQx0D450OuVl4s="
+        },
+        "data": {
+          "range": "bytes=18197-1242906",
+          "checksum": "sha256-VeS8PGg/s+8Weh25Bg6iQBz/ulZwuuPazLIvQa0pk1Q="
+        },
+        "checksum": "Q1i4UeTUg6a1IsoGQx0D450OuVl4s="
       }
     ]
   }

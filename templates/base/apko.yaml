@@ -17,6 +17,7 @@ contents:
     - git
     - jq
     - openssh-client
+    - sudo
 
 accounts:
   run-as: "0"
