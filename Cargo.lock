@@ -3354,8 +3354,10 @@ dependencies = [
  "crossterm",
  "hyper-util",
  "sbx-driver",
+ "sbx-policy",
  "sbx-proto",
  "sbxd",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -3414,6 +3416,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sbx-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sbx-proto"
 version = "0.1.0"
 dependencies = [
@@ -3439,6 +3450,7 @@ dependencies = [
  "nix 0.32.0",
  "sbx-driver",
  "sbx-image",
+ "sbx-policy",
  "sbx-proto",
  "serde",
  "serde_json",

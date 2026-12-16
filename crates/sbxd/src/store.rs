@@ -137,17 +137,24 @@ impl Store {
     }
 }
 
-/// Writes atomically: temp file in the same directory, fsync, rename.
 fn persist(path: &Path, records: &[Record]) -> Result<(), StoreError> {
+    write_json_atomic(
+        path,
+        &File {
+            version: FILE_VERSION,
+            sandboxes: records.to_vec(),
+        },
+    )
+}
+
+/// Writes `value` as JSON atomically, private to the user: temp file in the
+/// same directory (0600), fsync, rename.
+pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    let body = File {
-        version: FILE_VERSION,
-        sandboxes: records.to_vec(),
-    };
-    serde_json::to_writer_pretty(&mut tmp, &body)?;
+    serde_json::to_writer_pretty(&mut tmp, value)?;
     tmp.write_all(b"\n")?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;

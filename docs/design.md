@@ -244,37 +244,61 @@ with `:ro`. The CLI canonicalizes host paths; sbxd validates them again.
 
 ## 7. Network and egress policy
 
+Modelled on Docker Sandboxes' network policy (sbx 0.56). Plan and slices:
+`tasks/todo.md` M4.
+
 - The guest has one virtio-net device. Its other end is a frame pipe
   (`VZFileHandleNetworkDeviceAttachment` on macOS; vhost-user-net or a tap in a
   private netns on Linux) into `sbx-gateway`. **No vmnet, no bridge, no OS NAT.**
-- The gateway runs a userspace TCP/IP stack (`smoltcp`), acts as the guest's
-  DHCP server, router and DNS server, and opens every upstream connection
-  itself — so every flow passes the policy check.
+- The gateway runs a userspace TCP/IP stack (`smoltcp`), is the guest's router
+  and DNS server, and opens every upstream connection itself, so every flow
+  passes the policy check.
 
-```yaml
-# .sbx/policy.yaml (project) — merged over the template's defaults
-egress:
-  default: deny
-  allow:
-    - api.anthropic.com
-    - "*.githubusercontent.com"
-    - github.com
-    - registry.npmjs.org
-    - pypi.org
-    - files.pythonhosted.org
-    - crates.io
-    - static.crates.io
-inbound:
-  ports: [3000]    # forwarded to 127.0.0.1 on the host only, on request
-```
+**Policy (as built, slice 1).** `sbx-policy` is pure Rust (no I/O); sbxd keeps
+one policy in `$SBX_HOME/policy.json` (0600, written atomically before a change
+takes effect) and serves it over the `Policies` API.
 
-- **Hard denies, not overridable by any policy file**: link-local and cloud
-  metadata (`169.254.0.0/16`), RFC1918, CGNAT, host loopback (except explicitly
-  forwarded ports), IPv6 ULA/link-local.
-- DNS answers only for allowed names; everything else is NXDOMAIN. Connections
-  to raw IPs are denied unless the IP is explicitly allowed.
-- Each connection → audit event (sandbox, host, port, SNI, bytes, verdict).
-- `sbx policy log -f` shows denials live; `sbx policy allow <host>` adds a rule.
+- **Presets**: `allow-all` (`**`), `balanced` (the list in
+  `crates/sbx-policy/src/presets.rs`: AI APIs, code hosts, language and OS
+  package repositories, container registries, certificate status), `deny-all`.
+  No preset means **no network**; `sbx run` asks for one on a terminal and
+  refuses otherwise.
+- **Rules**: `sbx policy allow|deny network [--sandbox S] RES[,RES]`.
+  Resources: `host`, `*.one-level`, `**.any-depth` (wildcards never cover the
+  apex), `host:port`, IPv4/IPv6 CIDR (`[v6]:port`), `**`. Case-insensitive; a
+  bare `*` is refused. Global unless `--sandbox`; a sandbox's rules are
+  removed with it.
+- **Evaluation**: deny beats allow from any scope; otherwise the first allow
+  that matches; otherwise "no matching allow rule (default deny)". The same
+  resource cannot be allowed and denied in one scope.
+- **Hard denies, under every preset**: 0/8, 10/8, 100.64/10, 127/8,
+  169.254/16 (cloud metadata), 172.16/12, 192.0.0/24, 192.168/16, 198.18/15
+  (reserved for the gateway's name addresses), multicast, 240/4; `::`, `::1`,
+  fc00::/7, fe80::/10, ff00::/8, AWS's fd00:ec2::254; IPv4-mapped and NAT64
+  addresses by their IPv4 address; `localhost` and `*.localhost`.
+- **DNS** (slice 2) answers only names some allow rule covers and no portless
+  deny rule covers; everything else is NXDOMAIN.
+- `sbx policy ls [SANDBOX] [--json]`, `check network host[:port]` (port 443
+  by default; exits 1 when denied), `rm network --id|--resource`, `init`,
+  `reset`.
+
+**Gateway (slice 2).** DNS answers allowed names with addresses from
+198.18.0.0/15 mapped to the name per sandbox; a flow to such an address is
+checked by its name and resolved on the host at connect time, and the resolved
+address is checked against hard denies and CIDR denies. This makes policy
+exact per name and stops DNS rebinding. A TLS ClientHello's SNI, when it
+differs from the flow's name, must be allowed too. Raw-IP flows need an IP or
+CIDR rule. UDP and ICMP are dropped.
+
+**Audit (slice 3)**: one event per connection (sandbox, host, SNI, port,
+rule, verdict, reason, bytes, duration) and `sbx policy log`.
+**Inbound (slice 4)**: `-p` / `sbx port publish`, bound to 127.0.0.1 by
+default.
+
+**Differences from Docker**: one userspace stack instead of a forward proxy
+plus transparent path (TLS termination comes with credentials, M5); hard
+denies hold even under `allow-all`; the balanced list is published; no policy
+file in the project (rules are managed through the CLI, as in Docker).
 
 ## 8. Credentials
 
@@ -313,7 +337,7 @@ sbx exec [-u U] [-w D] <sbx> -- <cmd>  run a command (as agent; -u root)
 sbx shell [-u U] [-w D] <sbx>   interactive shell
 sbx stop|start|rm <sbx>         lifecycle (stop saves state for fast resume)
 sbx logs <sbx> [-f]             agent + system logs
-sbx policy show|allow|deny|log  egress policy
+sbx policy init|reset|allow|deny|rm|ls|check|log  egress policy
 sbx secret set|ls|rm <name>     credentials (values never printed)
 sbx sync pull|push <sbx>        copy/git workspace modes
 sbx template ls|pull|build      templates

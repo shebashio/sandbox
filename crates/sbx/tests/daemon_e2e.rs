@@ -398,6 +398,204 @@ async fn clone_shares_the_repository_read_only() {
 }
 
 #[tokio::test]
+async fn egress_policy_lifecycle() {
+    use sbx_proto::v1::{
+        AddRulesRequest, CheckPolicyRequest, Decision, GetPolicyRequest, InitPolicyRequest,
+        RemoveRulesRequest, ResetPolicyRequest, remove_rules_request::By,
+    };
+    let mut h = harness().await;
+    let req = h.create_req();
+    let s = h.client.sandboxes.create(req).await.unwrap().into_inner();
+    let p = &mut h.client.policies;
+
+    // No policy: nothing is allowed, and rules cannot be added yet.
+    let pol = p
+        .get(GetPolicyRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(pol.preset.is_empty());
+    let check = |target: &str, sandbox: &str| CheckPolicyRequest {
+        target: target.into(),
+        sandbox: sandbox.into(),
+    };
+    assert!(
+        !p.check(check("github.com", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    let add = |d: Decision, res: &[&str], sandbox: &str| AddRulesRequest {
+        decision: d.into(),
+        resources: res.iter().map(|r| (*r).to_owned()).collect(),
+        sandbox: sandbox.into(),
+    };
+    let err = p
+        .add_rules(add(Decision::Allow, &["a.com"], ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Presets.
+    let err = p
+        .init(InitPolicyRequest {
+            preset: "open".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let pol = p
+        .init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pol.preset, "balanced");
+    assert!(pol.rules.iter().all(|r| r.origin == "default"));
+    let err = p
+        .init(InitPolicyRequest {
+            preset: "deny-all".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let v = p.check(check("github.com", "")).await.unwrap().into_inner();
+    assert!(v.allowed, "{}", v.reason);
+    assert_eq!((v.destination.as_str(), v.port), ("github.com", 443));
+    let v = p
+        .check(check("169.254.169.254:80", ""))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!v.allowed);
+    assert!(v.reason.contains("always blocked"), "{}", v.reason);
+
+    // A sandbox-scoped rule, named by sandbox name, shown with that name.
+    let added = p
+        .add_rules(add(
+            Decision::Allow,
+            &["example.com, *.example.org:8443"],
+            &s.name,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(added.rules.len(), 2);
+    assert_eq!(added.rules[1].resource, "*.example.org:8443");
+    assert_eq!(
+        (
+            added.rules[0].sandbox_id.as_str(),
+            added.rules[0].sandbox_name.as_str()
+        ),
+        (s.id.as_str(), s.name.as_str())
+    );
+    assert!(
+        p.check(check("example.com", &s.name))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    assert!(
+        !p.check(check("example.com", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    let scoped = p
+        .get(GetPolicyRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(scoped.rules.len(), pol.rules.len() + 2);
+
+    // Deny beats allow; a contradiction in one scope is refused.
+    p.add_rules(add(Decision::Deny, &["github.com:22"], ""))
+        .await
+        .unwrap();
+    assert!(
+        !p.check(check("github.com:22", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    let err = p
+        .add_rules(add(Decision::Allow, &["github.com:22"], ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let err = p
+        .add_rules(add(Decision::Allow, &["*"], ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let err = p
+        .add_rules(add(Decision::Allow, &["x.com"], "no-such-sandbox"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+
+    // Removal by resource and id.
+    let gone = p
+        .remove_rules(RemoveRulesRequest {
+            by: Some(By::Resource("github.com:22".into())),
+            sandbox: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(gone.removed.len(), 1);
+    let gone = p
+        .remove_rules(RemoveRulesRequest {
+            by: Some(By::Id(added.rules[1].id.clone())),
+            sandbox: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(gone.removed[0].resource, "*.example.org:8443");
+
+    // Removing the sandbox removes its own rules.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let p = &mut h.client.policies;
+    let all = p
+        .get(GetPolicyRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        all.rules.iter().all(|r| r.sandbox_id.is_empty()),
+        "{:?}",
+        all.rules
+    );
+
+    // Reset: back to no network.
+    p.reset(ResetPolicyRequest {}).await.unwrap();
+    assert!(
+        !p.check(check("github.com", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn rejects_bad_mounts() {
     let mut h = harness().await;
     let extra = tempfile::tempdir().unwrap();

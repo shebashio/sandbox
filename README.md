@@ -11,8 +11,9 @@ Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 > vsock, templates pulled from OCI registries and turned into disks in a
 > builder VM after their cosign signature is verified, a per-sandbox state
 > disk, workspaces shared live at their host paths (or cloned with `--clone`)
-> with commands running as an unprivileged `agent` user. No network or
-> credentials yet (M4–M5).
+> with commands running as an unprivileged `agent` user, and an egress policy
+> (presets and allow/deny rules) ready for the network gateway. No guest
+> network or credentials yet (M4–M5).
 
 ## Layout
 
@@ -194,6 +195,25 @@ sandbox is refused. `sbx rm` removes the remote.
 target/debug/sbx run --clone base ~/code/myproject
 PATH="$PWD/target/debug:$PATH" git -C ~/code/myproject fetch sandbox-myproject-base
 ```
+
+### Egress policy
+
+Sandboxes are deny-by-default on the network, as in Docker Sandboxes. Pick a
+preset once (`sbx run` asks on a terminal):
+
+```bash
+target/debug/sbx policy init balanced     # or allow-all, deny-all
+target/debug/sbx policy allow network api.example.com,**.example.org:443
+target/debug/sbx policy deny network --sandbox myproject-base github.com:22
+target/debug/sbx policy check network example.com   # exit 1 when denied
+target/debug/sbx policy ls
+```
+
+Deny beats allow. Private networks, the host, link-local and cloud metadata
+are blocked under every preset. The `balanced` list is in
+`crates/sbx-policy/src/presets.rs`. See [design §7](docs/design.md#7-network-and-egress-policy).
+(The guest has no network device yet; the gateway that enforces this is M4
+slice 2.)
 
 ### Why `sbxd` must be signed
 
