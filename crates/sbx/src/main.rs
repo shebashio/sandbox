@@ -112,6 +112,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: sbx::policy::PolicyCmd,
     },
+    /// Credentials kept on the host; sandboxes only see placeholders.
+    Secret {
+        #[command(subcommand)]
+        cmd: sbx::secrets::SecretCmd,
+    },
     /// Check that this machine can run sandboxes.
     Doctor,
 }
@@ -348,6 +353,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Port { cmd } => sbx::ports::run(&mut c, cmd).await,
         Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
+        Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
         Cmd::Doctor => unreachable!("handled above"),
     }
 }

@@ -202,7 +202,7 @@ pub fn log_table(entries: &[LogEntry], now_ms: i64) -> String {
                 log_sandbox(e).to_owned(),
                 log_host(e),
                 or_dash(&e.rule).to_owned(),
-                e.reason.clone(),
+                reason_with_secrets(e),
                 ago(e.last_seen_ms, now_ms),
                 e.count.to_string(),
             ]
@@ -251,6 +251,15 @@ pub fn log_table(entries: &[LogEntry], now_ms: i64) -> String {
     out
 }
 
+/// The reason, noting any stored secret the gateway sent.
+fn reason_with_secrets(e: &LogEntry) -> String {
+    if e.secrets.is_empty() {
+        e.reason.clone()
+    } else {
+        format!("{}; secret: {}", e.reason, e.secrets.join(", "))
+    }
+}
+
 fn null_if_empty(s: &str) -> serde_json::Value {
     if s.is_empty() {
         serde_json::Value::Null
@@ -278,6 +287,7 @@ pub fn log_entry_json(e: &LogEntry) -> serde_json::Value {
         "bytes_up": e.bytes_up,
         "bytes_down": e.bytes_down,
         "duration_ms": e.duration_ms,
+        "secrets": e.secrets,
     })
 }
 
@@ -311,7 +321,7 @@ pub fn log_line(e: &LogEntry) -> String {
     if !e.rule.is_empty() {
         line.push_str(&format!(" rule={}", e.rule));
     }
-    line.push_str(&format!(" ({})", e.reason));
+    line.push_str(&format!(" ({})", reason_with_secrets(e)));
     if e.port != 0 && e.allowed {
         line.push_str(&format!(
             " up={} down={} {}ms",

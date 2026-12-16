@@ -192,6 +192,7 @@ pub fn guest_request(rec: &Record, uid: u32, gid: u32) -> PrepareWorkspacesReque
         gid,
         mounts: guest_mounts(rec),
         git_clone: rec.git_clone,
+        ca_pem: String::new(),
     }
 }
 

@@ -31,6 +31,9 @@ pub struct Paths {
     pub trust_file: PathBuf,
     /// Egress policy (JSON, written by sbxd only).
     pub policy_file: PathBuf,
+    /// Secrets, when they are kept in a file rather than the keychain
+    /// (mode 0600).
+    pub secrets_file: PathBuf,
 }
 
 /// Default home: `$SBX_HOME`, else the platform data dir + `sbx`
@@ -50,6 +53,7 @@ impl Paths {
             builds: home.join("templates").join("builds"),
             trust_file: home.join("trust.json"),
             policy_file: home.join("policy.json"),
+            secrets_file: home.join("secrets.json"),
             guest: guest.unwrap_or_else(|| home.join("guest")),
             home,
         }

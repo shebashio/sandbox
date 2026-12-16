@@ -279,6 +279,15 @@ impl Guest for FakeGuest {
             let _ = tx
                 .send(out(exec_output::Output::Stdout(banner.into_bytes())))
                 .await;
+            // `env` prints the environment it was given, like the real one.
+            if start.argv == ["env"] {
+                let mut vars: Vec<_> = start.env.iter().collect();
+                vars.sort();
+                let text: String = vars.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+                let _ = tx
+                    .send(out(exec_output::Output::Stdout(text.into_bytes())))
+                    .await;
+            }
             while let Ok(Some(msg)) = input.message().await {
                 match msg.input {
                     Some(exec_input::Input::Stdin(b)) => {

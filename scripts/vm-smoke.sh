@@ -21,6 +21,8 @@ extra_rw="$(mktemp -d)"
 repo="$(mktemp -d)"
 log="${home}/sbxd.log"
 export SBX_HOME="${home}/h"
+# Secrets in a file in the throwaway home, never your login keychain.
+export SBX_SECRET_STORE=file
 cleanup() {
   [[ -n "${http_pid:-}" ]] && kill "${http_pid}" 2>/dev/null || true
   [[ -n "${pid:-}" ]] && kill "${pid}" 2>/dev/null && wait "${pid}" 2>/dev/null || true
@@ -60,6 +62,7 @@ echo "    ${out} (in $(( $(date +%s) - start ))s)"
 [[ "${out}" == "Linux aarch64" ]] || fail "unexpected uname: ${out}"
 
 name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
+id="$(sbx ls | awk 'NR>1 {print $2; exit}')"
 
 echo "==> template"
 grep -q '"image.verified"' "${log}" || grep -q 'image.verified' "${log}" || fail "base was not signature-verified"
@@ -137,6 +140,48 @@ kill "${http_pid}" 2>/dev/null || true
 wait "${http_pid}" 2>/dev/null || true
 http_pid=
 sbx policy reset --force >/dev/null && sbx policy init balanced >/dev/null || fail "back to balanced"
+
+echo "==> secrets"
+placeholder=gho_sbxproxymanaged000000000000000000000
+fake=gho_notarealtoken0123456789abcdef012345
+[[ "$(sbx secret ls)" == "No secrets stored."* ]] || fail "secret ls is not empty"
+printf '%s\n' "${fake}" | sbx secret set github >/dev/null 2>&1 || fail "secret set github"
+set +e; printf 'other-value-123\n' | sbx secret set github >/dev/null 2>&1; code=$?; set -e
+[[ ${code} != 0 ]] || fail "a piped secret replaced the stored one without --force"
+sbx secret ls | grep -Eq '^\(global\) +github +\(stored\)' || fail "secret ls: $(sbx secret ls)"
+sbx secret ls --json | grep -q "${fake}" && fail "secret ls --json shows the value"
+# The sandbox holds the placeholder; the value is nowhere in it.
+[[ "$(sbx exec -T "${name}" -- sh -c 'echo $GH_TOKEN' < /dev/null)" == "${placeholder}" ]] \
+  || fail "GH_TOKEN in the sandbox is not the placeholder"
+sbx exec -T -u root "${name}" -- sh -c 'cat /proc/[0-9]*/environ; env' < /dev/null 2>/dev/null \
+  | tr '\0' '\n' | grep -q "${fake}" && fail "the secret value is inside the sandbox"
+# Only the service's own hosts are opened, with the sandbox's CA; others are not.
+issuer() { sbx exec -T "${name}" -- sh -c "curl -sv -m 10 -o /dev/null https://$1/ 2>&1 | grep -i 'issuer:'" < /dev/null || true; }
+[[ "$(issuer api.github.com)" == *"sbx sandbox ${id} CA"* ]] || fail "api.github.com not intercepted: $(issuer api.github.com)"
+[[ "$(issuer registry.npmjs.org)" != *"sbx sandbox"* ]] || fail "registry.npmjs.org was intercepted"
+# Re-encrypted to the real api.github.com, verified with the host's trust settings.
+[[ "$(gcurl https://api.github.com/zen)" == "200 0" ]] || fail "intercepted HTTPS to api.github.com failed"
+# The placeholder is swapped for the stored value: GitHub refuses the fake
+# token (401), and the log says the github secret went out.
+[[ "$(gcurl -H "Authorization: Bearer ${placeholder}" https://api.github.com/user)" == "401 0" ]] \
+  || fail "request with the placeholder did not reach GitHub"
+# A connection is logged once it closes, which can trail curl's exit.
+logged_secret() {
+  sbx policy log --json | python3 -c '
+import json, sys
+log = json.load(sys.stdin)
+sys.exit(0 if any(e["host"] == "api.github.com" and "github" in e["secrets"] for e in log["allowed"]) else 1)
+'
+}
+for _ in 1 2 3 4 5 6 7 8 9 10; do logged_secret && break; sleep 1; done
+logged_secret || fail "policy log does not record the github secret: $(sbx policy log --json)"
+# A placeholder outside its header is refused by the gateway.
+[[ "$(gcurl "https://api.github.com/user?access_token=${placeholder}")" == "403 0" ]] \
+  || fail "a placeholder in the URL was not refused"
+# Removing it takes effect at once.
+sbx secret rm github 2>/dev/null || fail "secret rm"
+[[ -z "$(sbx exec -T "${name}" -- sh -c 'echo $GH_TOKEN' < /dev/null)" ]] || fail "GH_TOKEN still set after rm"
+[[ "$(issuer api.github.com)" != *"sbx sandbox"* ]] || fail "api.github.com still intercepted after rm"
 
 echo "==> ports"
 # A server in the guest on 0.0.0.0 (the template has none: build a tiny one

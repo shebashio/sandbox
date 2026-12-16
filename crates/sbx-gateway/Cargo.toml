@@ -9,9 +9,19 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 libc.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 sbx-policy.workspace = true
 smoltcp.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

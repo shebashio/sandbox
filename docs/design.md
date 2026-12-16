@@ -391,22 +391,40 @@ file in the project (rules are managed through the CLI, as in Docker).
 
 ## 8. Credentials
 
-Secrets **never enter the VM**.
+Secrets **never enter the VM**. As built (M5):
 
-1. Register once: `sbx secret set anthropic` (macOS Keychain locally via
-   `security-framework`; Secrets Manager / Vault for hosted). Values are read
-   from stdin and never printed.
-2. A template declares which hosts each credential is for, e.g.
-   `anthropic → api.anthropic.com, header x-api-key`.
-3. The guest gets a per-sandbox CA (`rcgen`) in its trust store and a
-   **placeholder** (`sbx-placeholder-anthropic`) in the env var the agent expects.
-4. For those named hosts only, the gateway terminates TLS (`rustls`), swaps the
-   placeholder for the real secret, and re-encrypts upstream. All other hosts
-   are passed through untouched — no interception.
-5. Every swap is an audit event (never the value). A sandbox can be revoked mid-run.
+1. Register once: `sbx secret set <service> [--sandbox S]`, read from a hidden
+   prompt or stdin, never printed. Stored in the macOS login keychain
+   (`security-framework`, service `dev.shebash.sbx`, account
+   `global/<svc>` or `sandbox/<id>/<svc>`), or a 0600 JSON file with
+   `SBX_SECRET_STORE=file` (the only store on Linux; Secrets Manager / Vault
+   for hosted). Sandbox scope beats global; sandbox secrets go with `sbx rm`.
+2. The service table (`crates/sbxd/src/secrets.rs`) fixes, per service, its
+   hosts, env vars and auth headers, as Docker Sandboxes does for its built-in
+   providers (anthropic, github, google, groq, mistral, openai, openrouter,
+   xai, …). Custom services are not supported yet.
+3. Each sandbox gets its own CA (`rcgen`, ECDSA P-256, `CN=sbx sandbox <id> CA`,
+   path length 0). sbx-init installs the certificate at `/etc/sbx/ca.pem` and
+   appends it to the system bundle; exec sets `SSL_CERT_FILE`,
+   `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+   `GIT_SSL_CAINFO`, and the service's env vars to a **placeholder** (shaped
+   like a real key where tools check the prefix, e.g. `sk-ant-…`, `gho_…`).
+4. The gateway intercepts a connection only when it is to a host name on port
+   443 and that name belongs to a service with a stored secret; this is
+   decided per connection, so `set`/`rm` act on running sandboxes. It
+   terminates TLS (`rustls`, ALPN `http/1.1`) with a leaf issued for that name,
+   and proxies HTTP/1.1 (`hyper`, upgrades passed through) over a fresh TLS
+   connection verified with the host trust store (`rustls-platform-verifier`).
+   In each request the placeholder is replaced in the service's auth headers
+   (raw, `Bearer`, or inside `Basic`); a placeholder anywhere else (URL, other
+   headers) gets a 403. All other connections are relayed byte for byte.
+5. Every swap is a `gateway.secret` log event and the connection's policy log
+   row lists the services used (never the value).
 
 An agent that dumps its environment or memory finds only placeholders; a
-compromised sandbox cannot exfiltrate a usable key.
+compromised sandbox cannot exfiltrate a usable key. Known gaps: responses are
+not scanned for an echoed value; no name constraints on the CA (it is trusted
+only inside its own VM); HTTP/2 to intercepted hosts is negotiated down.
 
 ## 9. Private Docker engine
 

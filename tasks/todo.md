@@ -108,9 +108,11 @@ Slice 4 — inbound ports
 Later (not M4): approval requests for blocked hosts (Docker's balanced/deny-all flow), UDP egress (experimental in Docker), HTTP method/path rules and TLS termination (M5, with credentials).
 
 ## M5 — Credentials · LAB-8
-- [ ] Keychain-backed `sbx secret set/ls/rm`
-- [ ] Per-sandbox CA (`rcgen`), placeholder env vars, `rustls` header swap for named hosts only
-- [ ] Tests: secret never appears in guest env, disk, or logs
+- [x] Keychain-backed `sbx secret set/ls/rm` (global or `--sandbox`; file store with `SBX_SECRET_STORE=file`, the Linux default)
+- [x] Per-sandbox CA (`rcgen`), placeholder env vars, `rustls` header swap for named hosts only (HTTPS on 443, per connection; 403 for a placeholder in the URL or an unbound header)
+- [x] Tests: secret never appears in guest env, disk, or logs (daemon e2e with the fake driver, gateway e2e over smoltcp, hardware smoke against api.github.com with a fake token)
+
+Later (not M5): custom services, response scanning for echoed values, HTTP/2 to intercepted hosts, Secrets Manager / Vault for hosted.
 
 ## M6 — Private Docker + agent templates · LAB-9
 - [ ] dockerd in guest supervised by `sbx-init`

@@ -23,6 +23,7 @@ use tracing::{debug, info};
 use crate::dns::{FakeDns, Outcome};
 use crate::events::{ConnEvent, EventSink, RuleRef};
 use crate::filter::{self, Frame};
+use crate::intercept::{self, Credentials, HTTPS_PORT, Interception};
 use crate::sni::{self, Peek};
 use crate::upstream::Conn;
 use crate::{
@@ -174,6 +175,8 @@ struct Relay {
     sni: Option<String>,
     bytes_up: u64,
     bytes_down: u64,
+    /// Services whose secret an intercepted connection carried.
+    secrets: Option<Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>>,
     task: AbortHandle,
 }
 
@@ -205,7 +208,8 @@ impl From<&str> for Refusal {
     }
 }
 
-type Connected = (FlowKey, Result<Box<dyn Conn>, Failure>);
+/// An upstream connection, and whether to intercept it for credentials.
+type Connected = (FlowKey, Result<(Box<dyn Conn>, bool), Failure>);
 
 enum Event {
     Frames,
@@ -221,6 +225,7 @@ pub(crate) struct Stack {
     policy: Arc<dyn PolicySource>,
     upstream: Arc<dyn Upstream>,
     events: Arc<dyn EventSink>,
+    interception: Option<Interception>,
     socket: UnixDatagram,
     iface: Interface,
     wire: Wire,
@@ -285,6 +290,7 @@ impl Stack {
             policy: config.policy,
             upstream: config.upstream,
             events: config.events,
+            interception: config.interception,
             socket,
             iface,
             wire,
@@ -427,6 +433,7 @@ impl Stack {
             bytes_up: 0,
             bytes_down: 0,
             duration: Duration::ZERO,
+            secrets: Vec::new(),
         };
         if !verdict.allowed {
             emit(
@@ -461,6 +468,11 @@ impl Stack {
         let upstream = self.upstream.clone();
         let policy = self.policy.clone();
         let sandbox = self.sandbox.clone();
+        let credentials = self.interception.as_ref().map(|i| i.credentials.clone());
+        let named = match &plan {
+            Plan::Host(name) => Some(name.clone()),
+            Plan::Ip(_) | Plan::Loopback => None,
+        };
         self.connects.spawn(async move {
             let result = tokio::time::timeout(
                 UPSTREAM_TIMEOUT,
@@ -468,6 +480,13 @@ impl Stack {
             )
             .await
             .unwrap_or_else(|_| Err(Failure::Failed("timed out connecting".into())));
+            let result = match result {
+                Ok(conn) => {
+                    let intercept = intercepts(credentials, &sandbox, named, port).await;
+                    Ok((conn, intercept))
+                }
+                Err(f) => Err(f),
+            };
             (key, result)
         });
         self.flows.insert(
@@ -494,8 +513,8 @@ impl Stack {
             return;
         };
         let socket = self.sockets.get_mut::<tcp::Socket>(flow.handle);
-        let conn = match result {
-            Ok(conn) if socket.state() == tcp::State::SynReceived => conn,
+        let (conn, intercept) = match result {
+            Ok(ok) if socket.state() == tcp::State::SynReceived => ok,
             Ok(_) => {
                 socket.abort();
                 return;
@@ -522,6 +541,7 @@ impl Stack {
                         bytes_up: 0,
                         bytes_down: 0,
                         duration: flow.started.elapsed(),
+                        secrets: Vec::new(),
                     },
                 );
                 socket.abort();
@@ -529,11 +549,21 @@ impl Stack {
             }
         };
         socket.pause_synack(false);
+        let job = match (&self.interception, intercept) {
+            (Some(interception), true) => Some(intercept::Job {
+                sandbox: self.sandbox.clone(),
+                host: flow.dest.clone(),
+                interception: interception.clone(),
+                used: Arc::default(),
+            }),
+            _ => None,
+        };
         flow.state = FlowState::Relaying(start_relay(
             &mut self.relays,
             &self.wake,
             conn,
             flow.check_sni,
+            job,
         ));
     }
 
@@ -617,7 +647,7 @@ impl Stack {
                 && socket.state() == tcp::State::Established
                 && let Some(conn) = conn.take()
             {
-                flow.state = FlowState::Relaying(start_relay(relays, wake, conn, false));
+                flow.state = FlowState::Relaying(start_relay(relays, wake, conn, false, None));
             }
             if let FlowState::Relaying(relay) = &mut flow.state
                 && let Err(refusal) = pump(socket, relay, &flow.dest, flow.port, &**policy, sandbox)
@@ -637,6 +667,7 @@ impl Stack {
                         bytes_up: 0,
                         bytes_down: 0,
                         duration: flow.started.elapsed(),
+                        secrets: Vec::new(),
                     },
                 );
                 socket.abort();
@@ -668,6 +699,7 @@ impl Stack {
                         bytes_up: 0,
                         bytes_down: 0,
                         duration: Duration::ZERO,
+                        secrets: Vec::new(),
                     },
                 ),
                 Outcome::Answered(name, ip) => {
@@ -716,6 +748,16 @@ impl Stack {
                             bytes_up: relay.bytes_up,
                             bytes_down: relay.bytes_down,
                             duration: flow.started.elapsed(),
+                            secrets: relay
+                                .secrets
+                                .map(|used| {
+                                    used.lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .iter()
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         },
                     );
                 }
@@ -967,18 +1009,33 @@ fn emit(events: &dyn EventSink, ev: ConnEvent) {
     events.record(ev);
 }
 
-/// The host side of one connection.
 /// Starts the host side of a connection; `inspect` holds the guest's first
-/// bytes back until its TLS ClientHello has been checked.
+/// bytes back until its TLS ClientHello has been checked. With a `job`, the
+/// connection is opened to inject credentials (see `intercept`): the guest's
+/// bytes go to the interceptor instead of straight upstream.
 fn start_relay(
     relays: &mut JoinSet<()>,
     wake: &Arc<Notify>,
     conn: Box<dyn Conn>,
     inspect: bool,
+    job: Option<intercept::Job>,
 ) -> Relay {
     let (to_up, to_up_rx) = mpsc::channel(CHANNEL_DEPTH);
     let (from_up_tx, from_up) = mpsc::channel(CHANNEL_DEPTH);
-    let task = relays.spawn(relay(conn, to_up_rx, from_up_tx, wake.clone()));
+    let secrets = job.as_ref().map(|j| j.used.clone());
+    let task = match job {
+        None => relays.spawn(relay(conn, to_up_rx, from_up_tx, wake.clone())),
+        Some(job) => {
+            let (guest_end, ours) = tokio::io::duplex(CHUNK * CHANNEL_DEPTH);
+            let wake = wake.clone();
+            relays.spawn(async move {
+                tokio::join!(
+                    relay(Box::new(guest_end), to_up_rx, from_up_tx, wake),
+                    intercept::serve(ours, conn, job),
+                );
+            })
+        }
+    };
     Relay {
         to_up: Some(to_up),
         outgoing: None,
@@ -990,8 +1047,29 @@ fn start_relay(
         sni: None,
         bytes_up: 0,
         bytes_down: 0,
+        secrets,
         task,
     }
+}
+
+/// Whether a connection to `name:port` carries credentials: only names, on
+/// the HTTPS port, that the sandbox has a stored secret for.
+async fn intercepts(
+    credentials: Option<Arc<dyn Credentials>>,
+    sandbox: &str,
+    name: Option<String>,
+    port: u16,
+) -> bool {
+    let (Some(credentials), Some(name)) = (credentials, name) else {
+        return false;
+    };
+    if port != HTTPS_PORT {
+        return false;
+    }
+    let sandbox = sandbox.to_owned();
+    tokio::task::spawn_blocking(move || !credentials.bindings(&sandbox, &name).is_empty())
+        .await
+        .unwrap_or(false)
 }
 
 async fn relay(

@@ -13,9 +13,12 @@ clap.workspace = true
 futures.workspace = true
 async-trait.workspace = true
 hex.workspace = true
+http.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 nix.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 sbx-driver.workspace = true
 sbx-gateway.workspace = true
 sbx-image.workspace = true
@@ -35,6 +38,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 driver-vz.workspace = true
+security-framework.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

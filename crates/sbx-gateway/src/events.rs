@@ -43,6 +43,9 @@ pub struct ConnEvent {
     pub bytes_down: u64,
     /// How long the connection was open. Zero when refused.
     pub duration: Duration,
+    /// Services whose stored secret the gateway sent in place of the
+    /// guest's placeholder on this connection (never the values).
+    pub secrets: Vec<String>,
 }
 
 /// Where events go. Called on the gateway's own task, so it must not block.

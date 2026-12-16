@@ -10,9 +10,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sbx_gateway::tls::{Authority, generate_ca};
 use sbx_gateway::{
-    Config, Conn, ConnEvent, Dialer, EventSink, GATEWAY_IP, GUEST_IP, Gateway, HOST_ALIAS,
-    PolicySource, Upstream,
+    Binding, Config, Conn, ConnEvent, Credentials, Dialer, EventSink, GATEWAY_IP, GUEST_IP,
+    Gateway, HOST_ALIAS, Interception, PolicySource, Upstream,
 };
 use sbx_policy::{Decision, Policy, Preset};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
@@ -203,6 +204,14 @@ enum Lookup {
 
 impl Guest {
     fn start(policy: Arc<LivePolicy>, net: Arc<FakeNet>) -> Self {
+        Self::start_with(policy, net, None)
+    }
+
+    fn start_with(
+        policy: Arc<LivePolicy>,
+        net: Arc<FakeNet>,
+        interception: Option<Interception>,
+    ) -> Self {
         let (host, vm) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let events = Arc::new(Recorder::default());
         let gateway = Gateway::spawn(
@@ -212,6 +221,7 @@ impl Guest {
                 policy,
                 upstream: net,
                 events: events.clone(),
+                interception,
             },
         )
         .unwrap();
@@ -794,4 +804,234 @@ async fn published_ports_reach_the_guest() {
         g.events.0.lock().unwrap().is_empty(),
         "inbound connections are not egress decisions"
     );
+}
+
+// ---- credential injection ----
+
+#[derive(Debug)]
+struct OneSecret;
+
+impl Credentials for OneSecret {
+    fn bindings(&self, sandbox: &str, host: &str) -> Vec<Binding> {
+        if sandbox != "sb1" || host != "api.github.com" {
+            return Vec::new();
+        }
+        vec![Binding {
+            service: "github".into(),
+            placeholder: "gho_placeholder".into(),
+            headers: vec![http::header::AUTHORIZATION],
+            secret: "gho_realsecret".into(),
+        }]
+    }
+}
+
+fn root_store(pem: &str) -> rustls::RootCertStore {
+    use rustls::pki_types::pem::PemObject as _;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes()).unwrap())
+        .unwrap();
+    roots
+}
+
+fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(sbx_gateway::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+/// The real api.github.com, as far as the gateway knows: HTTPS with a
+/// certificate from its own test CA. It answers a request with the request
+/// head it received, and keeps the connection open.
+async fn https_header_echo() -> (SocketAddr, rustls::RootCertStore) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["api.github.com".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let roots = root_store(&cert.pem());
+    let der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    let config = rustls::ServerConfig::builder_with_provider(sbx_gateway::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(s).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", head.len());
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.write_all(&head).await;
+                // Until the client goes.
+                while let Ok(n) = tls.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, roots)
+}
+
+impl Guest {
+    /// Speaks HTTPS over a guest connection with a client that trusts only
+    /// `roots`; returns the response, or the TLS error.
+    async fn https(
+        &mut self,
+        h: SocketHandle,
+        host: &str,
+        roots: rustls::RootCertStore,
+        request: &str,
+    ) -> Result<String, String> {
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned()).unwrap();
+        let mut tls = rustls::ClientConnection::new(Arc::new(client_config(roots)), name).unwrap();
+        let mut sent_request = false;
+        let mut plain = Vec::new();
+        let mut failed = None;
+        self.until(|set| {
+            let s = set.get_mut::<tcp::Socket>(h);
+            while let Ok(b) = s.recv(|b| (b.len(), b.to_vec())) {
+                if b.is_empty() {
+                    break;
+                }
+                let mut rd = &b[..];
+                while !rd.is_empty() {
+                    if tls.read_tls(&mut rd).is_err() {
+                        break;
+                    }
+                    if let Err(e) = tls.process_new_packets() {
+                        failed = Some(e.to_string());
+                    }
+                }
+            }
+            if failed.is_some() {
+                return Some(());
+            }
+            if !tls.is_handshaking() && !sent_request {
+                std::io::Write::write_all(&mut tls.writer(), request.as_bytes()).unwrap();
+                sent_request = true;
+            }
+            let mut buf = [0u8; 4096];
+            loop {
+                match std::io::Read::read(&mut tls.reader(), &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => plain.extend_from_slice(&buf[..n]),
+                }
+            }
+            while tls.wants_write() && s.can_send() {
+                let mut out = Vec::new();
+                tls.write_tls(&mut out).unwrap();
+                s.send_slice(&out).unwrap();
+            }
+            (!s.may_recv() || response_complete(&plain)).then_some(())
+        })
+        .await;
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(String::from_utf8_lossy(&plain).into_owned()),
+        }
+    }
+}
+
+fn response_complete(plain: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(plain);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    head.lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+        })
+        .is_some_and(|n| body.len() >= n)
+}
+
+#[tokio::test]
+async fn secrets_are_swapped_in_for_their_hosts_only() {
+    let net = Arc::new(FakeNet::default());
+    let (server, upstream_roots) = https_header_echo().await;
+    net.name("api.github.com", &[PUBLIC]);
+    net.route(SocketAddr::new(PUBLIC.parse().unwrap(), 443), server);
+    let raw = echo_server().await;
+    net.name("example.org", &["93.184.215.14"]);
+    net.route("93.184.215.14:443".parse().unwrap(), raw);
+
+    let ca = generate_ca("sb1").unwrap();
+    let interception = Interception {
+        credentials: Arc::new(OneSecret),
+        authority: Arc::new(Authority::new("sb1", &ca).unwrap()),
+        upstream_tls: Arc::new(client_config(upstream_roots)),
+    };
+    let p = policy(
+        Preset::Balanced,
+        &[
+            (Decision::Allow, "api.github.com"),
+            (Decision::Allow, "example.org"),
+        ],
+    );
+    let mut g = Guest::start_with(p, net, Some(interception));
+
+    // The guest trusts the sandbox CA, and the placeholder becomes the
+    // secret on the way upstream; other headers are left alone.
+    let ip = g.resolve("api.github.com").await;
+    let h = g.connect(ip, 443).await.expect("allowed");
+    let resp = g
+        .https(
+            h,
+            "api.github.com",
+            root_store(&ca.cert),
+            "GET /user HTTP/1.1\r\nhost: api.github.com\r\nauthorization: Bearer gho_placeholder\r\nuser-agent: test\r\n\r\n",
+        )
+        .await
+        .expect("TLS with the sandbox CA");
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(
+        resp.contains("authorization: Bearer gho_realsecret"),
+        "{resp}"
+    );
+    assert!(!resp.contains("gho_placeholder"), "{resp}");
+    assert!(resp.contains("user-agent: test"), "{resp}");
+    g.close(h).await;
+    let ev = g
+        .event(|e| e.host == "api.github.com" && e.bytes_up > 0)
+        .await;
+    assert_eq!(ev.secrets, ["github"]);
+
+    // A placeholder outside the headers it belongs in is refused.
+    let h = g.connect(ip, 443).await.expect("allowed");
+    let resp = g
+        .https(
+            h,
+            "api.github.com",
+            root_store(&ca.cert),
+            "GET /user?token=gho_placeholder HTTP/1.1\r\nhost: api.github.com\r\n\r\n",
+        )
+        .await
+        .expect("TLS");
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+    // A host with no secret is relayed untouched: the raw server speaks.
+    let ip = g.resolve("example.org").await;
+    let h = g.connect(ip, 443).await.expect("allowed");
+    assert_eq!(g.recv(h, 6).await, b"hello\n");
 }

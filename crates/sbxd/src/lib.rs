@@ -10,6 +10,7 @@ pub mod guest;
 pub mod paths;
 pub mod policy;
 pub mod ports;
+pub mod secrets;
 pub mod store;
 pub mod templates;
 pub mod workspaces;
@@ -19,7 +20,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use sbx_proto::v1::{
-    policies_server::PoliciesServer, sandboxes_server::SandboxesServer, system_server::SystemServer,
+    policies_server::PoliciesServer, sandboxes_server::SandboxesServer,
+    secrets_server::SecretsServer, system_server::SystemServer,
 };
 use std::os::unix::fs::PermissionsExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -59,6 +61,10 @@ pub async fn serve(
             api::check_peer,
         ))
         .add_service(PoliciesServer::with_interceptor(
+            api.clone(),
+            api::check_peer,
+        ))
+        .add_service(SecretsServer::with_interceptor(
             api.clone(),
             api::check_peer,
         ))

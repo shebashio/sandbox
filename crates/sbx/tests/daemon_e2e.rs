@@ -52,12 +52,17 @@ fn daemon(paths: &sbxd::paths::Paths) -> sbxd::daemon::Daemon {
 fn daemon_with(paths: &sbxd::paths::Paths, driver: Arc<FakeDriver>) -> sbxd::daemon::Daemon {
     let disk = paths.guest.join("base.img");
     std::fs::write(&disk, b"disk").unwrap();
-    sbxd::daemon::Daemon::new(paths.clone(), driver, Arc::new(OneDisk(disk))).unwrap()
+    // Secrets in a file in the test's home, never the login keychain.
+    let secrets = Arc::new(sbxd::secrets::FileStore::new(paths.secrets_file.clone()));
+    sbxd::daemon::Daemon::new(paths.clone(), driver, Arc::new(OneDisk(disk)))
+        .unwrap()
+        .with_secret_store(secrets)
 }
 
 struct Harness {
     client: sbx::Client,
     driver: Arc<FakeDriver>,
+    paths: sbxd::paths::Paths,
     workspace: tempfile::TempDir,
     _home: tempfile::TempDir,
     stop: Option<oneshot::Sender<()>>,
@@ -85,6 +90,7 @@ async fn harness() -> Harness {
     Harness {
         client,
         driver,
+        paths,
         workspace: tempfile::tempdir().unwrap(),
         _home: home,
         stop: Some(tx),
@@ -1164,4 +1170,178 @@ async fn state_survives_daemon_restart() {
     assert_eq!(d.get(&id).await.unwrap().record.image, "sha256:test");
     let v = d.get(&id).await.unwrap();
     assert_eq!(v.status, sbx_driver::VmStatus::Stopped);
+}
+
+#[tokio::test]
+async fn secrets_stay_on_the_host() {
+    use sbx_proto::v1::{ListSecretsRequest, RemoveSecretRequest, SetSecretRequest};
+    let mut h = harness().await;
+    let req = h.create_req();
+    let set = |service: &str, sandbox: &str, value: &str, force: bool| SetSecretRequest {
+        service: service.into(),
+        sandbox: sandbox.into(),
+        value: value.into(),
+        force,
+    };
+
+    let empty = h
+        .client
+        .secrets
+        .list(ListSecretsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(empty.secrets.is_empty());
+    assert!(empty.services.iter().any(|s| s.name == "anthropic"));
+
+    // Stored once; replaced only when asked; bad input refused.
+    let sec = &mut h.client.secrets;
+    let r = sec
+        .set(set("anthropic", "", "sk-ant-real-0001", false))
+        .await
+        .unwrap();
+    assert!(!r.into_inner().replaced);
+    let err = sec
+        .set(set("anthropic", "", "sk-ant-real-0002", false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("--force"), "{}", err.message());
+    let r = sec
+        .set(set("anthropic", "", "sk-ant-real-0002", true))
+        .await
+        .unwrap();
+    assert!(r.into_inner().replaced);
+    let err = sec
+        .set(set("nope", "", "value-1234", false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("anthropic"), "{}", err.message());
+    let err = sec
+        .set(set("openai", "", "has a space", false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let err = sec
+        .set(set("github", "no-such-sandbox", "gho_x1234567", false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+
+    // A running sandbox's processes get the placeholder and the CA, never
+    // the value.
+    let s = h.client.sandboxes.create(req).await.unwrap().into_inner();
+    h.client
+        .sandboxes
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap();
+    let (out, code) = exec_once(
+        &mut h.client.sandboxes,
+        ExecStart {
+            sandbox: s.name.clone(),
+            argv: vec!["env".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("ANTHROPIC_API_KEY=sk-ant-api03-sbx-proxy-managed\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("NODE_EXTRA_CA_CERTS=/etc/sbx/ca.pem\n"),
+        "{out}"
+    );
+    assert!(!out.contains("sk-ant-real"), "{out}");
+    assert!(!out.contains("GH_TOKEN"), "{out}");
+    let prepared = h.driver.prepared(&s.id).unwrap();
+    assert!(
+        prepared.ca_pem.starts_with("-----BEGIN CERTIFICATE-----"),
+        "{}",
+        prepared.ca_pem
+    );
+    use std::os::unix::fs::PermissionsExt as _;
+    let key = h.paths.sandbox_dir(&s.id).join("ca.key");
+    assert_eq!(
+        std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // A secret for this sandbox alone; set while it runs, it applies to
+    // the next process at once.
+    let sec = &mut h.client.secrets;
+    sec.set(set("github", &s.name, "gho_mine_0001", false))
+        .await
+        .unwrap();
+    let all = sec
+        .list(ListSecretsRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    let scoped: Vec<(String, String)> = all
+        .iter()
+        .map(|x| (x.sandbox_name.clone(), x.service.clone()))
+        .collect();
+    assert_eq!(
+        scoped,
+        vec![
+            (String::new(), "anthropic".to_owned()),
+            (s.name.clone(), "github".to_owned())
+        ]
+    );
+    let (out, _) = exec_once(
+        &mut h.client.sandboxes,
+        ExecStart {
+            sandbox: s.name.clone(),
+            argv: vec!["env".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.contains("GH_TOKEN=gho_sbxproxymanaged000000000000000000000\n"),
+        "{out}"
+    );
+    let stored = std::fs::read_to_string(&h.paths.secrets_file).unwrap();
+    assert!(stored.contains("gho_mine_0001"));
+
+    // Removing the sandbox removes its own secrets, not the global ones.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let stored = std::fs::read_to_string(&h.paths.secrets_file).unwrap();
+    assert!(!stored.contains("gho_mine_0001"), "{stored}");
+    assert!(stored.contains("sk-ant-real-0002"));
+
+    let sec = &mut h.client.secrets;
+    sec.remove(RemoveSecretRequest {
+        service: "anthropic".into(),
+        sandbox: String::new(),
+    })
+    .await
+    .unwrap();
+    let err = sec
+        .remove(RemoveSecretRequest {
+            service: "anthropic".into(),
+            sandbox: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(err.message(), "no anthropic secret is stored globally");
+
+    h.shutdown().await;
 }

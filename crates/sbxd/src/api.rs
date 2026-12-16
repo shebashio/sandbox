@@ -22,6 +22,10 @@ use sbx_proto::v1::{
     RemoveRulesRequest, RemoveRulesResponse, ResetPolicyRequest, policies_server::Policies,
     remove_rules_request,
 };
+use sbx_proto::v1::{
+    ListSecretsRequest, ListSecretsResponse, RemoveSecretRequest, RemoveSecretResponse,
+    ServiceInfo, SetSecretRequest, SetSecretResponse, StoredSecret, secrets_server::Secrets,
+};
 use tokio::sync::broadcast;
 
 use crate::connlog::Entry;
@@ -34,9 +38,9 @@ impl From<Error> for Status {
         let msg = e.to_string();
         match e {
             Error::Invalid(_) => Status::invalid_argument(msg),
-            Error::Store(StoreError::NotFound(_)) | Error::Driver(DriverError::NotFound(_)) => {
-                Status::not_found(msg)
-            }
+            Error::NotFound(_)
+            | Error::Store(StoreError::NotFound(_))
+            | Error::Driver(DriverError::NotFound(_)) => Status::not_found(msg),
             Error::Store(StoreError::Ambiguous { .. }) => Status::invalid_argument(msg),
             Error::Precondition(_) | Error::Driver(DriverError::InvalidState { .. }) => {
                 Status::failed_precondition(msg)
@@ -254,6 +258,11 @@ impl Sandboxes for Api {
         if start.cwd.is_empty() {
             start.cwd = rec.workspace.to_string_lossy().into_owned();
         }
+        // The sandbox CA and secret placeholders, unless the caller set
+        // the variable itself.
+        for (k, v) in self.d.sandbox_env(&rec.id).await {
+            start.env.entry(k).or_insert(v);
+        }
         // argv can carry secrets, so only the program name is logged.
         info!(
             event = "sandbox.exec",
@@ -360,6 +369,7 @@ impl Api {
             bytes_up: e.bytes_up,
             bytes_down: e.bytes_down,
             duration_ms: u64::try_from(e.duration.as_millis()).unwrap_or(u64::MAX),
+            secrets: e.secrets.into_iter().collect(),
         }
     }
 
@@ -513,5 +523,66 @@ impl Policies for Api {
             destination: dest.to_string(),
             port: port.into(),
         }))
+    }
+}
+
+#[tonic::async_trait]
+impl Secrets for Api {
+    async fn set(
+        &self,
+        req: Request<SetSecretRequest>,
+    ) -> Result<Response<SetSecretResponse>, Status> {
+        let r = req.into_inner();
+        let replaced = self
+            .d
+            .set_secret(&r.service, &r.sandbox, r.value, r.force)
+            .await?;
+        Ok(Response::new(SetSecretResponse { replaced }))
+    }
+
+    async fn list(
+        &self,
+        req: Request<ListSecretsRequest>,
+    ) -> Result<Response<ListSecretsResponse>, Status> {
+        let r = req.into_inner();
+        let info = |name: &str| crate::secrets::service(name);
+        let secrets = self
+            .d
+            .list_secrets(&r.sandbox)
+            .await?
+            .into_iter()
+            .map(|(rec, service)| {
+                let svc = info(&service);
+                StoredSecret {
+                    sandbox_id: rec.as_ref().map(|r| r.id.clone()).unwrap_or_default(),
+                    sandbox_name: rec.map(|r| r.name).unwrap_or_default(),
+                    hosts: svc
+                        .map(|s| s.hosts.iter().map(|h| (*h).to_owned()).collect())
+                        .unwrap_or_default(),
+                    env: svc
+                        .map(|s| s.env.iter().map(|h| (*h).to_owned()).collect())
+                        .unwrap_or_default(),
+                    service,
+                }
+            })
+            .collect();
+        let services = crate::secrets::SERVICES
+            .iter()
+            .map(|s| ServiceInfo {
+                name: s.name.to_owned(),
+                hosts: s.hosts.iter().map(|h| (*h).to_owned()).collect(),
+                env: s.env.iter().map(|h| (*h).to_owned()).collect(),
+            })
+            .collect();
+        Ok(Response::new(ListSecretsResponse { secrets, services }))
+    }
+
+    async fn remove(
+        &self,
+        req: Request<RemoveSecretRequest>,
+    ) -> Result<Response<RemoveSecretResponse>, Status> {
+        let r = req.into_inner();
+        self.d.remove_secret(&r.service, &r.sandbox).await?;
+        Ok(Response::new(RemoveSecretResponse {}))
     }
 }

@@ -262,6 +262,43 @@ TCP over IPv4 only.
 
 See [design §7](docs/design.md#7-network-and-egress-policy).
 
+### Secrets
+
+API keys stay on the host, as in Docker Sandboxes. Store one per service,
+for every sandbox or for one:
+
+```bash
+target/debug/sbx secret set anthropic                 # prompts, input hidden
+gh auth token | target/debug/sbx secret set -f github # from a pipe; -f replaces
+target/debug/sbx secret set openai --sandbox myproject-base
+target/debug/sbx secret ls                            # SCOPE / SERVICE / ENV; --json
+target/debug/sbx secret rm github
+```
+
+Services: `anthropic`, `cursor`, `droid`, `github`, `google`, `groq`,
+`mistral`, `nebius`, `openai`, `openrouter`, `xai` (hosts and env vars in
+`crates/sbxd/src/secrets.rs`; `sbx secret ls --json` lists them). Values go to
+the login keychain (service `dev.shebash.sbx`); `SBX_SECRET_STORE=file` keeps
+them in `$SBX_HOME/secrets.json` (0600) instead, which is the only store on
+Linux. A sandbox-scoped secret wins over a global one and goes with `sbx rm`.
+
+Inside the sandbox the agent sees only a placeholder in the variable it
+expects (`ANTHROPIC_API_KEY`, `GH_TOKEN`, …) and a per-sandbox CA in its
+trust store. HTTPS to that service's hosts, and only those, is terminated by
+sbxd's gateway with a certificate from that CA; the placeholder is replaced
+by the stored value in the service's auth header (Bearer, Basic or its own
+header) and the request is re-encrypted to the real host, verified against
+the macOS trust settings. Everything else is relayed untouched. A
+placeholder in the URL or in another header is refused with a 403, so it
+cannot be bounced into a query string or a header the service echoes.
+`sbx policy log` shows which secrets each connection used (names only), and
+`set`/`rm` apply to the next request in running sandboxes.
+
+The CA's key is `$SBX_HOME/sandboxes/<id>/ca.key` (0600) and never leaves the
+host. Not covered yet: secrets for services outside the list, responses that
+echo the real value back, and HTTP/2 to intercepted hosts (ALPN offers
+HTTP/1.1 only, which every listed API accepts).
+
 ### Why `sbxd` must be signed
 
 Virtualization.framework only works for binaries carrying the
@@ -327,7 +364,13 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
   `.gnupg`, `.kube`, `Library`, …) and socket directories. Mount targets cannot
   land on or above guest system paths. `:ro` is set on the VZ share itself as
   well as on the guest mount.
-- **No host environment crosses into the guest**: exec forwards only `TERM`.
+- **No host environment crosses into the guest**: exec forwards only `TERM`,
+  plus sbxd's own CA-bundle variables and secret placeholders.
+- **Secrets**: stored values never reach the guest (env, disk, logs or the
+  API); only placeholders do. The gateway swaps them in only for HTTPS to the
+  service's own hosts, after verifying the real server, and logs the service
+  name, never the value. Each sandbox has its own CA, valid only for it; the
+  private key stays on the host.
 - **Logs**: structured JSON to stderr with `event`, `sandbox` fields; exec logs
   the program name only, never the arguments (they can carry secrets).
 - **Guest user**: commands run as `agent`, which has your host uid/gid
@@ -358,6 +401,8 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 | `no trust rule covers …` | add a rule to `$SBX_HOME/trust.json` and restart sbxd |
 | `refusing …: signature verification failed` | the message lists who did sign; check the image and your rule's `identity`/`issuer` |
 | `cannot pull …` | network or registry; private registries are not supported yet (anonymous pulls only) |
+| Agent gets 401 from its API in a sandbox | `sbx secret ls` (scope), `sbx policy log` (`secrets` column), sbxd log `gateway.secret` events |
+| TLS errors to an AI API in the sandbox | the tool must trust `/etc/sbx/ca.pem` (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` are set); sbxd log `gateway.intercept` |
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
 | `sbxd is already running` | another daemon owns the socket; stop it or use `--home` |
 | Sandbox stuck after a crash | `sbx stop --force <name>`, then `sbx start` |
