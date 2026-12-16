@@ -33,8 +33,21 @@ pub struct VmSpec {
     /// Block devices in order: the first is the root (`/dev/vda`), the rest
     /// appear as `/dev/vdb`, `/dev/vdc`, ….
     pub disks: Vec<Disk>,
+    /// Host directories shared with the guest over virtio-fs.
+    pub shares: Vec<Share>,
     /// File the guest console is written to.
     pub console_log: PathBuf,
+}
+
+/// A host directory the guest can mount (virtio-fs) under `tag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Share {
+    /// Mount tag the guest uses (`mount -t virtiofs <tag> <dir>`).
+    pub tag: String,
+    /// Host directory; must exist.
+    pub host_path: PathBuf,
+    /// The guest cannot change anything in it.
+    pub read_only: bool,
 }
 
 /// A raw disk image attached as a virtio block device.
@@ -59,6 +72,42 @@ impl Disk {
             read_only: true,
         }
     }
+}
+
+/// Longest virtio-fs tag the device accepts (the tag field is 36 bytes).
+pub const MAX_SHARE_TAG: usize = 36;
+
+/// Checks a VM's shares before a backend sees them: tags are short, unique
+/// `[a-z0-9-]` names, and every host path is an absolute directory.
+pub fn check_shares(shares: &[Share]) -> Result<()> {
+    let mut tags = std::collections::HashSet::new();
+    for s in shares {
+        let ok_tag = !s.tag.is_empty()
+            && s.tag.len() <= MAX_SHARE_TAG
+            && s.tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !ok_tag {
+            return Err(DriverError::Invalid(format!(
+                "share tag {:?} must be 1-{MAX_SHARE_TAG} of a-z, 0-9, '-'",
+                s.tag
+            )));
+        }
+        if !tags.insert(s.tag.as_str()) {
+            return Err(DriverError::Invalid(format!(
+                "share tag {:?} is used twice",
+                s.tag
+            )));
+        }
+        if !s.host_path.is_absolute() || !s.host_path.is_dir() {
+            return Err(DriverError::Invalid(format!(
+                "share {}: {} is not an absolute path to a directory",
+                s.tag,
+                s.host_path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What a driver reports about one VM.
@@ -110,6 +159,8 @@ pub enum DriverError {
     },
     #[error("VM {0} already exists")]
     AlreadyExists(String),
+    #[error("invalid VM spec: {0}")]
+    Invalid(String),
     #[error("not supported by this driver: {0}")]
     Unsupported(String),
     #[error("hypervisor error: {0}")]

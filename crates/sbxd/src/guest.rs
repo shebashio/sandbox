@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hyper_util::rt::TokioIo;
 use sbx_driver::{Driver, StopMode, VmStatus};
 use sbx_proto::v1::{
-    ExecInput, ExecStart, HealthRequest, ShutdownRequest, SyncClockRequest, exec_input,
-    exec_output, guest_client::GuestClient,
+    ExecInput, ExecStart, GuestMount, HealthRequest, PrepareWorkspacesRequest, ShutdownRequest,
+    SyncClockRequest, exec_input, exec_output, guest_client::GuestClient,
 };
 use tonic::transport::{Channel, Endpoint};
 use tracing::{info, warn};
@@ -85,6 +85,24 @@ pub async fn wait_ready(driver: &Arc<dyn Driver>, id: &str, timeout: Duration) -
     Err(Error::Unavailable(format!(
         "guest did not become ready in {timeout:?} ({last})"
     )))
+}
+
+/// Creates the agent user and mounts the workspaces in a ready guest.
+pub async fn prepare_workspaces(
+    driver: &Arc<dyn Driver>,
+    id: &str,
+    uid: u32,
+    gid: u32,
+    mounts: Vec<GuestMount>,
+) -> Result<()> {
+    let n = mounts.len();
+    client(driver, id)
+        .await?
+        .prepare_workspaces(PrepareWorkspacesRequest { uid, gid, mounts })
+        .await
+        .map_err(|s| Error::Unavailable(format!("cannot set up workspaces: {}", s.message())))?;
+    info!(event = "guest.workspaces", vm = %id, mounts = n, uid, gid);
+    Ok(())
 }
 
 /// The result of [`run`].

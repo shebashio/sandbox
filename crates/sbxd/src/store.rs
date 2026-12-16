@@ -21,6 +21,17 @@ pub struct Record {
     pub cpus: u32,
     pub memory_mib: u64,
     pub created_at_unix: i64,
+    /// Extra workspaces, fixed at creation. Empty for older records.
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+}
+
+/// An extra workspace: a host directory and where the guest sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mount {
+    pub host_path: PathBuf,
+    pub target: String,
+    pub read_only: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -155,7 +166,22 @@ mod tests {
             cpus: 2,
             memory_mib: 2048,
             created_at_unix: 0,
+            mounts: vec![Mount {
+                host_path: "/data".into(),
+                target: "/opt/data".into(),
+                read_only: true,
+            }],
         }
+    }
+
+    #[test]
+    fn records_from_before_mounts_load() {
+        let r: Record = serde_json::from_str(
+            r#"{"id":"abcdef123456","name":"p","workspace":"/w","template":"base",
+                "image":"","cpus":2,"memory_mib":2048,"created_at_unix":0}"#,
+        )
+        .unwrap();
+        assert!(r.mounts.is_empty());
     }
 
     #[test]

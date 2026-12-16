@@ -7,8 +7,9 @@ use futures::Stream;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use sbx_proto::v1::{
-    ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse, ShutdownRequest,
-    ShutdownResponse, SyncClockRequest, SyncClockResponse,
+    ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse, PrepareWorkspacesRequest,
+    PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse, SyncClockRequest,
+    SyncClockResponse,
     exec_input::Input,
     exec_output::Output,
     guest_server::{Guest, GuestServer},
@@ -20,7 +21,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::info;
 
 use super::process::{self, Control, Spec};
-use super::system;
+use super::{system, workspace};
 
 fn only_host(req: Request<()>) -> Result<Request<()>, Status> {
     let cid = req
@@ -88,6 +89,7 @@ impl Guest for GuestSvc {
             argv: start.argv,
             env: start.env,
             cwd: start.cwd,
+            user: start.user,
             tty: start.tty,
             rows: to_u16(size.rows),
             cols: to_u16(size.cols),
@@ -136,6 +138,19 @@ impl Guest for GuestSvc {
         let nanos = req.into_inner().unix_nanos;
         system::set_clock(nanos).map_err(|e| Status::internal(format!("cannot set clock: {e}")))?;
         Ok(Response::new(SyncClockResponse {}))
+    }
+
+    async fn prepare_workspaces(
+        &self,
+        req: Request<PrepareWorkspacesRequest>,
+    ) -> Result<Response<PrepareWorkspacesResponse>, Status> {
+        let req = req.into_inner();
+        // Mounting and rewriting /etc are blocking filesystem work.
+        tokio::task::spawn_blocking(move || workspace::prepare(req.uid, req.gid, &req.mounts))
+            .await
+            .map_err(|e| Status::internal(format!("prepare task failed: {e}")))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(PrepareWorkspacesResponse {}))
     }
 
     async fn shutdown(

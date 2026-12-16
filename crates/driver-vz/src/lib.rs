@@ -31,8 +31,9 @@ use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
     VZDiskImageStorageDeviceAttachment, VZFileHandleSerialPortAttachment,
-    VZGenericPlatformConfiguration, VZLinuxBootLoader, VZVirtioBlockDeviceConfiguration,
-    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
+    VZGenericPlatformConfiguration, VZLinuxBootLoader, VZSharedDirectory, VZSingleDirectoryShare,
+    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+    VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
     VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
     VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtualMachine,
     VZVirtualMachineConfiguration, VZVirtualMachineState,
@@ -111,6 +112,16 @@ fn build_config(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>
     if spec.disks.is_empty() {
         return Err(backend("a VM needs at least a root disk"));
     }
+    sbx_driver::check_shares(&spec.shares)?;
+    let share_urls = spec
+        .shares
+        .iter()
+        .map(|sh| {
+            Ok(NSURL::fileURLWithPath(&NSString::from_str(path_str(
+                &sh.host_path,
+            )?)))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let disk_urls = spec
         .disks
         .iter()
@@ -164,6 +175,24 @@ fn build_config(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>
             storage.push(Retained::into_super(block));
         }
         cfg.setStorageDevices(&NSArray::from_retained_slice(&storage));
+
+        let mut shares = Vec::with_capacity(spec.shares.len());
+        for (share, url) in spec.shares.iter().zip(&share_urls) {
+            let dir = VZSharedDirectory::initWithURL_readOnly(
+                VZSharedDirectory::alloc(),
+                url,
+                share.read_only,
+            );
+            let single =
+                VZSingleDirectoryShare::initWithDirectory(VZSingleDirectoryShare::alloc(), &dir);
+            let fs = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+                VZVirtioFileSystemDeviceConfiguration::alloc(),
+                &NSString::from_str(&share.tag),
+            );
+            fs.setShare(Some(&Retained::into_super(single)));
+            shares.push(Retained::into_super(fs));
+        }
+        cfg.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));
 
         let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(
             NSFileHandle::alloc(),
@@ -285,7 +314,7 @@ impl Driver for VzDriver {
         Caps {
             vsock: true,
             save_state: false,
-            shared_dirs: false,
+            shared_dirs: true,
         }
     }
 

@@ -9,6 +9,7 @@ pub mod guest;
 pub mod paths;
 pub mod store;
 pub mod templates;
+pub mod workspaces;
 
 use std::path::Path;
 use std::sync::Arc;

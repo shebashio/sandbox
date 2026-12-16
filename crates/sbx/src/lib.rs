@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod exec;
+pub mod mounts;
 
 use std::path::{Path, PathBuf};
 

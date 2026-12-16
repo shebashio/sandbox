@@ -45,6 +45,17 @@ message Sandbox {
   int64 created_at_unix = 9;
   // Human-readable reason when state is STATE_ERROR.
   string error = 10;
+  // Extra workspaces, besides the primary one at its own path.
+  repeated Mount mounts = 11;
+}
+
+// An extra workspace: a host directory mounted in the guest.
+message Mount {
+  // Absolute host directory.
+  string host_path = 1;
+  // Absolute guest path. Empty means the same as host_path.
+  string target = 2;
+  bool read_only = 3;
 }
 
 message CreateRequest {
@@ -55,6 +66,9 @@ message CreateRequest {
   // 0 means the daemon default.
   uint32 cpus = 4;
   uint64 memory_mib = 5;
+  // Extra workspaces. Fixed when the sandbox is created: asking for a
+  // different set later is refused.
+  repeated Mount mounts = 6;
 }
 
 message GetRequest {

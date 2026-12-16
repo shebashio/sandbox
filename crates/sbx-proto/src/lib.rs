@@ -18,6 +18,121 @@ pub const GUEST_PORT: u32 = 1024;
 /// `/sbin`) can redirect it.
 pub const GUEST_INIT: &str = "/.sbx/sbx-init";
 
+/// Where workspaces may appear inside the guest. Shared by `sbxd`, which
+/// checks targets before creating a sandbox, and `sbx-init`, which checks
+/// them again before mounting.
+pub mod workspace {
+    /// The non-root user agent commands run as.
+    pub const AGENT_USER: &str = "agent";
+    /// Its home directory (on the state disk).
+    pub const AGENT_HOME: &str = "/home/agent";
+    /// Longest target accepted, in bytes.
+    pub const MAX_TARGET: usize = 1024;
+
+    /// Guest paths a workspace may not cover, hide or sit inside.
+    const RESERVED: &[&str] = &[
+        "/.sbx",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home/agent",
+        "/lib",
+        "/lib64",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var/lib/docker",
+        "/var/run",
+    ];
+
+    /// Checks a guest mount target: absolute, normalised (no `.`, `..`,
+    /// empty components or trailing `/`), no `:` or NUL, not a reserved path,
+    /// inside one, or above one (so never `/`, `/home` or `/var`).
+    pub fn check_target(target: &str) -> Result<(), String> {
+        if !target.starts_with('/') || target.len() < 2 {
+            return Err(format!(
+                "workspace target {target:?} must be an absolute path other than /"
+            ));
+        }
+        if target.len() > MAX_TARGET {
+            return Err(format!(
+                "workspace target is longer than {MAX_TARGET} bytes"
+            ));
+        }
+        if target.contains([':', '\0']) {
+            return Err(format!(
+                "workspace target {target:?} may not contain ':' or NUL"
+            ));
+        }
+        if target[1..]
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return Err(format!(
+                "workspace target {target:?} must be normalised (no '.', '..', '//' or trailing '/')"
+            ));
+        }
+        for r in RESERVED {
+            let inside = target == *r || target.starts_with(&format!("{r}/"));
+            let above = r.starts_with(&format!("{target}/"));
+            if inside || above {
+                return Err(format!(
+                    "workspace target {target:?} would cover the guest's {r}; pick another path"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::check_target;
+
+        #[test]
+        fn targets() {
+            for ok in [
+                "/Users/austin/src/app",
+                "/home/austin/app",
+                "/workspace/libs",
+                "/var/www/site",
+                "/tmp/x",
+                "/opt/a b/c",
+            ] {
+                assert!(check_target(ok).is_ok(), "{ok}");
+            }
+            for bad in [
+                "",
+                "/",
+                "relative",
+                "/home",
+                "/var",
+                "/var/lib",
+                "/var/lib/docker",
+                "/home/agent",
+                "/home/agent/x",
+                "/etc/x",
+                "/usr",
+                "/proc/1",
+                "/.sbx/state",
+                "/run/sandbox",
+                "/a/../etc",
+                "/a/./b",
+                "/a//b",
+                "/a/",
+                "/a:b",
+                "/a\0b",
+            ] {
+                assert!(check_target(bad).is_err(), "{bad:?}");
+            }
+            assert!(check_target(&format!("/{}", "a".repeat(1024))).is_err());
+        }
+    }
+}
+
 /// Where the local daemon lives. Shared by `sbx` and `sbxd` so they always
 /// agree on the socket path.
 pub mod local {

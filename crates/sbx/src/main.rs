@@ -5,7 +5,7 @@
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use sbx::{Client, connect, exec, socket_for, status_error};
 use sbx_proto::v1::{
@@ -35,9 +35,11 @@ enum Cmd {
         /// ideally pinned by digest (`registry/repo@sha256:…`).
         #[arg(default_value = "base")]
         template: String,
-        /// Project folder (the sandbox's workspace).
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        /// Workspaces: the first is the primary (default: the current
+        /// folder), mounted read-write at its own path; more are
+        /// `PATH[:TARGET][:ro]`, mounted at TARGET (default: their own path).
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
         /// Sandbox name (default: <folder>-<template>).
         #[arg(long)]
         name: Option<String>,
@@ -46,6 +48,9 @@ enum Cmd {
         /// Memory in MiB.
         #[arg(long)]
         memory: Option<u64>,
+        /// Working directory in the sandbox (default: the primary workspace).
+        #[arg(short = 'w', long)]
+        workdir: Option<String>,
         /// Command to run instead of a login shell.
         #[arg(last = true)]
         command: Vec<String>,
@@ -75,14 +80,42 @@ enum Cmd {
         /// Never allocate a terminal.
         #[arg(short = 'T', long)]
         no_tty: bool,
+        #[command(flatten)]
+        session: SessionArgs,
         sandbox: String,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
     /// Open a shell in a running sandbox.
-    Shell { sandbox: String },
+    Shell {
+        #[command(flatten)]
+        session: SessionArgs,
+        sandbox: String,
+    },
     /// Check that this machine can run sandboxes.
     Doctor,
+}
+
+/// Who runs a command, and where.
+#[derive(Debug, clap::Args)]
+struct SessionArgs {
+    /// User to run as: `agent` (default) or `root`.
+    #[arg(short = 'u', long)]
+    user: Option<String>,
+    /// Working directory (default: the primary workspace).
+    #[arg(short = 'w', long)]
+    workdir: Option<String>,
+}
+
+impl SessionArgs {
+    fn session(self, argv: Vec<String>, tty: bool) -> exec::Session {
+        exec::Session {
+            argv,
+            tty,
+            user: self.user.unwrap_or_default(),
+            cwd: self.workdir.unwrap_or_default(),
+        }
+    }
 }
 
 fn state_name(s: i32) -> &'static str {
@@ -144,15 +177,14 @@ async fn run(cli: Cli) -> Result<i32> {
     match cli.cmd {
         Cmd::Run {
             template,
-            path,
+            paths,
             name,
             cpus,
             memory,
+            workdir,
             command,
         } => {
-            let workspace = path
-                .canonicalize()
-                .with_context(|| format!("workspace {}", path.display()))?;
+            let (workspace, mounts) = sbx::mounts::resolve(&paths)?;
             let s = c
                 .sandboxes
                 .create(CreateRequest {
@@ -161,14 +193,19 @@ async fn run(cli: Cli) -> Result<i32> {
                     template,
                     cpus: cpus.unwrap_or(0),
                     memory_mib: memory.unwrap_or(0),
+                    mounts,
                 })
                 .await
                 .map_err(status_error)?
                 .into_inner();
             let s = ensure_running(&mut c, s).await?;
-            Ok(exec::run(&mut c.sandboxes, &s.id, command, auto_tty())
-                .await?
-                .code)
+            let session = exec::Session {
+                argv: command,
+                tty: auto_tty(),
+                user: String::new(),
+                cwd: workdir.unwrap_or_default(),
+            };
+            Ok(exec::run(&mut c.sandboxes, &s.id, session).await?.code)
         }
         Cmd::Ls => {
             let list = c
@@ -215,6 +252,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Exec {
             tty,
             no_tty,
+            session,
             sandbox,
             command,
         } => {
@@ -225,15 +263,13 @@ async fn run(cli: Cli) -> Result<i32> {
             } else {
                 auto_tty()
             };
-            Ok(exec::run(&mut c.sandboxes, &sandbox, command, tty)
-                .await?
-                .code)
+            let session = session.session(command, tty);
+            Ok(exec::run(&mut c.sandboxes, &sandbox, session).await?.code)
         }
-        Cmd::Shell { sandbox } => Ok(
-            exec::run(&mut c.sandboxes, &sandbox, Vec::new(), auto_tty())
-                .await?
-                .code,
-        ),
+        Cmd::Shell { session, sandbox } => {
+            let session = session.session(Vec::new(), auto_tty());
+            Ok(exec::run(&mut c.sandboxes, &sandbox, session).await?.code)
+        }
         Cmd::Doctor => unreachable!("handled above"),
     }
 }

@@ -46,8 +46,27 @@ Slice 4 — verify and publish
 - [x] First publish to `ghcr.io/shebashio/sandbox/base` (`sha256:494dbf3b…`, public); built-in `base` pinned to it; smoke boots it and checks the signer is our workflow
 
 ## M3 — Workspace · LAB-7
-- [ ] virtio-fs mount at the same absolute path; uid/gid mapping
-- [ ] `copy` mode + `sbx sync pull`
+Modelled on Docker Sandboxes (`sbx run [flags] TEMPLATE [PATH...]`). Only named
+folders ever enter the guest; `/`, `$HOME`, its ancestors and credential dirs
+are refused (stricter than Docker, which documents no such rule).
+
+Slice 1 — direct mount (default) + agent user
+- [x] Guest kernel: `CONFIG_FUSE_FS`, `CONFIG_VIRTIO_FS`
+- [x] `VmSpec.shares` (tag, host dir, read-only); vz: one `VZVirtioFileSystemDeviceConfiguration` + `VZSingleDirectoryShare` per share; `Caps.shared_dirs`; fake driver records shares
+- [x] `sbx run TEMPLATE [PATH...]`: first path primary (default: current dir), extras `PATH[:TARGET][:ro]`; target absolute, not `/`, no `:`/NUL, not a system or reserved path, no duplicates; fixed at create (a different set on re-run is an error: remove and recreate)
+- [x] Guest RPC `PrepareWorkspaces {uid, gid, mounts}` sent when the guest is ready: sbx-init creates mountpoints and mounts each virtio-fs tag at its target (`nosuid,nodev`, `ro` where asked); idempotent across restarts
+- [x] Guest user `agent`, home `/home/agent` on the state disk, passwordless sudo (sbx-init writes the sudoers drop-in; `sudo` added to `templates/base`). Docker uses uid 1000; we use the host user's uid/gid because Virtualization.framework's virtio-fs has no id mapping, and a different uid could not write the user's files
+- [x] Exec runs as `agent` in the primary workspace by default; `sbx exec -u root`, `-w/--workdir`; proto fields `user`, existing `cwd`
+- [x] Tests: share spec, path parsing and rules, e2e; smoke: same path in guest, live both ways, guest writes owned by the host user, `:ro` refuses writes, `id -u` = host uid, `sudo -n true` works — all verified on hardware except sudo
+- [ ] Re-pin built-in `base` once `sudo` is published (PR #6), then add `sudo -n true` to the smoke
+
+Slice 2 — `--clone` (git repositories)
+- [ ] `sbx run --clone`: primary must be a git repo's main checkout; host repo shared read-only at `/run/sandbox/source`; sbx-init clones it (checked-out ref) to the workspace path on the state disk, owned by `agent`
+- [ ] Host repo gets remote `sandbox-<name>` with URL `sbx::<name>`; `sbx` doubles as git remote helper `git-remote-sbx` (`connect` capability) that runs `git upload-pack`/`receive-pack` in the guest over the exec stream, so `git fetch sandbox-<name>` brings the agent's commits back
+- [ ] `sbx rm` removes the `sandbox-<name>` remote; `--clone` fixed at create, no-op on re-attach; extra workspaces stay direct mounts
+- [ ] Smoke: commit in guest, `git fetch sandbox-<name>` on host shows it, host working tree untouched
+
+- [ ] Docs (README, design §6 as built), digin LAB-7
 
 ## M4 — Network gateway · LAB-5
 - [ ] virtio-net frame pipe → `smoltcp` gateway (DHCP, router, DNS); no vmnet/bridge
@@ -90,5 +109,5 @@ Verified on Apple Silicon, macOS 27.2, with `make lint test deny` green and `scr
 
 Open, not blocking M2:
 - Org Chainguard registry (`cgr.dev/shebash.io`) needs a pull token; the build uses public `cgr.dev/chainguard/wolfi-base` pinned by digest.
-- Guest runs as root until M3 (uid mapping).
+- Base template has no `mount` binary, so a guest-root remount of a `:ro` share can't be smoke-tested; the VZ share is created read-only regardless.
 - `sbx` is also the name of Docker's sandbox CLI; revisit before public release.

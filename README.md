@@ -6,11 +6,13 @@ disk, no path back to the host. CLI `sbx`, daemon `sbxd`. Rust throughout.
 Design: [docs/design.md](docs/design.md) · Plan: [tasks/todo.md](tasks/todo.md) ·
 Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 
-> Status: **M0 + M1 done, M2 in progress** — daemon, API, CLI, fake driver, a
+> Status: **M0–M2 done, M3 in progress** — daemon, API, CLI, fake driver, a
 > real Virtualization.framework microVM on Apple Silicon with exec/shell over
-> vsock, and templates pulled from OCI registries and turned into disks in a
-> builder VM after their cosign signature is verified, plus a per-sandbox state
-> disk. No workspace sharing, network or credentials yet (M3–M5).
+> vsock, templates pulled from OCI registries and turned into disks in a
+> builder VM after their cosign signature is verified, a per-sandbox state
+> disk, and workspaces shared live at their host paths with commands running as
+> an unprivileged `agent` user. No `--clone`, network or credentials yet
+> (M3–M5).
 
 ## Layout
 
@@ -124,8 +126,8 @@ Build Level 2. The package must be public for sbxd to pull it anonymously.
 
 Each sandbox also gets a **state disk** (64 GiB sparse ext4, cloned from one
 empty disk the builder makes once). `sbx-init` mounts it at `/.sbx/state` and
-bind-mounts `/root` and `/var/lib/docker` from it, seeding `/root` from the
-image the first time. Both survive `sbx stop` / `sbx start`; `sbx rm` deletes
+bind-mounts `/root`, `/home` and `/var/lib/docker` from it, seeding `/root`
+and `/home` from the image the first time. All survive `sbx stop` / `sbx start`; `sbx rm` deletes
 them with the sandbox.
 
 Image contents are never unpacked onto the host, and `mkfs.ext4` (GPL) runs
@@ -158,12 +160,26 @@ target/debug/sbx doctor
 target/debug/sbx run base ~/code/myproject     # boots the VM and opens a shell
 target/debug/sbx ls
 target/debug/sbx exec myproject-base -- uname -a
+target/debug/sbx exec -u root myproject-base -- id
+target/debug/sbx rm --force myproject-base
+# extra workspaces: PATH[:TARGET][:ro]
+target/debug/sbx run base ~/code/myproject ~/code/lib:ro ~/data:/opt/data
 target/debug/sbx stop myproject-base
 target/debug/sbx rm myproject-base
 ```
 
 `sbx run` in the same folder resumes the same sandbox (its id is a hash of the
 workspace path and template).
+
+### Workspaces
+
+The primary workspace (first path, default `.`) is shared into the VM with
+virtio-fs at the **same absolute path**, read-write and live both ways, and is
+the default working directory. Extra paths are `PATH[:TARGET][:ro]`. Commands
+run as `agent` (passwordless sudo, home `/home/agent` on the state disk) with
+your uid/gid, so files it writes are yours; `-u root` runs as root, `-w DIR`
+picks the working directory. Extra mounts are fixed when the sandbox is created:
+`sbx rm` it to change them. See [design §6](docs/design.md#6-workspace).
 
 ### Why `sbxd` must be signed
 
@@ -202,12 +218,19 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
   directory; the socket is `0600` and every call is checked against the
   caller's uid (`SO_PEERCRED`/`getpeereid`). sbxd refuses to start if
   `$SBX_HOME` is readable by others.
-- **Workspaces**: `/` and your home directory are refused as workspaces.
+- **Workspaces**: only the directories you name are shared, mounted
+  `nosuid,nodev`. Refused: files, `/`, your home directory and its ancestors,
+  credential directories in home (`.ssh`, `.aws`, `.config`, `.docker`,
+  `.gnupg`, `.kube`, `Library`, …) and socket directories. Mount targets cannot
+  land on or above guest system paths. `:ro` is set on the VZ share itself as
+  well as on the guest mount.
 - **No host environment crosses into the guest**: exec forwards only `TERM`.
 - **Logs**: structured JSON to stderr with `event`, `sandbox` fields; exec logs
   the program name only, never the arguments (they can carry secrets).
-- **Guest user**: processes in the guest run as root *inside the VM* in M1.
-  Mapping to an unprivileged guest user arrives with workspace sharing (M3).
+- **Guest user**: commands run as `agent`, which has your host uid/gid
+  (virtio-fs on VZ has no id mapping) and passwordless sudo, as in Docker
+  Sandboxes: the VM is the boundary, not the guest user. Only `agent` and
+  `root` are accepted for `-u`.
 - **Templates**: signature-verified with the Sigstore public-good trust root
   (fetched over TUF) against the trust policy, over the exact digest that is
   then pulled. Blobs are stored only under their verified sha256 (a registry

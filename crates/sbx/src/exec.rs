@@ -60,22 +60,41 @@ pub struct Exit {
     pub code: i32,
 }
 
-/// Runs `argv` (empty = login shell) in `sandbox`, wiring local stdio to it.
-/// Returns the process's exit status, `128 + signal` when it was killed.
+/// What to run in a sandbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    /// Command and arguments; empty runs a login shell.
+    pub argv: Vec<String>,
+    /// Allocate a terminal.
+    pub tty: bool,
+    /// `agent` or `root`; empty means the agent user.
+    pub user: String,
+    /// Working directory; empty means the primary workspace.
+    pub cwd: String,
+}
+
+/// Runs `session` in `sandbox`, wiring local stdio to it. Returns the
+/// process's exit status, `128 + signal` when it was killed.
 pub async fn run(
     client: &mut SandboxesClient<Channel>,
     sandbox: &str,
-    argv: Vec<String>,
-    tty: bool,
+    session: Session,
 ) -> Result<Exit> {
+    let Session {
+        argv,
+        tty,
+        user,
+        cwd,
+    } = session;
     let (tx, rx) = mpsc::channel::<ExecInput>(64);
     tx.send(msg(Input::Start(ExecStart {
         sandbox: sandbox.to_owned(),
         argv,
         env: session_env(tty),
-        cwd: String::new(),
+        cwd,
         tty,
         size: if tty { window_size() } else { None },
+        user,
     })))
     .await?;
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boots a real microVM through sbxd and checks template verification and conversion, exec, exit
-# codes, stop and rm. The first run pulls the `base` image and builds its disk
+# codes, workspace mounts and the agent user, stop and rm. The first run pulls the `base` image and builds its disk
 # in a builder VM, so it needs network access to ghcr.io and Sigstore's TUF CDN.
 # Uses a throwaway SBX_HOME so it never touches your sandboxes.
 set -euo pipefail
@@ -15,11 +15,13 @@ done
 home="$(mktemp -d)"
 work="$(mktemp -d)"
 work2="$(mktemp -d)"
+extra_ro="$(mktemp -d)"
+extra_rw="$(mktemp -d)"
 log="${home}/sbxd.log"
 export SBX_HOME="${home}/h"
 cleanup() {
   [[ -n "${pid:-}" ]] && kill "${pid}" 2>/dev/null && wait "${pid}" 2>/dev/null || true
-  rm -rf "${home}" "${work}" "${work2}"
+  rm -rf "${home}" "${work}" "${work2}" "${extra_ro}" "${extra_rw}"
 }
 trap cleanup EXIT
 
@@ -37,7 +39,7 @@ sbx doctor || fail "doctor"
 
 echo "==> run (pulls base, builds its disk, boots the VM)"
 start=$(date +%s)
-out="$(sbx run base "${work}" -- uname -sm < /dev/null)" || fail "run"
+out="$(sbx run base "${work}" "${extra_ro}:/opt/extra:ro" "${extra_rw}" -- uname -sm < /dev/null)" || fail "run"
 echo "    ${out} (in $(( $(date +%s) - start ))s)"
 [[ "${out}" == "Linux aarch64" ]] || fail "unexpected uname: ${out}"
 
@@ -76,18 +78,55 @@ skew=$(( $(sbx exec -T "${name}" -- date +%s < /dev/null) - $(date +%s) ))
 nics="$(sbx exec -T "${name}" -- sh -c 'ls /sys/class/net | grep -vx lo || true' < /dev/null)"
 [[ -z "${nics}" ]] || fail "guest has network interfaces: ${nics}"
 
+echo "==> workspaces"
+# Host paths as the guest sees them: canonical, so /var -> /private/var on macOS.
+ws="$(cd "${work}" && pwd -P)"
+rw="$(cd "${extra_rw}" && pwd -P)"
+uid="$(id -u)"
+[[ "$(sbx exec -T "${name}" -- pwd < /dev/null)" == "${ws}" ]] || fail "cwd is not the workspace at its host path"
+[[ "$(sbx exec -T "${name}" -- sh -c 'id -un; id -u; echo $HOME' < /dev/null)" == $'agent\n'"${uid}"$'\n/home/agent' ]] \
+  || fail "commands do not run as agent with the host uid"
+[[ "$(sbx exec -T -u root "${name}" -- id -u < /dev/null)" == 0 ]] || fail "-u root"
+[[ "$(sbx exec -T -w /opt/extra "${name}" -- pwd < /dev/null)" == /opt/extra ]] || fail "-w"
+set +e; sbx exec -T -u nobody "${name}" -- true < /dev/null 2>/dev/null; code=$?; set -e
+[[ ${code} != 0 ]] || fail "unknown user was accepted"
+mounts="$(sbx exec -T "${name}" -- cat /proc/mounts < /dev/null)"
+grep -q "^ws0 ${ws} virtiofs rw," <<<"${mounts}" || fail "primary not mounted rw: ${mounts}"
+grep -q "^ws1 /opt/extra virtiofs ro," <<<"${mounts}" || fail "extra not mounted ro: ${mounts}"
+grep -q "^ws2 ${rw} virtiofs rw," <<<"${mounts}" || fail "second extra not at its host path: ${mounts}"
+echo from-host > "${work}/h.txt"
+[[ "$(sbx exec -T "${name}" -- cat h.txt < /dev/null)" == from-host ]] || fail "host write not visible in guest"
+sbx exec -T "${name}" -- sh -c 'echo from-guest > g.txt && echo more >> h.txt' < /dev/null || fail "guest write"
+[[ "$(cat "${work}/g.txt")" == from-guest && "$(tail -1 "${work}/h.txt")" == more ]] || fail "guest write not visible on host"
+[[ "$(stat -f %u "${work}/g.txt")" == "${uid}" ]] || fail "guest-created file not owned by the host user"
+sbx exec -T -u root "${name}" -- sh -c 'echo root > r.txt' < /dev/null || fail "root write"
+[[ "$(stat -f %u "${work}/r.txt")" == "${uid}" ]] || fail "root-created file owned by $(stat -f %u "${work}/r.txt") on the host"
+echo ro > "${extra_ro}/ro.txt"
+[[ "$(sbx exec -T "${name}" -- cat /opt/extra/ro.txt < /dev/null)" == ro ]] || fail "read-only extra not readable"
+set +e; sbx exec -T -u root "${name}" -- sh -c 'echo x > /opt/extra/new' < /dev/null 2>/dev/null; code=$?; set -e
+[[ ${code} != 0 && ! -e "${extra_ro}/new" ]] || fail "read-only extra accepted a write"
+sbx exec -T "${name}" -- sh -c "echo rw > '${rw}/rw.txt'" < /dev/null || fail "write second extra"
+[[ "$(cat "${extra_rw}/rw.txt")" == rw ]] || fail "second extra write not visible on host"
+set +e; refused="$(sbx run base "${work}" "${extra_rw}:ro" -- true < /dev/null 2>&1)"; code=$?; set -e
+[[ ${code} != 0 && "${refused}" == *"sbx rm"* ]] || fail "changed mounts on an existing sandbox were not refused: ${refused}"
+set +e; refused="$(sbx run base "${HOME}" -- true < /dev/null 2>&1)"; code=$?; set -e
+[[ ${code} != 0 ]] || fail "home directory accepted as a workspace"
+
 echo "==> state disk"
 [[ -f "$(echo "${SBX_HOME}"/templates/state-*.img)" ]] || fail "no cached empty state disk"
 mounts="$(sbx exec -T "${name}" -- cat /proc/mounts < /dev/null)"
 grep -q "^/dev/vdb /.sbx/state ext4" <<<"${mounts}" || fail "state disk not mounted: ${mounts}"
 grep -q " /root ext4" <<<"${mounts}" || fail "/root not on the state disk"
 grep -q " /var/lib/docker ext4" <<<"${mounts}" || fail "/var/lib/docker not on the state disk"
-sbx exec -T "${name}" -- sh -c 'echo kept > /root/marker && echo kept > /var/lib/docker/marker' < /dev/null || fail "write state"
+grep -q " /home ext4" <<<"${mounts}" || fail "/home not on the state disk"
+sbx exec -T -u root "${name}" -- sh -c 'echo kept > /root/marker && echo kept > /var/lib/docker/marker' < /dev/null || fail "write state"
+sbx exec -T "${name}" -- sh -c 'echo kept > ~/marker' < /dev/null || fail "write agent home"
 
 echo "==> stop / start / rm"
 sbx stop "${name}" | grep -q stopped || fail "stop"
 sbx start "${name}" >/dev/null || fail "restart"
-[[ "$(sbx exec -T "${name}" -- cat /root/marker /var/lib/docker/marker < /dev/null)" == $'kept\nkept' ]] || fail "state did not survive stop/start"
+[[ "$(sbx exec -T -u root "${name}" -- cat /root/marker /var/lib/docker/marker /home/agent/marker < /dev/null)" == $'kept\nkept\nkept' ]] || fail "state did not survive stop/start"
+[[ "$(sbx exec -T "${name}" -- cat h.txt < /dev/null)" == $'from-host\nmore' ]] || fail "workspace not remounted after restart"
 sbx rm --force "${name}" >/dev/null || fail "rm"
 [[ "$(sbx ls | wc -l | tr -d ' ')" == 1 ]] || fail "sandbox still listed"
 
