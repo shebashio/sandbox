@@ -13,6 +13,7 @@ use tonic::transport::Channel;
 use tracing::{info, warn};
 
 use crate::paths::Paths;
+use crate::policy::PolicyStore;
 use crate::store::{Record, Store, StoreError};
 use crate::templates::Templates;
 use crate::{guest, workspaces};
@@ -82,6 +83,8 @@ pub struct Daemon {
     pub paths: Paths,
     pub driver: Arc<dyn Driver>,
     pub templates: Arc<dyn Templates>,
+    /// Egress policy for every sandbox.
+    pub policy: PolicyStore,
     store: Store,
     /// Serialises lifecycle operations per sandbox id.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -174,10 +177,12 @@ impl Daemon {
         templates: Arc<dyn Templates>,
     ) -> Result<Self> {
         let store = Store::load(&paths.state_file)?;
+        let policy = PolicyStore::load(&paths.policy_file)?;
         Ok(Self {
             paths,
             driver,
             templates,
+            policy,
             store,
             locks: Mutex::new(HashMap::new()),
         })
@@ -230,6 +235,16 @@ impl Daemon {
             Err(e) => VmStatus::Error(e.to_string()),
         };
         View { record, status }
+    }
+
+    /// The record `query` names (id, name or unique id prefix).
+    pub fn record(&self, query: &str) -> Result<Record> {
+        Ok(self.store.resolve(query)?)
+    }
+
+    /// A sandbox's name, if it still exists.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        self.store.get(id).map(|r| r.name)
     }
 
     pub async fn list(&self) -> Vec<View> {
@@ -461,6 +476,8 @@ impl Daemon {
             std::fs::remove_dir_all(&dir).map_err(io_err(format!("removing {}", dir.display())))?;
         }
         self.store.remove(&rec.id)?;
+        // Its own policy rules go with it.
+        self.policy.remove_sandbox(&rec.id)?;
         info!(event = "sandbox.remove", sandbox = %rec.id);
         Ok(())
     }

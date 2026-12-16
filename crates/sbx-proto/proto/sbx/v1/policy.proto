@@ -1,0 +1,95 @@
+syntax = "proto3";
+
+package sbx.v1;
+
+// Egress policy, modelled on Docker Sandboxes' `sbx policy`: deny by default,
+// a preset to start from, and allow/deny rules for every sandbox or for one.
+// Deny beats allow. Private networks, loopback and cloud metadata are always
+// blocked, whatever the rules say.
+service Policies {
+  rpc Get(GetPolicyRequest) returns (Policy);
+  // Start from a preset ("allow-all", "balanced", "deny-all"). Refused when
+  // a policy exists: reset it first.
+  rpc Init(InitPolicyRequest) returns (Policy);
+  // Delete the preset and every rule. Sandboxes have no network until Init.
+  rpc Reset(ResetPolicyRequest) returns (Policy);
+  // Add rules, all or none.
+  rpc AddRules(AddRulesRequest) returns (AddRulesResponse);
+  rpc RemoveRules(RemoveRulesRequest) returns (RemoveRulesResponse);
+  // What the policy says about one destination.
+  rpc Check(CheckPolicyRequest) returns (CheckPolicyResponse);
+}
+
+enum Decision {
+  DECISION_UNSPECIFIED = 0;
+  DECISION_ALLOW = 1;
+  DECISION_DENY = 2;
+}
+
+message PolicyRule {
+  string id = 1;
+  Decision decision = 2;
+  // Canonical form: host, *.host, **.host, CIDR, or **, with optional :port.
+  string resource = 3;
+  // Empty for a rule that applies to every sandbox.
+  string sandbox_id = 4;
+  string sandbox_name = 5;
+  // "default" (from the preset) or "added".
+  string origin = 6;
+}
+
+message Policy {
+  // Empty when no policy has been chosen yet.
+  string preset = 1;
+  repeated PolicyRule rules = 2;
+}
+
+message GetPolicyRequest {
+  // Only the rules in force for this sandbox; empty for every rule.
+  string sandbox = 1;
+}
+
+message InitPolicyRequest {
+  string preset = 1;
+}
+
+message ResetPolicyRequest {}
+
+message AddRulesRequest {
+  Decision decision = 1;
+  repeated string resources = 2;
+  // Limit the rules to this sandbox (name or id); empty for every sandbox.
+  string sandbox = 3;
+}
+
+message AddRulesResponse {
+  repeated PolicyRule rules = 1;
+}
+
+message RemoveRulesRequest {
+  oneof by {
+    string id = 1;
+    // Every rule for this resource in the given scope.
+    string resource = 2;
+  }
+  string sandbox = 3;
+}
+
+message RemoveRulesResponse {
+  repeated PolicyRule removed = 1;
+}
+
+message CheckPolicyRequest {
+  // host[:port] or IP[:port]; the port defaults to 443.
+  string target = 1;
+  string sandbox = 2;
+}
+
+message CheckPolicyResponse {
+  bool allowed = 1;
+  // The rule that decided it, if one did.
+  PolicyRule rule = 2;
+  string reason = 3;
+  string destination = 4;
+  uint32 port = 5;
+}

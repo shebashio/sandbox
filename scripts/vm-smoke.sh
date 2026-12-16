@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boots a real microVM through sbxd and checks template verification and conversion, exec, exit
-# codes, workspace mounts and the agent user, --clone and fetching from it with
+# codes, the egress policy commands, workspace mounts and the agent user, --clone and fetching from it with
 # git-remote-sbx, stop and rm. The first run pulls the `base` image and builds its disk
 # in a builder VM, so it needs network access to ghcr.io and Sigstore's TUF CDN.
 # Uses a throwaway SBX_HOME so it never touches your sandboxes.
@@ -38,6 +38,19 @@ sbx() { "${bin}/sbx" "$@"; }
 
 echo "==> doctor"
 sbx doctor || fail "doctor"
+
+echo "==> policy"
+set +e; refused="$(sbx run base "${work}" -- true < /dev/null 2>&1)"; code=$?; set -e
+[[ ${code} != 0 && "${refused}" == *"sbx policy init"* ]] || fail "run without an egress policy was not refused: ${refused}"
+sbx policy init balanced >/dev/null || fail "policy init"
+sbx policy check network github.com >/dev/null || fail "balanced does not allow github.com"
+set +e; sbx policy check network example.com >/dev/null; code=$?; set -e
+[[ ${code} == 1 ]] || fail "check of a denied host exited ${code}, want 1"
+[[ "$(sbx policy check network 169.254.169.254:80 || true)" == *"always blocked"* ]] || fail "metadata not hard-denied"
+sbx policy allow network example.com >/dev/null || fail "policy allow"
+sbx policy check network example.com >/dev/null || fail "allowed host still denied"
+sbx policy rm network --resource example.com >/dev/null || fail "policy rm"
+sbx policy ls | grep -q '^Preset: balanced' || fail "policy ls"
 
 echo "==> run (pulls base, builds its disk, boots the VM)"
 start=$(date +%s)

@@ -8,6 +8,7 @@ members = [
   "crates/driver-vz",
   "crates/sbx-init",
   "crates/sbx-image",
+  "crates/sbx-policy",
 ]
 
 [workspace.package]
@@ -57,6 +58,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 sbx-proto = { path = "crates/sbx-proto" }
 sbx-driver = { path = "crates/sbx-driver" }
 sbx-image = { path = "crates/sbx-image" }
+sbx-policy = { path = "crates/sbx-policy" }
 driver-vz = { path = "crates/driver-vz" }
 
 [workspace.lints.rust]

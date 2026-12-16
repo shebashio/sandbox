@@ -15,6 +15,12 @@ use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::info;
 
+use sbx_proto::v1::{
+    AddRulesRequest, AddRulesResponse, CheckPolicyRequest, CheckPolicyResponse, GetPolicyRequest,
+    InitPolicyRequest, Policy as PolicyMsg, PolicyRule, RemoveRulesRequest, RemoveRulesResponse,
+    ResetPolicyRequest, policies_server::Policies, remove_rules_request,
+};
+
 use crate::daemon::{CreateSpec, Daemon, Error, View};
 
 impl From<Error> for Status {
@@ -251,6 +257,139 @@ impl System for Api {
             version: env!("CARGO_PKG_VERSION").into(),
             driver: self.d.driver.name().into(),
             checks,
+        }))
+    }
+}
+
+impl Api {
+    fn rule(&self, r: &sbx_policy::Rule) -> PolicyRule {
+        let id = r.sandbox.clone().unwrap_or_default();
+        PolicyRule {
+            id: r.id.clone(),
+            decision: match r.decision {
+                sbx_policy::Decision::Allow => sbx_proto::v1::Decision::Allow,
+                sbx_policy::Decision::Deny => sbx_proto::v1::Decision::Deny,
+            }
+            .into(),
+            resource: r.resource.to_string(),
+            sandbox_name: self.d.name_of(&id).unwrap_or_default(),
+            sandbox_id: id,
+            origin: r.origin.to_string(),
+        }
+    }
+
+    fn policy_msg<'a>(
+        &self,
+        preset: Option<sbx_policy::Preset>,
+        rules: impl Iterator<Item = &'a sbx_policy::Rule>,
+    ) -> PolicyMsg {
+        PolicyMsg {
+            preset: preset.map(|p| p.to_string()).unwrap_or_default(),
+            rules: rules.map(|r| self.rule(r)).collect(),
+        }
+    }
+
+    /// The sandbox id a request's `sandbox` names; empty means every sandbox.
+    fn scope(&self, query: &str) -> Result<Option<String>, Status> {
+        if query.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.d.record(query)?.id))
+    }
+}
+
+fn parse_resource(s: &str) -> Result<sbx_policy::Resource, Status> {
+    s.parse()
+        .map_err(|e: sbx_policy::PolicyError| Status::invalid_argument(e.to_string()))
+}
+
+#[tonic::async_trait]
+impl Policies for Api {
+    async fn get(&self, req: Request<GetPolicyRequest>) -> Result<Response<PolicyMsg>, Status> {
+        let scope = self.scope(&req.into_inner().sandbox)?;
+        let p = self.d.policy.get();
+        let msg = match scope.as_deref() {
+            Some(id) => self.policy_msg(p.preset, p.rules_for(Some(id))),
+            None => self.policy_msg(p.preset, p.rules.iter()),
+        };
+        Ok(Response::new(msg))
+    }
+
+    async fn init(&self, req: Request<InitPolicyRequest>) -> Result<Response<PolicyMsg>, Status> {
+        let preset: sbx_policy::Preset = req
+            .into_inner()
+            .preset
+            .parse()
+            .map_err(|e: sbx_policy::PolicyError| Status::invalid_argument(e.to_string()))?;
+        let p = self.d.policy.init(preset)?;
+        Ok(Response::new(self.policy_msg(p.preset, p.rules.iter())))
+    }
+
+    async fn reset(&self, _: Request<ResetPolicyRequest>) -> Result<Response<PolicyMsg>, Status> {
+        let p = self.d.policy.reset()?;
+        Ok(Response::new(self.policy_msg(p.preset, p.rules.iter())))
+    }
+
+    async fn add_rules(
+        &self,
+        req: Request<AddRulesRequest>,
+    ) -> Result<Response<AddRulesResponse>, Status> {
+        let req = req.into_inner();
+        let decision = match sbx_proto::v1::Decision::try_from(req.decision) {
+            Ok(sbx_proto::v1::Decision::Allow) => sbx_policy::Decision::Allow,
+            Ok(sbx_proto::v1::Decision::Deny) => sbx_policy::Decision::Deny,
+            _ => return Err(Status::invalid_argument("decision must be allow or deny")),
+        };
+        let resources = req
+            .resources
+            .iter()
+            .flat_map(|r| r.split(','))
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(parse_resource)
+            .collect::<Result<Vec<_>, _>>()?;
+        let scope = self.scope(&req.sandbox)?;
+        let rules = self.d.policy.add(decision, &resources, scope)?;
+        Ok(Response::new(AddRulesResponse {
+            rules: rules.iter().map(|r| self.rule(r)).collect(),
+        }))
+    }
+
+    async fn remove_rules(
+        &self,
+        req: Request<RemoveRulesRequest>,
+    ) -> Result<Response<RemoveRulesResponse>, Status> {
+        let req = req.into_inner();
+        let removed = match req.by {
+            Some(remove_rules_request::By::Id(id)) => self.d.policy.remove_id(&id)?,
+            Some(remove_rules_request::By::Resource(r)) => {
+                let scope = self.scope(&req.sandbox)?;
+                self.d
+                    .policy
+                    .remove_resource(&parse_resource(&r)?, scope.as_deref())?
+            }
+            None => return Err(Status::invalid_argument("give a rule id or a resource")),
+        };
+        Ok(Response::new(RemoveRulesResponse {
+            removed: removed.iter().map(|r| self.rule(r)).collect(),
+        }))
+    }
+
+    async fn check(
+        &self,
+        req: Request<CheckPolicyRequest>,
+    ) -> Result<Response<CheckPolicyResponse>, Status> {
+        let req = req.into_inner();
+        let (dest, port) = sbx_policy::parse_check_target(&req.target)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let scope = self.scope(&req.sandbox)?;
+        let v = self.d.policy.check(&dest, port, scope.as_deref());
+        Ok(Response::new(CheckPolicyResponse {
+            allowed: v.allowed,
+            rule: v.rule.as_ref().map(|r| self.rule(r)),
+            reason: v.reason,
+            destination: dest.to_string(),
+            port: port.into(),
         }))
     }
 }

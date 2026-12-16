@@ -6,6 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "proto/sbx/v1/exec.proto",
         "proto/sbx/v1/sandbox.proto",
         "proto/sbx/v1/guest.proto",
+        "proto/sbx/v1/policy.proto",
     ];
     for p in &protos {
         println!("cargo:rerun-if-changed={p}");

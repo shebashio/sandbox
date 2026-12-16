@@ -29,6 +29,8 @@ pub struct Paths {
     pub builds: PathBuf,
     /// Trust rules for template signers (optional; JSON).
     pub trust_file: PathBuf,
+    /// Egress policy (JSON, written by sbxd only).
+    pub policy_file: PathBuf,
 }
 
 /// Default home: `$SBX_HOME`, else the platform data dir + `sbx`
@@ -47,6 +49,7 @@ impl Paths {
             templates: home.join("templates"),
             builds: home.join("templates").join("builds"),
             trust_file: home.join("trust.json"),
+            policy_file: home.join("policy.json"),
             guest: guest.unwrap_or_else(|| home.join("guest")),
             home,
         }

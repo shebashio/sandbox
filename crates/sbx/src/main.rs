@@ -96,6 +96,11 @@ enum Cmd {
         session: SessionArgs,
         sandbox: String,
     },
+    /// Egress policy: what sandboxes may reach on the network.
+    Policy {
+        #[command(subcommand)]
+        cmd: sbx::policy::PolicyCmd,
+    },
     /// Check that this machine can run sandboxes.
     Doctor,
 }
@@ -201,6 +206,7 @@ async fn run(cli: Cli) -> Result<i32> {
             command,
         } => {
             let (workspace, mounts) = sbx::mounts::resolve(&paths)?;
+            sbx::policy::ensure_initialised(&mut c).await?;
             let s = c
                 .sandboxes
                 .create(CreateRequest {
@@ -301,6 +307,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let session = session.session(Vec::new(), auto_tty());
             Ok(exec::run(&mut c.sandboxes, &sandbox, session).await?.code)
         }
+        Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
         Cmd::Doctor => unreachable!("handled above"),
     }
 }

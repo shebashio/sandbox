@@ -69,10 +69,42 @@ Slice 2 — `--clone` (git repositories)
 - [x] Docs (README, design §6 as built), digin LAB-7
 
 ## M4 — Network gateway · LAB-5
-- [ ] virtio-net frame pipe → `smoltcp` gateway (DHCP, router, DNS); no vmnet/bridge
-- [ ] `sbx-policy` (YAML, default deny, hard denies), fuzzed
-- [ ] Connection audit events; `sbx policy log/allow/deny`
-- [ ] Inbound port forward to host 127.0.0.1
+Modelled on Docker Sandboxes' network policy (docs.docker.com/ai/governance/local,
+sbx 0.56): deny by default, presets, `sbx policy allow|deny network` rules
+(global or `--sandbox`), DNS answers only allowed names, UDP off, ICMP blocked,
+`sbx policy log`, `-p`/`sbx port publish` bound to 127.0.0.1. Differences:
+our gateway is a userspace TCP/IP stack on the VM's only NIC, so every flow is
+"transparent" (no forward proxy until M5 needs TLS termination for
+credentials); private, link-local/metadata, CGNAT and host loopback are
+**hard-denied** even under `allow-all` (Docker documents no such floor); the
+balanced preset's list is published in the docs (Docker's is not).
+
+Slice 1 — policy (no networking yet)
+- [x] `sbx-policy` crate, pure, with randomized no-panic tests (cargo-fuzz targets come with slice 2's packet parsers): patterns `host`, `*.one-level`, `**.any-depth`, `host:port`, IPv4/IPv6 CIDR, `**` (bare `*` rejected); case-insensitive; deny beats allow; global vs per-sandbox scope; contradicting rule in the same scope refused; hard-deny floor; `check(host|ip, port) -> Verdict { allowed, rule, reason }`
+- [x] Presets `allow-all`, `balanced` (AI APIs, package managers, OS repos, code hosts, registries; listed in docs), `deny-all`
+- [x] Policy store `$SBX_HOME/policy.json` (0600, atomic) owned by sbxd; sandbox-scoped rules removed with the sandbox
+- [x] API `Policies` service + CLI: `sbx policy init <preset>`, `reset`, `allow|deny network [--sandbox S] RES[,RES]`, `rm network --resource R | --id ID`, `ls [--json]`, `check network host[:port] [--sandbox S]` (exit 1 when denied)
+- [x] `sbx run` with no policy: prompt for a preset on a terminal, otherwise refuse with the `sbx policy init` hint (Docker: "networks remain blocked until their egress policy is installed")
+
+Slice 2 — gateway (guest gets a network)
+- [ ] Kernel: `CONFIG_NETDEVICES`, `CONFIG_VIRTIO_NET`, `CONFIG_IP_PNP`; guest address static via kernel `ip=` (no DHCP); sbx-init writes a read-only `/etc/resolv.conf`
+- [ ] `VmSpec.network`; driver-vz: `VZVirtioNetworkDeviceConfiguration` + `VZFileHandleNetworkDeviceAttachment` on one end of a `SOCK_DGRAM` socketpair (one frame per datagram); fake driver: in-memory pipe
+- [ ] `sbx-gateway` crate in sbxd: `smoltcp` interface on the frame pipe (ARP, IPv4; IPv6/UDP/ICMP dropped), per-flow TCP sockets created on SYN, relayed to host sockets with tokio
+- [ ] DNS on the gateway (`hickory-proto` parsing): A answers only for names an allow rule matches, as **fake IPs** from 198.18.0.0/15 mapped to the name per sandbox; NXDOMAIN otherwise; AAAA empty. A flow to a fake IP is checked by its name and the gateway resolves it on the host at connect time, so policy is exact per name (no shared-IP leak, as Docker has) and DNS rebinding cannot reach hard-denied addresses (checked on the resolved IP)
+- [ ] cargo-fuzz targets (nightly, outside the workspace) for the frame, DNS and SNI parsers and `sbx-policy` resources
+- [ ] TLS ClientHello SNI peeked (parser fuzzed): an SNI that differs from the flow's name must be allowed too (no domain fronting past the policy); raw-IP flows need an IP/CIDR rule
+- [ ] `host.docker.internal` → host loopback only for ports a `localhost:PORT` rule allows
+- [ ] Smoke: allowed HTTPS works, denied host is NXDOMAIN, allowed name on denied port refused, metadata IP and RFC1918 refused under `allow-all`, `ping` fails
+
+Slice 3 — audit and log
+- [ ] Per-connection event (sandbox, host, SNI, port, rule, verdict, reason, bytes up/down, duration), structured log + in-memory aggregate
+- [ ] `sbx policy log [SANDBOX] [--limit N] [--json]` with Docker's BLOCKED/ALLOWED sections and columns (SANDBOX, HOST, RULE, REASON, LAST SEEN, COUNT); `-f` follows live (ours)
+
+Slice 4 — inbound ports
+- [ ] `sbx run -p [[HOST_IP:]HOST_PORT:]SANDBOX_PORT` (create-time), `sbx port publish|ls|unpublish`; default bind 127.0.0.1; ephemeral host port when omitted; overlapping bindings refused; mappings kept across stop
+- [ ] Gateway dials the guest over smoltcp; smoke: a server in the guest on 0.0.0.0 reachable from the host on 127.0.0.1 only
+
+Later (not M4): approval requests for blocked hosts (Docker's balanced/deny-all flow), UDP egress (experimental in Docker), HTTP method/path rules and TLS termination (M5, with credentials).
 
 ## M5 — Credentials · LAB-8
 - [ ] Keychain-backed `sbx secret set/ls/rm`

@@ -7,6 +7,7 @@ pub mod api;
 pub mod daemon;
 pub mod guest;
 pub mod paths;
+pub mod policy;
 pub mod store;
 pub mod templates;
 pub mod workspaces;
@@ -15,7 +16,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use sbx_proto::v1::{sandboxes_server::SandboxesServer, system_server::SystemServer};
+use sbx_proto::v1::{
+    policies_server::PoliciesServer, sandboxes_server::SandboxesServer, system_server::SystemServer,
+};
 use std::os::unix::fs::PermissionsExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio_stream::wrappers::UnixListenerStream;
@@ -43,6 +46,10 @@ pub async fn serve(
     let api = api::Api::new(daemon);
     tonic::transport::Server::builder()
         .add_service(SandboxesServer::with_interceptor(
+            api.clone(),
+            api::check_peer,
+        ))
+        .add_service(PoliciesServer::with_interceptor(
             api.clone(),
             api::check_peer,
         ))

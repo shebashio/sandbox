@@ -6,6 +6,7 @@
 pub mod exec;
 pub mod git;
 pub mod mounts;
+pub mod policy;
 pub mod remote_helper;
 
 use std::path::{Path, PathBuf};
@@ -13,7 +14,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use hyper_util::rt::TokioIo;
 use sbx_proto::v1::{
-    Sandbox, StartRequest, State, sandboxes_client::SandboxesClient, system_client::SystemClient,
+    Sandbox, StartRequest, State, policies_client::PoliciesClient,
+    sandboxes_client::SandboxesClient, system_client::SystemClient,
 };
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint};
@@ -22,6 +24,7 @@ use tonic::transport::{Channel, Endpoint};
 #[derive(Debug, Clone)]
 pub struct Client {
     pub sandboxes: SandboxesClient<Channel>,
+    pub policies: PoliciesClient<Channel>,
     pub system: SystemClient<Channel>,
 }
 
@@ -53,6 +56,7 @@ pub async fn connect(socket: &Path) -> Result<Client> {
         .with_context(|| format!("connecting to sbxd at {}", socket.display()))?;
     Ok(Client {
         sandboxes: SandboxesClient::new(channel.clone()),
+        policies: PoliciesClient::new(channel.clone()),
         system: SystemClient::new(channel),
     })
 }
