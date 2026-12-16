@@ -20,8 +20,9 @@ use crossterm::event::{Event, EventStream};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use sbx_proto::v1::{
-    AddRulesRequest, Decision, GetRequest, GuestStats, ListRequest, LogEntry, LogRequest,
-    RemoveRequest, Sandbox, SandboxStatsRequest, StartRequest, State, StopRequest,
+    AddRulesRequest, Decision, GetRequest, GuestStats, ListRequest, ListSecretsRequest,
+    ListSecretsResponse, LogEntry, LogRequest, RemoveRequest, RemoveSecretRequest, Sandbox,
+    SandboxStatsRequest, SetSecretRequest, StartRequest, State, StopRequest,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -29,12 +30,14 @@ use crate::Client;
 use app::{Action, App};
 
 const REFRESH: Duration = Duration::from_secs(1);
+const SECRETS_EVERY: u32 = 5;
 const LOG_RETRY: Duration = Duration::from_secs(2);
 /// Redraws this often anyway, so ages tick and toasts expire.
 const REDRAW: Duration = Duration::from_millis(500);
 
 enum Msg {
     Snapshot(Vec<Sandbox>, Vec<(String, GuestStats)>),
+    Secrets(ListSecretsResponse),
     Offline(String),
     Log(LogEntry),
     Done {
@@ -132,6 +135,7 @@ async fn event_loop(
                     app.set_sandboxes(list);
                     app.set_stats(stats);
                 }
+                Msg::Secrets(r) => app.set_secrets(r),
                 Msg::Offline(why) => app.offline = Some(why),
                 Msg::Log(e) => app.push_log(e),
                 Msg::Done { id, result } => {
@@ -265,6 +269,50 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
         }
         Action::Allow(host) => (None, add_rule(&client, Decision::Allow, &host).await),
         Action::Deny(host) => (None, add_rule(&client, Decision::Deny, &host).await),
+        Action::SetSecret {
+            service,
+            sandbox,
+            value,
+            replace,
+        } => {
+            let r = client
+                .secrets
+                .clone()
+                .set(SetSecretRequest {
+                    service: service.clone(),
+                    sandbox: sandbox.clone(),
+                    value: value.expose().to_owned(),
+                    force: replace,
+                })
+                .await;
+            let scope = if sandbox.is_empty() {
+                "all sandboxes".to_owned()
+            } else {
+                "its sandbox".to_owned()
+            };
+            (
+                None,
+                r.map(|r| {
+                    let verb = if r.into_inner().replaced {
+                        "Replaced"
+                    } else {
+                        "Stored"
+                    };
+                    format!("{verb} the {service} secret for {scope}")
+                }),
+            )
+        }
+        Action::RemoveSecret { service, sandbox } => {
+            let r = client
+                .secrets
+                .clone()
+                .remove(RemoveSecretRequest {
+                    service: service.clone(),
+                    sandbox,
+                })
+                .await;
+            (None, r.map(|_| format!("Removed the {service} secret")))
+        }
         Action::None | Action::Quit | Action::Attach(_) | Action::Shell(_) | Action::Create(_) => {
             return;
         }
@@ -320,11 +368,22 @@ async fn add_rule(
     Ok(format!("{verb} {host} for every sandbox"))
 }
 
-/// Posts the sandbox list and their usage every [`REFRESH`], or at once
-/// when `now` is notified.
+/// Posts the sandbox list and their usage every [`REFRESH`], and the
+/// stored secrets every [`SECRETS_EVERY`] refreshes (listing them reads
+/// the keychain); both at once when `now` is notified.
 async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
     let mut sandboxes = client.sandboxes.clone();
+    let mut secrets = client.secrets.clone();
+    let mut tick: u32 = 0;
+    let mut woken = true;
     loop {
+        if (woken || tick.is_multiple_of(SECRETS_EVERY))
+            && let Ok(r) = secrets.list(ListSecretsRequest::default()).await
+            && tx.send(Msg::Secrets(r.into_inner())).await.is_err()
+        {
+            return;
+        }
+        tick = tick.wrapping_add(1);
         let msg = match sandboxes.list(ListRequest {}).await {
             Ok(list) => {
                 // An older daemon has no Stats: show no usage, not an error.
@@ -346,10 +405,10 @@ async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
         if tx.send(msg).await.is_err() {
             return;
         }
-        tokio::select! {
-            () = tokio::time::sleep(REFRESH) => {}
-            () = now.notified() => {}
-        }
+        woken = tokio::select! {
+            () = tokio::time::sleep(REFRESH) => false,
+            () = now.notified() => true,
+        };
     }
 }
 

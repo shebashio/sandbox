@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use sbx_proto::v1::{GuestStats, LogEntry, Sandbox, State};
+use sbx_proto::v1::{
+    GuestStats, ListSecretsResponse, LogEntry, Sandbox, ServiceInfo, State, StoredSecret,
+};
 
 /// Templates the create form offers, agents first.
 pub const TEMPLATES: [&str; 4] = ["claude", "codex", "gemini", "base"];
@@ -20,6 +22,86 @@ const ERROR_FOR: Duration = Duration::from_secs(10);
 pub enum Panel {
     Sandboxes,
     Network,
+    Secrets,
+}
+
+impl Panel {
+    fn next(self, forward: bool) -> Self {
+        const ORDER: [Panel; 3] = [Panel::Sandboxes, Panel::Network, Panel::Secrets];
+        let i = ORDER.iter().position(|p| *p == self).unwrap_or(0);
+        ORDER[if forward { (i + 1) % 3 } else { (i + 2) % 3 }]
+    }
+}
+
+/// A secret's value while it is typed and sent. Its `Debug` never shows
+/// it, so no log line or panic message can carry it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretValue(String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretValue(<redacted>)")
+    }
+}
+
+impl SecretValue {
+    /// The value itself, only to put in the request to the daemon.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How many characters were typed, for the masked field.
+    pub fn chars(&self) -> usize {
+        self.0.chars().count()
+    }
+}
+
+/// The secret form's fields, in tab order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretField {
+    Service,
+    Scope,
+    Value,
+}
+
+impl SecretField {
+    fn step(self, forward: bool) -> Self {
+        const ORDER: [SecretField; 3] =
+            [SecretField::Service, SecretField::Scope, SecretField::Value];
+        let i = ORDER.iter().position(|f| *f == self).unwrap_or(0);
+        ORDER[if forward { (i + 1) % 3 } else { (i + 2) % 3 }]
+    }
+}
+
+/// Storing a secret: which service, for which sandbox (or all), and the
+/// value, which is shown only as dots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretForm {
+    pub services: Vec<String>,
+    pub service: usize,
+    /// (sandbox id, label); an empty id is every sandbox.
+    pub scopes: Vec<(String, String)>,
+    pub scope: usize,
+    pub value: SecretValue,
+    pub field: SecretField,
+}
+
+impl SecretForm {
+    pub fn service(&self) -> &str {
+        self.services.get(self.service).map_or("", String::as_str)
+    }
+
+    pub fn scope(&self) -> (&str, &str) {
+        self.scopes
+            .get(self.scope)
+            .map_or(("", "all sandboxes"), |(id, label)| {
+                (id.as_str(), label.as_str())
+            })
+    }
 }
 
 /// The create form's fields, in tab order.
@@ -92,8 +174,17 @@ pub enum Modal {
     None,
     Help,
     ConfirmQuit,
-    ConfirmRemove { id: String, name: String },
+    ConfirmRemove {
+        id: String,
+        name: String,
+    },
     Create(CreateForm),
+    Secret(SecretForm),
+    ConfirmRemoveSecret {
+        service: String,
+        sandbox: String,
+        label: String,
+    },
 }
 
 /// What the event loop is to do after a key.
@@ -112,6 +203,18 @@ pub enum Action {
     Create(Vec<String>),
     Allow(String),
     Deny(String),
+    /// Store a secret; `sandbox` empty for every sandbox. `replace` when
+    /// one is already stored there.
+    SetSecret {
+        service: String,
+        sandbox: String,
+        value: SecretValue,
+        replace: bool,
+    },
+    RemoveSecret {
+        service: String,
+        sandbox: String,
+    },
     Quit,
 }
 
@@ -152,6 +255,10 @@ pub struct App {
     pub offline: Option<String>,
     /// Cards per row, as last drawn; ↑↓ move by this much.
     pub columns: usize,
+    /// Stored secrets (never values), and the services one can be stored for.
+    pub secrets: Vec<StoredSecret>,
+    pub services: Vec<ServiceInfo>,
+    pub secret_selected: usize,
     cwd: String,
 }
 
@@ -170,6 +277,9 @@ impl App {
             busy: HashMap::new(),
             offline: None,
             columns: 1,
+            secrets: Vec::new(),
+            services: Vec::new(),
+            secret_selected: 0,
             cwd,
         }
     }
@@ -214,6 +324,54 @@ impl App {
         }
         self.usage = usage;
         self.prev = prev;
+    }
+
+    /// The stored secrets, global ones first, then by sandbox and service.
+    pub fn set_secrets(&mut self, r: ListSecretsResponse) {
+        let mut list = r.secrets;
+        list.sort_by(|a, b| {
+            (!a.sandbox_id.is_empty(), &a.sandbox_name, &a.service).cmp(&(
+                !b.sandbox_id.is_empty(),
+                &b.sandbox_name,
+                &b.service,
+            ))
+        });
+        self.secrets = list;
+        self.services = r.services;
+        self.secret_selected = self
+            .secret_selected
+            .min(self.secrets.len().saturating_sub(1));
+    }
+
+    /// A form for a new secret. Its scope starts at the sandbox selected on
+    /// the Sandboxes panel, the narrowest choice; "all sandboxes" is last.
+    fn secret_form(&self, service: Option<&str>, sandbox: Option<&str>) -> SecretForm {
+        let services: Vec<String> = self.services.iter().map(|s| s.name.clone()).collect();
+        let mut scopes: Vec<(String, String)> = self
+            .sandboxes
+            .iter()
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect();
+        scopes.push((String::new(), "all sandboxes".into()));
+        let want = sandbox.or_else(|| self.selected().map(|s| s.id.as_str()));
+        let scope = want
+            .and_then(|id| scopes.iter().position(|(i, _)| i == id))
+            .unwrap_or(scopes.len() - 1);
+        let service = service
+            .and_then(|name| services.iter().position(|s| s == name))
+            .unwrap_or(0);
+        SecretForm {
+            services,
+            service,
+            scopes,
+            scope,
+            value: SecretValue::default(),
+            field: if sandbox.is_some() {
+                SecretField::Value
+            } else {
+                SecretField::Service
+            },
+        }
     }
 
     /// Adds or updates one network log row; drops the stalest past
@@ -292,6 +450,18 @@ impl App {
                 return Action::None;
             }
             Modal::Create(form) => return self.on_form_key(form, k, ctrl_c),
+            Modal::Secret(form) => return self.on_secret_form_key(form, k, ctrl_c, now),
+            Modal::ConfirmRemoveSecret {
+                service,
+                sandbox,
+                label,
+            } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Removing the {service} secret for {label}…"), now);
+                    return Action::RemoveSecret { service, sandbox };
+                }
+                return Action::None;
+            }
         }
         if ctrl_c || k.code == KeyCode::Char('q') {
             self.modal = Modal::ConfirmQuit;
@@ -299,10 +469,7 @@ impl App {
         }
         match k.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                self.panel = match self.panel {
-                    Panel::Sandboxes => Panel::Network,
-                    Panel::Network => Panel::Sandboxes,
-                };
+                self.panel = self.panel.next(k.code == KeyCode::Tab);
                 Action::None
             }
             KeyCode::Char('?') => {
@@ -312,6 +479,7 @@ impl App {
             _ => match self.panel {
                 Panel::Sandboxes => self.on_sandbox_key(k.code, now),
                 Panel::Network => self.on_network_key(k.code, now),
+                Panel::Secrets => self.on_secrets_key(k.code, now),
             },
         }
     }
@@ -414,6 +582,103 @@ impl App {
         Action::None
     }
 
+    fn on_secrets_key(&mut self, code: KeyCode, now: Instant) -> Action {
+        let n = self.secrets.len();
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.secret_selected = self.secret_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.secret_selected = (self.secret_selected + 1).min(n.saturating_sub(1));
+            }
+            KeyCode::Char('n') => {
+                if self.services.is_empty() {
+                    self.fail("No services known yet; is the daemon running?", now);
+                } else {
+                    self.modal = Modal::Secret(self.secret_form(None, None));
+                }
+            }
+            // Enter replaces the selected secret's value.
+            KeyCode::Enter => {
+                if let Some(s) = self.secrets.get(self.secret_selected).cloned() {
+                    self.modal =
+                        Modal::Secret(self.secret_form(Some(&s.service), Some(&s.sandbox_id)));
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(s) = self.secrets.get(self.secret_selected) {
+                    self.modal = Modal::ConfirmRemoveSecret {
+                        service: s.service.clone(),
+                        sandbox: s.sandbox_id.clone(),
+                        label: scope_label(s),
+                    };
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_secret_form_key(
+        &mut self,
+        mut f: SecretForm,
+        k: KeyEvent,
+        ctrl_c: bool,
+        now: Instant,
+    ) -> Action {
+        if ctrl_c || k.code == KeyCode::Esc {
+            return Action::None;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let cycle = |i: usize, n: usize, forward: bool| {
+            if n == 0 {
+                0
+            } else if forward {
+                (i + 1) % n
+            } else {
+                (i + n - 1) % n
+            }
+        };
+        match (k.code, f.field) {
+            (KeyCode::Enter, _) => {
+                if f.value.is_empty() {
+                    f.field = SecretField::Value;
+                } else {
+                    let service = f.service().to_owned();
+                    let (sandbox, label) = f.scope();
+                    let (sandbox, label) = (sandbox.to_owned(), label.to_owned());
+                    let replace = self
+                        .secrets
+                        .iter()
+                        .any(|s| s.service == service && s.sandbox_id == sandbox);
+                    self.notify(format!("Storing the {service} secret for {label}…"), now);
+                    return Action::SetSecret {
+                        service,
+                        sandbox,
+                        value: f.value,
+                        replace,
+                    };
+                }
+            }
+            (KeyCode::Tab | KeyCode::Down, _) => f.field = f.field.step(true),
+            (KeyCode::BackTab | KeyCode::Up, _) => f.field = f.field.step(false),
+            (KeyCode::Left | KeyCode::Right, SecretField::Service) => {
+                f.service = cycle(f.service, f.services.len(), k.code == KeyCode::Right);
+            }
+            (KeyCode::Left | KeyCode::Right, SecretField::Scope) => {
+                f.scope = cycle(f.scope, f.scopes.len(), k.code == KeyCode::Right);
+            }
+            (KeyCode::Backspace, SecretField::Value) => {
+                f.value.0.pop();
+            }
+            (KeyCode::Char('u'), SecretField::Value) if ctrl => f.value = SecretValue::default(),
+            (KeyCode::Char(c), SecretField::Value) if !ctrl && !c.is_control() => f.value.0.push(c),
+            _ => {}
+        }
+        self.modal = Modal::Secret(f);
+        Action::None
+    }
+
     fn on_form_key(&mut self, mut f: CreateForm, k: KeyEvent, ctrl_c: bool) -> Action {
         if ctrl_c || k.code == KeyCode::Esc {
             return Action::None;
@@ -449,6 +714,15 @@ impl App {
         }
         self.modal = Modal::Create(f);
         Action::None
+    }
+}
+
+/// "all sandboxes", or the sandbox a secret is stored for.
+pub fn scope_label(s: &StoredSecret) -> String {
+    if s.sandbox_id.is_empty() {
+        "all sandboxes".into()
+    } else {
+        s.sandbox_name.clone()
     }
 }
 
@@ -707,6 +981,126 @@ mod tests {
         assert_eq!(rows.len(), MAX_LOG);
         assert_eq!(rows[0].host, format!("h{}", MAX_LOG + 9));
         assert!(rows.iter().all(|e| e.host != "h0"));
+    }
+
+    fn secrets_app() -> App {
+        let mut a = app_with(vec![
+            sb("1", "web", State::Running),
+            sb("2", "api", State::Stopped),
+        ]);
+        a.set_secrets(ListSecretsResponse {
+            secrets: vec![StoredSecret {
+                sandbox_id: "1".into(),
+                sandbox_name: "web".into(),
+                service: "github".into(),
+                ..Default::default()
+            }],
+            services: ["anthropic", "github"]
+                .map(|n| ServiceInfo {
+                    name: n.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+        });
+        a.panel = Panel::Secrets;
+        a
+    }
+
+    fn type_str(a: &mut App, s: &str, now: Instant) {
+        for c in s.chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+    }
+
+    #[test]
+    fn tab_cycles_three_panels() {
+        let now = Instant::now();
+        let mut a = app_with(vec![]);
+        for want in [Panel::Network, Panel::Secrets, Panel::Sandboxes] {
+            a.on_key(key(KeyCode::Tab), now);
+            assert_eq!(a.panel, want);
+        }
+        a.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), now);
+        assert_eq!(a.panel, Panel::Secrets);
+    }
+
+    #[test]
+    fn a_new_secret_defaults_to_the_selected_sandbox() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        // "api" sorts first, so it is the selected sandbox.
+        a.on_key(key(KeyCode::Char('n')), now);
+        let Modal::Secret(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert_eq!(f.scope(), ("2", "api"));
+        assert_eq!(f.service(), "anthropic");
+        // Letters on the service field do not leak into the value.
+        type_str(&mut a, "q", now);
+        a.on_key(key(KeyCode::Tab), now);
+        a.on_key(key(KeyCode::Right), now); // web
+        a.on_key(key(KeyCode::Right), now); // all sandboxes
+        a.on_key(key(KeyCode::Tab), now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::None,
+            "empty value"
+        );
+        type_str(&mut a, "sk-1x", now);
+        a.on_key(key(KeyCode::Backspace), now);
+        let action = a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(
+            action,
+            Action::SetSecret {
+                service: "anthropic".into(),
+                sandbox: String::new(),
+                value: SecretValue("sk-1".into()),
+                replace: false,
+            }
+        );
+        assert!(!format!("{action:?}").contains("sk-1"), "value in Debug");
+        assert_eq!(a.modal, Modal::None);
+    }
+
+    #[test]
+    fn enter_on_a_secret_replaces_it_and_r_removes_it_after_a_yes() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Enter), now);
+        let Modal::Secret(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert_eq!((f.service(), f.scope()), ("github", ("1", "web")));
+        assert_eq!(f.field, SecretField::Value);
+        type_str(&mut a, "ghp_new", now);
+        assert!(matches!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::SetSecret { replace: true, .. }
+        ));
+
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(a.on_key(key(KeyCode::Char('n')), now), Action::None);
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::RemoveSecret {
+                service: "github".into(),
+                sandbox: "1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn esc_drops_a_typed_secret() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Enter), now);
+        type_str(&mut a, "secret", now);
+        assert_eq!(a.on_key(key(KeyCode::Esc), now), Action::None);
+        assert_eq!(a.modal, Modal::None);
+        a.on_key(key(KeyCode::Enter), now);
+        let Modal::Secret(f) = &a.modal else { panic!() };
+        assert!(f.value.is_empty());
     }
 
     #[test]

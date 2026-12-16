@@ -47,19 +47,27 @@ starting it first if it is stopped.
 `sbx` with no command, in a terminal, opens a live dashboard. So does `sbx tui`.
 Each sandbox is a card showing its state, live CPU and memory, workspace,
 published ports and age. A second panel shows the network log as it happens.
+A third panel holds secrets ([below](#secrets)): what is stored, for which
+sandbox, and the env vars and hosts each one covers. Values are never shown.
 
-| Key | Sandboxes panel | Network panel |
-|---|---|---|
-| `←↑↓→` / `hjkl` | select a sandbox | select a connection |
-| `enter` | attach to its agent (starts it if needed) | |
-| `x` | open a shell (starts it if needed) | |
-| `s` | start or stop it | |
-| `c` | create a sandbox (agent, workspace, name, clone), then attach | |
-| `r` | remove it, after a yes (stops it first) | |
-| `a` / `b` | | allow / block that host for every sandbox |
-| `tab` | switch panel | switch panel |
-| `?` | every key | every key |
-| `q`, `ctrl-c` | quit after a yes; sandboxes keep running | |
+| Key | Sandboxes | Network | Secrets |
+|---|---|---|---|
+| `←↑↓→` / `hjkl` | select a sandbox | select a connection | select a secret |
+| `enter` | attach to its agent (starts it if needed) | | replace its value |
+| `x` | open a shell (starts it if needed) | | |
+| `s` | start or stop it | | |
+| `c` | create a sandbox (agent, workspace, name, clone), then attach | | |
+| `n` | | | store a secret |
+| `r` | remove it, after a yes (stops it first) | | remove it, after a yes |
+| `a` / `b` | | allow / block that host for every sandbox | |
+| `tab` | next panel | next panel | next panel |
+| `?` | every key | every key | every key |
+| `q`, `ctrl-c` | quit after a yes; sandboxes keep running | | |
+
+`n` asks for the service, the scope and the value. The scope starts at the
+sandbox selected on the Sandboxes panel; ←→ changes it, with "all sandboxes"
+as the last choice. The value shows only as dots. `ctrl-u` clears it, and
+`esc` drops it.
 
 When you attach, open a shell or create a sandbox, the dashboard hands the
 terminal over. You get exactly what `sbx attach`, `sbx shell` or `sbx run`

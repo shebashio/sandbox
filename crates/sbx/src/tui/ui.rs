@@ -13,7 +13,10 @@ use ratatui::widgets::{
 };
 use sbx_proto::v1::{Sandbox, State};
 
-use super::app::{App, CreateForm, Field, Modal, Panel, TEMPLATES, Usage, target};
+use super::app::{
+    App, CreateForm, Field, Modal, Panel, SecretField, SecretForm, TEMPLATES, Usage, scope_label,
+    target,
+};
 
 const GREEN: Color = Color::Rgb(0x73, 0xef, 0x4b);
 const DARK_GREY: Color = Color::Rgb(0x35, 0x35, 0x34);
@@ -47,6 +50,7 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     match app.panel {
         Panel::Sandboxes => sandboxes(f, app, body),
         Panel::Network => network(f, app, body),
+        Panel::Secrets => secrets(f, app, body),
     }
     if let Some(t) = app.toast(now) {
         let style = if t.error {
@@ -82,6 +86,15 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
             &format!("Remove {name} and its disks? It is stopped first if it runs.  y / n"),
         ),
         Modal::Create(form) => create(f, area, form),
+        Modal::Secret(form) => secret_form(f, area, form),
+        Modal::ConfirmRemoveSecret { service, label, .. } => confirm(
+            f,
+            area,
+            "Remove secret",
+            &format!(
+                "Remove the {service} secret for {label}? Its sandboxes lose it on their next request.  y / n"
+            ),
+        ),
     }
 }
 
@@ -112,6 +125,8 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         tab("Sandboxes", app.panel == Panel::Sandboxes),
         Span::raw(" "),
         tab("Network", app.panel == Panel::Network),
+        Span::raw(" "),
+        tab("Secrets", app.panel == Panel::Secrets),
     ]);
     let right = Line::from(format!(
         "{running} running · {} total ",
@@ -319,8 +334,138 @@ fn network(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(table, area, &mut state);
 }
 
+fn secrets(f: &mut Frame, app: &App, area: Rect) {
+    if app.secrets.is_empty() {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from("No secrets stored.").style(Style::new().fg(Color::White)),
+                Line::from(""),
+                Line::from("Press n to store an API key for one sandbox or for all of them."),
+                Line::from("Sandboxes only ever see a placeholder; the gateway on this Mac sends the value."),
+            ])
+            .alignment(Alignment::Center)
+            .style(Style::new().fg(MUTED)),
+            area,
+        );
+        return;
+    }
+    let rows = app.secrets.iter().map(|s| {
+        Row::new(vec![
+            Line::from(scope_label(s)),
+            Line::from(Span::styled(
+                s.service.clone(),
+                Style::new().fg(Color::White),
+            )),
+            Line::from("•••••• stored"),
+            Line::from(s.env.join(", ")),
+            Line::from(s.hosts.join(", ")).style(Style::new().fg(MUTED)),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(24),
+            Constraint::Length(12),
+            Constraint::Length(14),
+            Constraint::Length(28),
+            Constraint::Min(20),
+        ],
+    )
+    .header(
+        Row::new([
+            "SCOPE",
+            "SERVICE",
+            "VALUE",
+            "ENV IN SANDBOX",
+            "SENT ONLY TO",
+        ])
+        .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
+    )
+    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
+    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
+    .block(
+        Block::new()
+            .borders(Borders::TOP)
+            .border_style(Style::new().fg(DARK_GREY)),
+    );
+    let mut state = TableState::new().with_selected(Some(app.secret_selected));
+    f.render_stateful_widget(table, area, &mut state);
+}
+
+fn secret_form(f: &mut Frame, area: Rect, form: &SecretForm) {
+    let inner = popup(f, area, 68, 12, "Store a secret");
+    let row = |which: SecretField, label: &str, value: Vec<Span<'static>>| {
+        let on = form.field == which;
+        let mut spans = vec![
+            if on {
+                Span::styled("› ", Style::new().fg(GREEN))
+            } else {
+                Span::raw("  ")
+            },
+            Span::styled(
+                format!("{label:<9}"),
+                Style::new().fg(if on { Color::White } else { MUTED }),
+            ),
+        ];
+        spans.extend(value);
+        Line::from(spans)
+    };
+    let choice = |text: String| {
+        vec![
+            Span::styled("‹ ", Style::new().fg(MUTED)),
+            Span::styled(text, Style::new().fg(Color::Black).bg(Color::White)),
+            Span::styled(" ›", Style::new().fg(MUTED)),
+        ]
+    };
+    let dots = "•".repeat(form.value.chars().min(40));
+    let value = if form.value.is_empty() && form.field != SecretField::Value {
+        vec![Span::styled(
+            "(paste or type; never shown)",
+            Style::new().fg(MUTED),
+        )]
+    } else {
+        let cursor = if form.field == SecretField::Value {
+            "▏"
+        } else {
+            ""
+        };
+        vec![Span::raw(format!("{dots}{cursor}"))]
+    };
+    let lines = vec![
+        row(
+            SecretField::Service,
+            "Service",
+            choice(format!(" {} ", form.service())),
+        ),
+        row(
+            SecretField::Scope,
+            "For",
+            choice(format!(" {} ", form.scope().1)),
+        ),
+        row(SecretField::Value, "Value", value),
+        Line::from(""),
+        Line::from(Span::styled(
+            "The value stays on this Mac. The sandbox gets a placeholder,",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            "swapped for the value only on requests to the service's hosts.",
+            Style::new().fg(MUTED),
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn keys(f: &mut Frame, app: &App, area: Rect) {
     let pairs: &[(&str, &str)] = match (&app.modal, app.panel) {
+        (Modal::Secret(_), _) => &[
+            ("tab", "next"),
+            ("←→", "change"),
+            ("ctrl-u", "clear value"),
+            ("enter", "store"),
+            ("esc", "cancel"),
+        ],
         (Modal::Create(_), _) => &[
             ("tab", "next"),
             ("←→", "change"),
@@ -337,11 +482,20 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("?", "help"),
             ("q", "quit"),
         ],
+        (_, Panel::Secrets) => &[
+            ("↑↓", "select"),
+            ("n", "new secret"),
+            ("enter", "replace value"),
+            ("r", "remove"),
+            ("tab", "sandboxes"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
         (_, Panel::Network) => &[
             ("↑↓", "select"),
             ("a", "allow host"),
             ("b", "block host"),
-            ("tab", "sandboxes"),
+            ("tab", "secrets"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -402,8 +556,12 @@ fn help(f: &mut Frame, area: Rect) {
         ("Network", ""),
         ("  ↑↓ / jk", "select a connection"),
         ("  a / b", "allow or block its host for every sandbox"),
+        ("Secrets", ""),
+        ("  n", "store an API key for one sandbox or all"),
+        ("  enter", "replace the selected secret's value"),
+        ("  r", "remove the selected secret"),
         ("Anywhere", ""),
-        ("  tab", "switch between Sandboxes and Network"),
+        ("  tab", "next panel: Sandboxes, Network, Secrets"),
         ("  ?", "this help"),
         ("  q, ctrl-c", "quit (sandboxes keep running)"),
     ];
@@ -665,6 +823,55 @@ mod tests {
         assert!(out.contains("BLOCK"), "{out}");
         assert!(out.contains("evil.test:443"), "{out}");
         assert!(out.contains("no rule allows it"), "{out}");
+    }
+
+    #[test]
+    fn secrets_panel_never_shows_a_value() {
+        use super::super::app::SecretForm;
+        use sbx_proto::v1::{ListSecretsResponse, ServiceInfo, StoredSecret};
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![sandbox("1", "web", State::Running)]);
+        app.panel = Panel::Secrets;
+        let out = render(&app, 120, 12);
+        assert!(out.contains("No secrets stored."), "{out}");
+        app.set_secrets(ListSecretsResponse {
+            secrets: vec![StoredSecret {
+                sandbox_id: "1".into(),
+                sandbox_name: "web".into(),
+                service: "github".into(),
+                env: vec!["GH_TOKEN".into()],
+                hosts: vec!["api.github.com".into()],
+            }],
+            services: vec![ServiceInfo {
+                name: "github".into(),
+                ..Default::default()
+            }],
+        });
+        let out = render(&app, 140, 12);
+        assert!(out.contains("web"), "{out}");
+        assert!(out.contains("GH_TOKEN"), "{out}");
+        assert!(out.contains("api.github.com"), "{out}");
+
+        app.modal = Modal::Secret(SecretForm {
+            services: vec!["github".into()],
+            service: 0,
+            scopes: vec![("1".into(), "web".into())],
+            scope: 0,
+            value: Default::default(),
+            field: super::super::app::SecretField::Value,
+        });
+        for c in "ghp_TOPSECRET".chars() {
+            app.on_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(c),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                Instant::now(),
+            );
+        }
+        let out = render(&app, 140, 30);
+        assert!(!out.contains("TOPSECRET"), "{out}");
+        assert!(out.contains("•••••••••••••"), "{out}");
     }
 
     #[test]
