@@ -9,8 +9,8 @@ Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 > Status: **M0 + M1 done, M2 in progress** — daemon, API, CLI, fake driver, a
 > real Virtualization.framework microVM on Apple Silicon with exec/shell over
 > vsock, and templates pulled from OCI registries and turned into disks in a
-> builder VM, plus a per-sandbox state disk. No cosign verification, workspace
-> sharing, network or credentials yet (M2–M5).
+> builder VM after their cosign signature is verified, plus a per-sandbox state
+> disk. No workspace sharing, network or credentials yet (M3–M5).
 
 ## Layout
 
@@ -53,13 +53,50 @@ of an image:
 
 ```mermaid
 flowchart TD
-  A[sbx-image: pull linux/arm64 manifest + layers] --> B[verify each blob's sha256 and size]
+  P[trust rule covers the repository?] -->|no| X[refused]
+  P -->|yes| R[resolve tag to one digest]
+  R --> V[cosign: valid Fulcio cert + Rekor bundle, signed over that digest, by the rule's identity]
+  V -->|no| X
+  V -->|yes| A[sbx-image: pull that digest's linux/arm64 manifest + layers]
+  A --> B[verify each blob's sha256 and size]
   B --> C[flatten layers on the host in Rust: whiteouts, no '..', nothing written through a symlink]
   C --> D[inject /.sbx/sbx-init; write one tar]
   D --> E[builder VM: root read-only, tar read-only, empty 8 GiB sparse disk]
   E --> F[mkfs.ext4, extract tar, e2fsck]
   F --> G[templates/&lt;key&gt;.img, key = image digest + sbx-init digest + disk format]
 ```
+
+### Trust policy
+
+Templates must be signed (Sigstore keyless / cosign) by an identity the trust
+policy names for their repository. Built in: `cgr.dev/chainguard/` signed by
+Chainguard's release workflow. Add your own in `$SBX_HOME/trust.json`:
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "repository": "ghcr.io/acme/",
+      "issuer": "https://token.actions.githubusercontent.com",
+      "identity": "https://github.com/acme/agent-images/.github/workflows/release.yml@refs/heads/main"
+    }
+  ]
+}
+```
+
+`repository` is exact (`ghcr.io/acme/agent`) or a prefix ending in `/`;
+`identity` is the certificate subject (a workflow URI, or an email for
+interactive signers). Any rule covering a repository is sufficient. sbxd reads
+the file at start and refuses to start if it is malformed. Images no rule
+covers are refused before any network request; `sbxd
+--allow-unverified-templates` admits them unverified for local testing (logged
+as `template.unverified`). Images a rule covers are always verified, flag or
+not. Verification happens when a disk is built: a disk already built from a
+digest is reused without re-checking, so delete `templates/` after removing
+trust in a signer.
+
+### State disk
 
 Each sandbox also gets a **state disk** (64 GiB sparse ext4, cloned from one
 empty disk the builder makes once). `sbx-init` mounts it at `/.sbx/state` and
@@ -147,10 +184,15 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
   the program name only, never the arguments (they can carry secrets).
 - **Guest user**: processes in the guest run as root *inside the VM* in M1.
   Mapping to an unprivileged guest user arrives with workspace sharing (M3).
-- **Templates**: blobs are stored only under their verified sha256 (a registry
+- **Templates**: signature-verified with the Sigstore public-good trust root
+  (fetched over TUF) against the trust policy, over the exact digest that is
+  then pulled. Blobs are stored only under their verified sha256 (a registry
   cannot choose file names); downloads stop at the size the manifest declared;
-  layer count and total size are capped. Templates are not yet signature-checked
-  (cosign verification is M2 slice 4), so use references you trust.
+  layer count and total size are capped.
+- **Advisory exception**: `RUSTSEC-2023-0071` (rsa, Marvin) is ignored in
+  `deny.toml` / `.cargo/audit.toml`: it reaches us only through sigstore's
+  unused interactive-signing dependency (`openidconnect`); sbxd does no RSA
+  private-key operations.
 - **Supply chain**: every crate vetted with Sonatype before it was added;
   `cargo deny` blocks copyleft licences and unknown sources; the kernel
   tarball is pinned to a sha256 from kernel.org's signed checksum list; the
@@ -163,6 +205,8 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 | `guest did not become ready` | `$SBX_HOME/sandboxes/<id>/console.log` (kernel + sbx-init output) |
 | `cannot mount state disk` (sandbox powers off at boot) | sandbox `console.log`; the state disk is `sandboxes/<id>/state.img` |
 | `builder VM failed to make the disk` | `$SBX_HOME/templates/builds/<key>.console.log` (kept on failure) |
+| `no trust rule covers …` | add a rule to `$SBX_HOME/trust.json` and restart sbxd |
+| `refusing …: signature verification failed` | the message lists who did sign; check the image and your rule's `identity`/`issuer` |
 | `cannot pull …` | network or registry; private registries are not supported yet (anonymous pulls only) |
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
 | `sbxd is already running` | another daemon owns the socket; stop it or use `--home` |

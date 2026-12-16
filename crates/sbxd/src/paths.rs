@@ -27,6 +27,8 @@ pub struct Paths {
     pub templates: PathBuf,
     /// Scratch space for template builds.
     pub builds: PathBuf,
+    /// Trust rules for template signers (optional; JSON).
+    pub trust_file: PathBuf,
 }
 
 /// Default home: `$SBX_HOME`, else the platform data dir + `sbx`
@@ -44,6 +46,7 @@ impl Paths {
             images: home.join("images"),
             templates: home.join("templates"),
             builds: home.join("templates").join("builds"),
+            trust_file: home.join("trust.json"),
             guest: guest.unwrap_or_else(|| home.join("guest")),
             home,
         }

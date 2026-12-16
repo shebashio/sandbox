@@ -145,6 +145,16 @@ only other end is our gateway (§7).
   `e2fsck`. Disk key = sha256(disk format, image digest, sbx-init digest).
   Wolfi's public `e2fsprogs` has no libarchive, so `mkfs.ext4 -d <tarball>`
   (which would avoid the mount) is not available.
+- **Template trust** *(as built, M2 slice 4)*: a policy of rules (repository
+  or prefix → OIDC issuer + certificate identity); built-in rule for
+  `cgr.dev/chainguard/`, user rules in `$SBX_HOME/trust.json`. An uncovered
+  repository is refused before any network access unless sbxd runs with
+  `--allow-unverified-templates`. Otherwise the tag is resolved once, and that
+  digest must carry a cosign signature (legacy `.sig` tag or Sigstore bundle
+  referrer) whose certificate chains to Fulcio with a valid Rekor bundle, whose
+  signed payload names that digest, and whose subject and issuer match a rule;
+  only then is that digest pulled. Verification uses `sigstore-rs` with the
+  public-good trust root over TUF.
 - **Per-sandbox root** = copy-on-write clone of the template disk (APFS
   `clonefile` on macOS, reflink on Linux): instant and near-free.
 - **State disk** (`/var/lib/docker`, `$HOME`) persists for the sandbox's life so

@@ -41,7 +41,7 @@ Slice 3 — state disk
 - [x] Per-sandbox state disk (64 GiB sparse) cloned from a cached empty ext4; `sbx-init` mounts it for `/root` (seeded from the image) and `/var/lib/docker`; boot stops if it cannot mount
 
 Slice 4 — verify and publish
-- [ ] Cosign (keyless) verification of templates before conversion
+- [x] Cosign (keyless) verification of templates before conversion: trust policy (built-in Chainguard rule + `trust.json`), digest-bound, refused before network when uncovered; live tests (`--ignored`) and smoke
 - [ ] `base` template built with apko from Wolfi, SBOM, Trivy scan, signed; published to the org registry
 
 ## M3 — Workspace · LAB-7

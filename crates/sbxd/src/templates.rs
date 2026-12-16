@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sbx_driver::{Disk, Driver, VmSpec};
-use sbx_image::{Inject, Limits, Store};
+use sbx_image::{Inject, Limits, Policy, Store, Verifier};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
@@ -89,6 +89,9 @@ pub struct OciTemplates {
     paths: Paths,
     driver: Arc<dyn Driver>,
     store: Store,
+    policy: Policy,
+    verifier: Verifier,
+    allow_unverified: bool,
     /// One build at a time per disk key.
     builds: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -120,14 +123,61 @@ pub fn resolve(template: &str) -> Result<String> {
 }
 
 impl OciTemplates {
-    pub fn new(paths: Paths, driver: Arc<dyn Driver>) -> Self {
+    /// `policy` decides which signers each repository needs. With
+    /// `allow_unverified`, images no rule covers are used unsigned (logged);
+    /// images a rule covers are always verified.
+    pub fn new(
+        paths: Paths,
+        driver: Arc<dyn Driver>,
+        policy: Policy,
+        allow_unverified: bool,
+    ) -> Self {
         let store = Store::new(&paths.images);
+        let verifier = Verifier::new(paths.home.join("sigstore"));
         Self {
             paths,
             driver,
             store,
+            policy,
+            verifier,
+            allow_unverified,
             builds: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether images from `repository` may be used at all: a trust rule
+    /// covers it, or unverified images are allowed. Checked before any
+    /// network access.
+    fn admit(&self, repository: &str) -> Result<()> {
+        if self.policy.rules_for(repository).is_empty() && !self.allow_unverified {
+            return Err(Error::Precondition(format!(
+                "no trust rule covers {repository}: add one to {} (or start sbxd with \
+                 --allow-unverified-templates for local testing)",
+                self.paths.trust_file.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks `repository@digest` against the trust policy.
+    async fn verify(&self, repository: &str, digest: &str) -> Result<()> {
+        let rules = self.policy.rules_for(repository);
+        if rules.is_empty() {
+            warn!(event = "template.unverified", image = %format!("{repository}@{digest}"), "no trust rule covers this image; using it unverified");
+            return Ok(());
+        }
+        self.verifier
+            .verify(repository, digest, &rules)
+            .await
+            .map(|_| ())
+            .map_err(|e| match e {
+                sbx_image::Error::Verification(_) | sbx_image::Error::Untrusted(_) => {
+                    Error::Precondition(format!("refusing {repository}@{digest}: {e}"))
+                }
+                other => {
+                    Error::Unavailable(format!("cannot verify {repository}@{digest}: {other}"))
+                }
+            })
     }
 
     fn build_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -331,12 +381,11 @@ impl Templates for OciTemplates {
         let (init, init_sha256) = self.init_binary()?;
         std::fs::create_dir_all(&self.paths.templates).map_err(|e| io(e, &self.paths.templates))?;
 
+        let parsed =
+            sbx_image::parse_reference(&reference).map_err(|e| Error::Invalid(e.to_string()))?;
         // A reference pinned by digest names its content, so a disk made from
-        // it before can be used without asking the registry.
-        let pinned = sbx_image::parse_reference(&reference)
-            .map_err(|e| Error::Invalid(e.to_string()))?
-            .digest;
-        if let Some(digest) = &pinned {
+        // it before (and verified then) can be used without the network.
+        if let Some(digest) = &parsed.digest {
             let dest = self
                 .paths
                 .templates
@@ -349,23 +398,30 @@ impl Templates for OciTemplates {
             }
         }
 
-        let image = self
+        self.admit(&parsed.repository)?;
+        // Resolve once, then verify and pull that exact digest.
+        let digest = self
             .store
-            .pull(&reference, Limits::default())
+            .resolve_digest(&reference)
             .await
-            .map_err(|e| Error::Unavailable(format!("cannot pull {reference}: {e}")))?;
-        let digest = pinned.unwrap_or_else(|| image.manifest_digest.clone());
+            .map_err(|e| Error::Unavailable(format!("cannot resolve {reference}: {e}")))?;
         let key = self.key(&digest, &init_sha256);
         let dest = self.paths.templates.join(format!("{key}.img"));
-
         let lock = self.build_lock(&key);
         let _guard = lock.lock().await;
         if !dest.is_file() {
+            self.verify(&parsed.repository, &digest).await?;
+            let pinned = format!("{}@{digest}", parsed.repository);
+            let image = self
+                .store
+                .pull(&pinned, Limits::default())
+                .await
+                .map_err(|e| Error::Unavailable(format!("cannot pull {pinned}: {e}")))?;
             self.build(&image, &init, &key, &dest).await?;
         }
         Ok(TemplateDisk {
             path: dest,
-            image: image.manifest_digest,
+            image: digest,
         })
     }
 
@@ -398,6 +454,55 @@ fn io(source: std::io::Error, path: &Path) -> Error {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn setup(t: &tempfile::TempDir) -> Paths {
+        let paths = Paths::new(t.path().join("h"), Some(t.path().join("guest")));
+        paths.ensure().unwrap();
+        std::fs::create_dir_all(&paths.guest).unwrap();
+        for asset in [paths.kernel(), paths.builder_disk(), paths.guest_init()] {
+            std::fs::write(asset, b"asset").unwrap();
+        }
+        paths
+    }
+
+    #[tokio::test]
+    async fn images_without_a_trust_rule_are_refused_before_any_network() {
+        let t = tempfile::tempdir().unwrap();
+        let templates = OciTemplates::new(
+            setup(&t),
+            Arc::new(sbx_driver::fake::FakeDriver::new()),
+            Policy::builtin(),
+            false,
+        );
+        // An unroutable registry: reaching the network would fail differently.
+        let err = templates
+            .disk("registry.invalid/acme/agent:1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Precondition(m) if m.contains("no trust rule covers registry.invalid/acme/agent")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_unverified_lets_uncovered_images_through_to_the_registry() {
+        let t = tempfile::tempdir().unwrap();
+        let templates = OciTemplates::new(
+            setup(&t),
+            Arc::new(sbx_driver::fake::FakeDriver::new()),
+            Policy::builtin(),
+            true,
+        );
+        let err = templates
+            .disk("registry.invalid/acme/agent:1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Unavailable(m) if m.contains("cannot resolve")),
+            "{err}"
+        );
+    }
 
     #[test]
     fn names_and_references_resolve() {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Boots a real microVM through sbxd and checks template conversion, exec, exit
+# Boots a real microVM through sbxd and checks template verification and conversion, exec, exit
 # codes, stop and rm. The first run pulls the `base` image and builds its disk
-# in a builder VM, so it needs network access to cgr.dev.
+# in a builder VM, so it needs network access to cgr.dev and Sigstore's TUF CDN.
 # Uses a throwaway SBX_HOME so it never touches your sandboxes.
 set -euo pipefail
 
@@ -44,6 +44,9 @@ echo "    ${out} (in $(( $(date +%s) - start ))s)"
 name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
 
 echo "==> template"
+grep -q '"image.verified"' "${log}" || grep -q 'image.verified' "${log}" || fail "base was not signature-verified"
+set +e; refused="$(sbx run docker.io/library/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab "${work2}" -- true < /dev/null 2>&1)"; code=$?; set -e
+[[ ${code} != 0 && "${refused}" == *"no trust rule covers docker.io/library/alpine"* ]] || fail "unsigned image without a trust rule was not refused: ${refused}"
 disks=("${SBX_HOME}"/templates/[0-9a-f]*.img)
 [[ ${#disks[@]} == 1 && -f "${disks[0]}" ]] || fail "want one template disk, got: ${disks[*]}"
 [[ -z "$(ls -A "${SBX_HOME}/templates/builds")" ]] || fail "builder left files behind"

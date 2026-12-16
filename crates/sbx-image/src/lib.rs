@@ -3,6 +3,7 @@
 
 mod flatten;
 mod limited;
+pub mod trust;
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -19,6 +20,7 @@ use sha2::{Digest, Sha256};
 use tracing::info;
 
 pub use flatten::{Compression, Inject, LayerSource, Stats, flatten};
+pub use trust::{Policy, Rule, Verified, Verifier};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -40,6 +42,12 @@ pub enum Error {
     Layer { layer: usize, reason: String },
     #[error("unsafe path in image: {0:?}")]
     UnsafePath(String),
+    #[error("trust policy: {0}")]
+    Policy(String),
+    #[error("no trust rule covers {0}; add one to the trust policy to use its images")]
+    Untrusted(String),
+    #[error("signature verification failed: {0}")]
+    Verification(String),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -51,6 +59,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct ParsedReference {
     /// Normalised form, e.g. `docker.io/library/alpine:3` or `…@sha256:…`.
     pub whole: String,
+    /// `registry/repository`, no tag or digest, e.g. `docker.io/library/alpine`.
+    pub repository: String,
     /// The digest, when the reference is pinned by one.
     pub digest: Option<String>,
 }
@@ -68,8 +78,10 @@ pub fn parse_reference(reference: &str) -> Result<ParsedReference> {
     if let Some(d) = &digest {
         sha256_hex(d)?;
     }
+    let repository = format!("{}/{}", parsed.registry(), parsed.repository());
     Ok(ParsedReference {
         whole: parsed.whole(),
+        repository,
         digest,
     })
 }
@@ -146,6 +158,29 @@ impl Store {
     /// so a registry cannot pick the file name.
     pub fn blob_path(&self, digest: &str) -> Result<PathBuf> {
         Ok(self.blob_dir().join(sha256_hex(digest)?))
+    }
+
+    /// The digest `reference` currently points at (a tag is resolved; a
+    /// digest reference returns its own digest). Ask once, then verify and
+    /// pull by that digest, so the tag cannot move in between.
+    pub async fn resolve_digest(&self, reference: &str) -> Result<String> {
+        let parsed: Reference =
+            reference
+                .parse()
+                .map_err(|e: oci_client::ParseError| Error::Reference {
+                    reference: reference.to_owned(),
+                    reason: e.to_string(),
+                })?;
+        if let Some(d) = parsed.digest() {
+            sha256_hex(d)?;
+            return Ok(d.to_owned());
+        }
+        let digest = Client::new(ClientConfig::default())
+            .fetch_manifest_digest(&parsed, &RegistryAuth::Anonymous)
+            .await
+            .map_err(|e| Error::Registry(e.to_string()))?;
+        sha256_hex(&digest)?;
+        Ok(digest)
     }
 
     /// Pulls `reference` anonymously and stores any layers not already held.

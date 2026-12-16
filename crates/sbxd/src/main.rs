@@ -22,7 +22,8 @@ struct Args {
     /// State directory (default: $SBX_HOME or the platform data dir + /sbx).
     #[arg(long)]
     home: Option<PathBuf>,
-    /// Directory holding the guest kernel (`Image`) and root disk (`root.img`).
+    /// Directory holding the guest kernel (`Image`), builder disk
+    /// (`builder.img`) and guest init (`sbx-init`).
     #[arg(long, env = "SBX_GUEST_DIR")]
     guest_dir: Option<PathBuf>,
     /// VM backend: `vz` (macOS) or `fake` (no hypervisor, development only).
@@ -34,6 +35,11 @@ struct Args {
     /// Human-readable logs instead of JSON.
     #[arg(long)]
     log_pretty: bool,
+    /// Use template images that no trust rule covers without verifying a
+    /// signature. For local testing only; images a rule covers are always
+    /// verified.
+    #[arg(long, env = "SBX_ALLOW_UNVERIFIED_TEMPLATES")]
+    allow_unverified_templates: bool,
 }
 
 fn make_driver(name: &str) -> Result<Arc<dyn Driver>> {
@@ -84,9 +90,18 @@ async fn main() -> Result<()> {
     paths.ensure()?;
 
     let driver = make_driver(&args.driver)?;
+    let policy = sbx_image::Policy::load(&paths.trust_file)?;
+    if args.allow_unverified_templates {
+        tracing::warn!(
+            event = "daemon.unverified_templates",
+            "templates without a trust rule will be used unverified"
+        );
+    }
     let templates = Arc::new(sbxd::templates::OciTemplates::new(
         paths.clone(),
         driver.clone(),
+        policy,
+        args.allow_unverified_templates,
     ));
     let daemon = Arc::new(Daemon::new(paths.clone(), driver, templates)?);
     daemon.restore().await?;
