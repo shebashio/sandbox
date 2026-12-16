@@ -161,8 +161,11 @@ notarized and stapled.
 
 Pushing a tag `v<version>` matching the workspace version runs
 `.github/workflows/release.yml`: the guest is built on a Linux arm64 runner,
-the rest on macOS; the job refuses to release without the Developer ID
-secrets listed in the workflow. Every file gets a GitHub artifact
+the rest on macOS. With the Developer ID secrets listed in the workflow the
+release is signed and notarized, `.pkg` included; without them it is an ad
+hoc signed **prerelease** with no `.pkg` (Homebrew does not quarantine what a
+formula installs, so Gatekeeper never checks it; a downloaded `.pkg` would be
+blocked). Every file gets a GitHub artifact
 attestation (`actions/attest`, SLSA Build Level 2), which is verified
 (`gh attestation verify --signer-workflow …/release.yml`) before a **draft**
 release is created; publishing it, and copying `sbx.rb` into the

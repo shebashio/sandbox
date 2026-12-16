@@ -79,6 +79,20 @@ sbx run codex ~/src/api        # Codex CLI (secret: openai)
 sbx run gemini .               # Gemini CLI (secret: google)
 ```
 
+**API key or account.** With a secret stored, the agent uses the key (the
+VM only sees a placeholder). Without one, it offers its own sign-in (Claude
+subscription or Console, ChatGPT, Google): open the link it prints in your
+Mac's browser and paste the code back. The sign-in token is then kept on the
+sandbox's state disk, inside the VM. The `balanced` preset allows each
+agent's sign-in hosts (`platform.claude.com`, `claude.ai`, `auth.openai.com`,
+`chatgpt.com`, `oauth2.googleapis.com`, `cloudcode-pa.googleapis.com`, …).
+A policy made from an older `balanced` lacks them, and Claude Code then stops
+at "Unable to connect to Anthropic services". Allow them once:
+
+```bash
+sbx policy allow network platform.claude.com,claude.ai,claude.com,mcp-proxy.anthropic.com,code.claude.com
+```
+
 The CLIs are not in the image. The first `sbx run` in a sandbox installs the
 vendor's npm package (`@anthropic-ai/claude-code`, `@openai/codex`,
 `@google/gemini-cli`) into `~/.local` on the state disk, so it is there after
