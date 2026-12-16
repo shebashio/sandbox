@@ -295,6 +295,7 @@ impl OciTemplates {
             kernel: self.paths.kernel(),
             cmdline: crate::daemon::cmdline(&id, "sbx-builder", false),
             disks: all,
+            shares: Vec::new(),
             console_log: console.to_owned(),
         };
         self.driver.create(&spec).await?;

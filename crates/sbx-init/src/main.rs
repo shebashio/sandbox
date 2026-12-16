@@ -4,6 +4,8 @@
 //! serves the `sbx.v1.Guest` API on vsock so the host daemon can run and
 //! attach to processes. There is no network listener of any kind.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod accounts;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

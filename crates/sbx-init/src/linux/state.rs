@@ -21,6 +21,7 @@ const STATE_MOUNT: &str = "/.sbx/state";
 /// seed from the image on first use).
 const PERSISTED: &[(&str, &str, bool)] = &[
     ("root", "/root", true),
+    ("home", "/home", true),
     ("docker", "/var/lib/docker", false),
 ];
 

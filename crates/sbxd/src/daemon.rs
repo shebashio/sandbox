@@ -12,10 +12,10 @@ use sha2::{Digest, Sha256};
 use tonic::transport::Channel;
 use tracing::{info, warn};
 
-use crate::guest;
 use crate::paths::Paths;
 use crate::store::{Record, Store, StoreError};
 use crate::templates::Templates;
+use crate::{guest, workspaces};
 
 pub const DEFAULT_CPUS: u32 = 2;
 pub const DEFAULT_MEMORY_MIB: u64 = 2048;
@@ -71,6 +71,8 @@ pub struct CreateSpec {
     pub template: String,
     pub cpus: u32,
     pub memory_mib: u64,
+    /// Extra workspaces as asked for (validated in [`Daemon::create`]).
+    pub mounts: Vec<sbx_proto::v1::Mount>,
 }
 
 #[derive(Debug)]
@@ -124,8 +126,6 @@ fn slug(s: &str) -> String {
         .to_owned()
 }
 
-/// Canonicalises and checks a workspace path. Refuses `/` and the home
-/// directory itself: a sandbox gets one project, never the whole machine.
 /// Short label for a template in default sandbox names: the name itself, or
 /// the last path part of an image reference without tag or digest.
 fn template_label(template: &str) -> String {
@@ -141,38 +141,11 @@ fn template_label(template: &str) -> String {
     }
 }
 
+/// Canonicalises and checks the primary workspace (see
+/// [`workspaces::validate_dir`]): a sandbox gets named project folders,
+/// never the whole machine.
 pub fn validate_workspace(raw: &str) -> Result<PathBuf> {
-    if raw.is_empty() {
-        return Err(Error::Invalid("workspace path is required".into()));
-    }
-    let p = Path::new(raw);
-    if !p.is_absolute() {
-        return Err(Error::Invalid(format!(
-            "workspace {raw:?} must be an absolute path"
-        )));
-    }
-    let canon = p
-        .canonicalize()
-        .map_err(|e| Error::Invalid(format!("workspace {raw:?}: {e}")))?;
-    if !canon.is_dir() {
-        return Err(Error::Invalid(format!(
-            "workspace {} is not a directory",
-            canon.display()
-        )));
-    }
-    if canon.parent().is_none() {
-        return Err(Error::Invalid(
-            "the filesystem root cannot be a workspace".into(),
-        ));
-    }
-    if let Some(home) = std::env::home_dir().and_then(|h| h.canonicalize().ok())
-        && canon == home
-    {
-        return Err(Error::Invalid(
-            "your home directory cannot be a workspace; pick a project folder".into(),
-        ));
-    }
-    Ok(canon)
+    workspaces::validate_dir(raw, "workspace")
 }
 
 /// Kernel command line for a guest. `rw` mounts the root read-write; the
@@ -244,6 +217,7 @@ impl Daemon {
             kernel: self.paths.kernel(),
             cmdline,
             disks,
+            shares: workspaces::shares(rec),
             console_log: dir.join("console.log"),
         }
     }
@@ -279,11 +253,20 @@ impl Daemon {
         };
         self.templates.validate(&template)?;
         let workspace = validate_workspace(&req.workspace)?;
+        let mounts = workspaces::resolve(&workspace, &req.mounts)?;
         let id = sandbox_id(&workspace, &template);
 
         let lock = self.lock_for(&id);
         let _guard = lock.lock().await;
         if let Some(existing) = self.store.get(&id) {
+            // Re-attaching without naming extras keeps the sandbox's own;
+            // naming a different set would silently not apply, so refuse.
+            if !req.mounts.is_empty() && mounts != existing.mounts {
+                return Err(Error::Precondition(format!(
+                    "sandbox {} was created with other extra workspaces; remove it (sbx rm {}) to change them",
+                    existing.name, existing.name
+                )));
+            }
             return Ok(self.view(existing).await);
         }
 
@@ -350,6 +333,7 @@ impl Daemon {
             cpus,
             memory_mib,
             created_at_unix: now_unix(),
+            mounts,
         };
         let dir = self.paths.sandbox_dir(&id);
         let result = async {
@@ -392,7 +376,18 @@ impl Daemon {
         std::fs::write(&console, b"").map_err(io_err("resetting the console log"))?;
         self.driver.start(&rec.id).await?;
         info!(event = "sandbox.start", sandbox = %rec.id);
-        if let Err(e) = guest::wait_ready(&self.driver, &rec.id, BOOT_TIMEOUT).await {
+        let ready = async {
+            guest::wait_ready(&self.driver, &rec.id, BOOT_TIMEOUT).await?;
+            guest::prepare_workspaces(
+                &self.driver,
+                &rec.id,
+                nix::unistd::getuid().as_raw(),
+                nix::unistd::getgid().as_raw(),
+                workspaces::guest_mounts(&rec),
+            )
+            .await
+        };
+        if let Err(e) = ready.await {
             let _ = self.driver.stop(&rec.id, StopMode::Force).await;
             return Err(Error::Unavailable(format!(
                 "{e}; guest console log: {}",

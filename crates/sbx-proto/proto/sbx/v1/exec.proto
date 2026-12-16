@@ -11,11 +11,15 @@ message ExecStart {
   // Program and arguments. Empty means the guest's login shell.
   repeated string argv = 2;
   map<string, string> env = 3;
-  // Working directory inside the guest. Empty means the user's home.
+  // Working directory inside the guest. Empty means the primary workspace
+  // on the host API, and the user's home in the guest.
   string cwd = 4;
   // Allocate a pseudo-terminal. stdout carries the merged tty output.
   bool tty = 5;
   WindowSize size = 6;
+  // User to run as: "agent" or "root". Empty means "agent" on the host API;
+  // in the guest, empty means root (sbxd always names the user).
+  string user = 7;
 }
 
 message WindowSize {

@@ -193,14 +193,41 @@ only other end is our gateway (§7).
 
 ## 6. Workspace
 
+Modelled on Docker Sandboxes. Two modes:
+
 | Mode | Backend | How |
 |---|---|---|
-| `mount` (default local) | vz, kvm | virtio-fs share of the project dir, mounted at the **same absolute path**; uid/gid mapped to the guest user. Live, two-way. |
-| `copy` | any | Snapshot copied in; host untouched until `sbx sync pull`. For reviewing an agent's work before it lands. |
-| `git` (default hosted) | cloud | Workspace pushed as a git bundle (or cloned from a remote); results pulled back as a branch/patch. |
+| direct mount (default) | vz, kvm | virtio-fs share of each workspace, mounted at the **same absolute path** in the guest. Live, two-way. |
+| `--clone` (M3 slice 2) | any | Git repos only. The host repo is shared read-only at `/run/sandbox/source`; the agent works on a clone in the guest; the host gets a `sandbox-<name>` remote to fetch its branches. |
 
-Only the named directory is shared. Never `$HOME`, never `~/.ssh`, never the
-Docker socket.
+**As built (direct mount).** `sbx run TEMPLATE [PATH...]`: the first path is
+the primary workspace (default: the current folder), mounted read-write at its
+own path; it is the default working directory. More paths are
+`PATH[:TARGET][:ro]`, mounted at TARGET (default: their own path), read-only
+with `:ro`. The CLI canonicalizes host paths; sbxd validates them again.
+
+- **Driver.** One `VZVirtioFileSystemDeviceConfiguration` per workspace, tag
+  `ws0` (primary), `ws1`…, each a `VZSingleDirectoryShare` with the share's
+  read-only flag. Kernel: `CONFIG_FUSE_FS`, `CONFIG_VIRTIO_FS`.
+- **Guest.** After the guest is ready, sbxd calls `PrepareWorkspaces` with the
+  host uid/gid and the mounts. sbx-init creates or updates the `agent` user
+  (passwordless sudo, home `/home/agent` on the state disk) and mounts each
+  tag `nosuid,nodev[,ro]`. It is idempotent, so restarts remount.
+- **Agent user.** `sbx exec` / `shell` / `run` run as `agent` unless
+  `-u root`. Docker uses uid 1000; we give the agent the **host user's
+  uid/gid**, because VZ's virtio-fs has no id mapping: files the agent creates
+  are the host user's either way, and this way `ls -l` in the guest agrees.
+- **Refused host paths.** Directories only. `/`, `$HOME` and its ancestors,
+  credential dirs in home (`.ssh`, `.aws`, `.azure`, `.config`, `.docker`,
+  `.gnupg`, `.kube`, `Library`) and anything inside them, and socket dirs
+  (`/var/run`, `/run`). Overlapping or nested workspaces are refused.
+- **Refused targets.** Must be absolute, normalised, without `:`; never `/`,
+  nor in, at or above system paths (`/bin`, `/etc`, `/usr`, `/proc`, `/home/agent`,
+  `/.sbx`, `/var/lib/docker`, …), so a mount cannot shadow the guest's own
+  files.
+- **Fixed at creation.** Mounts are part of the sandbox record. `sbx run`
+  with no extras resumes it with its own; a different set is refused with a
+  hint to `sbx rm` it.
 
 ## 7. Network and egress policy
 
@@ -264,11 +291,12 @@ pulls go through the same egress policy. No host Docker socket is ever exposed.
 ## 10. CLI
 
 ```text
-sbx run claude [path]           create-or-resume sandbox for path + agent, attach
+sbx run claude [path...]        create-or-resume sandbox for path + agent, attach
+                                extra paths: PATH[:TARGET][:ro]
 sbx run --template ./tpl codex  run with a custom template
 sbx ls                          list sandboxes (state, template, uptime, cpu/mem)
-sbx exec <sbx> -- <cmd>         run a command in a sandbox
-sbx shell <sbx>                 interactive shell
+sbx exec [-u U] [-w D] <sbx> -- <cmd>  run a command (as agent; -u root)
+sbx shell [-u U] [-w D] <sbx>   interactive shell
 sbx stop|start|rm <sbx>         lifecycle (stop saves state for fast resume)
 sbx logs <sbx> [-f]             agent + system logs
 sbx policy show|allow|deny|log  egress policy

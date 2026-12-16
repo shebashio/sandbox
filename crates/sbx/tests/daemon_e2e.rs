@@ -3,11 +3,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
+use sbx_driver::fake::FakeDriver;
+
 use sbx_proto::v1::{
-    CreateRequest, ExecInput, ExecStart, GetRequest, InfoRequest, ListRequest, RemoveRequest,
-    StartRequest, State, StopRequest, exec_input::Input, exec_output::Output,
+    CreateRequest, ExecInput, ExecStart, GetRequest, InfoRequest, ListRequest, Mount,
+    RemoveRequest, StartRequest, State, StopRequest, exec_input::Input, exec_output::Output,
 };
 use tokio::sync::oneshot;
 use tonic::Code;
@@ -43,18 +46,18 @@ impl sbxd::templates::Templates for OneDisk {
 }
 
 fn daemon(paths: &sbxd::paths::Paths) -> sbxd::daemon::Daemon {
+    daemon_with(paths, Arc::new(FakeDriver::new()))
+}
+
+fn daemon_with(paths: &sbxd::paths::Paths, driver: Arc<FakeDriver>) -> sbxd::daemon::Daemon {
     let disk = paths.guest.join("base.img");
     std::fs::write(&disk, b"disk").unwrap();
-    sbxd::daemon::Daemon::new(
-        paths.clone(),
-        Arc::new(sbx_driver::fake::FakeDriver::new()),
-        Arc::new(OneDisk(disk)),
-    )
-    .unwrap()
+    sbxd::daemon::Daemon::new(paths.clone(), driver, Arc::new(OneDisk(disk))).unwrap()
 }
 
 struct Harness {
     client: sbx::Client,
+    driver: Arc<FakeDriver>,
     workspace: tempfile::TempDir,
     _home: tempfile::TempDir,
     stop: Option<oneshot::Sender<()>>,
@@ -70,7 +73,8 @@ async fn harness() -> Harness {
         std::fs::write(asset, b"asset").unwrap();
     }
 
-    let daemon = Arc::new(daemon(&paths));
+    let driver = Arc::new(FakeDriver::new());
+    let daemon = Arc::new(daemon_with(&paths, driver.clone()));
     daemon.restore().await.unwrap();
     let listener = sbxd::bind_socket(&paths.socket).await.unwrap();
     let (tx, rx) = oneshot::channel::<()>();
@@ -80,6 +84,7 @@ async fn harness() -> Harness {
     let client = sbx::connect(&paths.socket).await.unwrap();
     Harness {
         client,
+        driver,
         workspace: tempfile::tempdir().unwrap(),
         _home: home,
         stop: Some(tx),
@@ -168,9 +173,10 @@ async fn lifecycle_and_exec() {
             _ => {}
         }
     }
+    // By default commands run as the agent in the primary workspace.
     assert_eq!(
         String::from_utf8(stdout).unwrap(),
-        "fake-exec: echo hi\nping"
+        format!("fake-exec[agent@{}]: echo hi\nping", s.workspace)
     );
     assert_eq!(exit, Some(0));
 
@@ -203,6 +209,182 @@ async fn lifecycle_and_exec() {
     let err = c.get(GetRequest { sandbox: s.id }).await.unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
 
+    h.shutdown().await;
+}
+
+/// Runs `start` to completion; returns its stdout and exit code.
+async fn exec_once(
+    c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
+    start: ExecStart,
+) -> Result<(String, i32), tonic::Status> {
+    let inputs = vec![
+        ExecInput {
+            input: Some(Input::Start(start)),
+        },
+        ExecInput {
+            input: Some(Input::StdinEof(true)),
+        },
+    ];
+    let mut out = c.exec(tokio_stream::iter(inputs)).await?.into_inner();
+    let (mut stdout, mut code) = (Vec::new(), -1);
+    while let Some(m) = out.message().await? {
+        match m.output {
+            Some(Output::Stdout(b)) => stdout.extend(b),
+            Some(Output::Exited(e)) => code = e.code,
+            _ => {}
+        }
+    }
+    Ok((String::from_utf8(stdout).unwrap(), code))
+}
+
+#[tokio::test]
+async fn workspaces_reach_the_vm_and_the_guest() {
+    let mut h = harness().await;
+    let extra = tempfile::tempdir().unwrap();
+    let extra_path = extra.path().canonicalize().unwrap();
+    let mut req = h.create_req();
+    req.mounts = vec![Mount {
+        host_path: extra_path.to_string_lossy().into_owned(),
+        target: "/opt/data".into(),
+        read_only: true,
+    }];
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req.clone()).await.unwrap().into_inner();
+    let primary = std::path::PathBuf::from(&s.workspace);
+    assert_eq!(s.mounts.len(), 1);
+    assert_eq!(s.mounts[0].target, "/opt/data");
+
+    // The VM gets one virtio-fs share per workspace; the extra is read-only.
+    let spec = h.driver.spec(&s.id).unwrap();
+    let shares: Vec<_> = spec
+        .shares
+        .iter()
+        .map(|sh| (sh.tag.as_str(), sh.host_path.clone(), sh.read_only))
+        .collect();
+    assert_eq!(
+        shares,
+        vec![
+            ("ws0", primary.clone(), false),
+            ("ws1", extra_path.clone(), true)
+        ]
+    );
+
+    // Starting tells the guest where to mount them and whose files they are.
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    let prepared = h.driver.prepared(&s.id).unwrap();
+    let me = std::fs::metadata(&primary).unwrap();
+    assert_eq!((prepared.uid, prepared.gid), (me.uid(), me.gid()));
+    let mounts: Vec<_> = prepared
+        .mounts
+        .iter()
+        .map(|m| (m.tag.as_str(), m.target.as_str(), m.read_only))
+        .collect();
+    assert_eq!(
+        mounts,
+        vec![
+            ("ws0", s.workspace.as_str(), false),
+            ("ws1", "/opt/data", true)
+        ]
+    );
+
+    // -u root -w /opt/data reaches the guest.
+    let (out, code) = exec_once(
+        c,
+        ExecStart {
+            sandbox: s.id.clone(),
+            argv: vec!["pwd".into()],
+            user: "root".into(),
+            cwd: "/opt/data".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (out.as_str(), code),
+        ("fake-exec[root@/opt/data]: pwd\n", 0)
+    );
+
+    // Only agent and root exist.
+    let err = exec_once(
+        c,
+        ExecStart {
+            sandbox: s.id.clone(),
+            argv: vec!["id".into()],
+            user: "bob".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Mounts are fixed at creation: a different set for the same sandbox is
+    // refused rather than silently ignored.
+    let mut changed = req.clone();
+    changed.mounts[0].read_only = false;
+    let err = c.create(changed).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{}", err.message());
+    assert!(err.message().contains("sbx rm"), "{}", err.message());
+    // The same set, or none, resumes it.
+    assert_eq!(c.create(req).await.unwrap().into_inner().id, s.id);
+    let plain = h.create_req();
+    let c = &mut h.client.sandboxes;
+    assert_eq!(c.create(plain).await.unwrap().into_inner().id, s.id);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejects_bad_mounts() {
+    let mut h = harness().await;
+    let extra = tempfile::tempdir().unwrap();
+    let extra_path = extra.path().canonicalize().unwrap();
+    let file = extra_path.join("file");
+    std::fs::write(&file, b"").unwrap();
+    let home = std::env::var("HOME").unwrap();
+    let cases = [
+        (home.clone(), String::new()),
+        (format!("{home}/.ssh"), String::new()),
+        (file.to_string_lossy().into_owned(), String::new()),
+        ("relative".into(), String::new()),
+        (extra_path.to_string_lossy().into_owned(), "/etc".into()),
+        (extra_path.to_string_lossy().into_owned(), "relative".into()),
+        (
+            extra_path.to_string_lossy().into_owned(),
+            "/opt/a/../b".into(),
+        ),
+        // Overlapping the primary workspace.
+        (
+            extra_path.to_string_lossy().into_owned(),
+            h.workspace
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("sub")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ];
+    for (host_path, target) in cases {
+        let mut req = h.create_req();
+        req.mounts = vec![Mount {
+            host_path: host_path.clone(),
+            target: target.clone(),
+            read_only: false,
+        }];
+        let err = h.client.sandboxes.create(req).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            Code::InvalidArgument,
+            "{host_path} -> {target:?}: {}",
+            err.message()
+        );
+    }
     h.shutdown().await;
 }
 

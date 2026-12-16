@@ -12,6 +12,9 @@ service Guest {
   // Set the guest's wall clock. VMs have no battery-backed clock, so the
   // host sets it after boot (and after resume).
   rpc SyncClock(SyncClockRequest) returns (SyncClockResponse);
+  // Create the agent user and mount the sandbox's workspaces. Sent by sbxd
+  // after every boot, before any exec; repeating it on one boot is a no-op.
+  rpc PrepareWorkspaces(PrepareWorkspacesRequest) returns (PrepareWorkspacesResponse);
   // Sync filesystems and power the VM off.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
 }
@@ -34,3 +37,21 @@ message SyncClockRequest {
 }
 
 message SyncClockResponse {}
+
+message PrepareWorkspacesRequest {
+  // The host user's ids: the agent user gets them, so files it writes to a
+  // workspace are the host user's, and the host user's files are its own.
+  uint32 uid = 1;
+  uint32 gid = 2;
+  repeated GuestMount mounts = 3;
+}
+
+// One virtio-fs share and where it goes.
+message GuestMount {
+  string tag = 1;
+  // Absolute guest path.
+  string target = 2;
+  bool read_only = 3;
+}
+
+message PrepareWorkspacesResponse {}

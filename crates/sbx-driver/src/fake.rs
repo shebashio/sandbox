@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use futures::Stream;
 use sbx_proto::v1::{
-    ExecExited, ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse, ShutdownRequest,
-    ShutdownResponse, SyncClockRequest, SyncClockResponse, exec_input, exec_output,
+    ExecExited, ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse,
+    PrepareWorkspacesRequest, PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse,
+    SyncClockRequest, SyncClockResponse, exec_input, exec_output,
     guest_server::{Guest, GuestServer},
 };
 use tokio::sync::mpsc;
@@ -26,13 +27,27 @@ use crate::{BoxConn, Caps, Driver, DriverError, HostCheck, Result, StopMode, VmS
 #[derive(Debug, Default)]
 pub struct FakeDriver {
     vms: Arc<Mutex<Vms>>,
+    prepared: Arc<Mutex<Prepared>>,
 }
 
 type Vms = HashMap<String, (VmSpec, VmStatus)>;
+type Prepared = HashMap<String, PrepareWorkspacesRequest>;
 
 impl FakeDriver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The last `PrepareWorkspaces` a VM's guest received, for tests.
+    pub fn prepared(&self, id: &str) -> Option<PrepareWorkspacesRequest> {
+        let p = self.prepared.lock().unwrap_or_else(|p| p.into_inner());
+        p.get(id).cloned()
+    }
+
+    /// The spec a VM was created with, for tests to inspect.
+    pub fn spec(&self, id: &str) -> Option<VmSpec> {
+        let vms = self.vms.lock().unwrap_or_else(|p| p.into_inner());
+        vms.get(id).map(|(spec, _)| spec.clone())
     }
 
     fn with_vm<T>(&self, id: &str, f: impl FnOnce(&mut VmStatus) -> Result<T>) -> Result<T> {
@@ -61,7 +76,7 @@ impl Driver for FakeDriver {
         Caps {
             vsock: true,
             save_state: false,
-            shared_dirs: false,
+            shared_dirs: true,
         }
     }
 
@@ -74,6 +89,7 @@ impl Driver for FakeDriver {
     }
 
     async fn create(&self, spec: &VmSpec) -> Result<()> {
+        crate::check_shares(&spec.shares)?;
         let mut vms = self.vms.lock().unwrap_or_else(|p| p.into_inner());
         if vms.contains_key(&spec.id) {
             return Err(DriverError::AlreadyExists(spec.id.clone()));
@@ -134,6 +150,7 @@ impl Driver for FakeDriver {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let guest = FakeGuest {
             vms: self.vms.clone(),
+            prepared: self.prepared.clone(),
             id: id.to_owned(),
         };
         tokio::spawn(async move {
@@ -155,6 +172,7 @@ impl Driver for FakeDriver {
 #[derive(Debug, Clone)]
 pub struct FakeGuest {
     vms: Arc<Mutex<Vms>>,
+    prepared: Arc<Mutex<Prepared>>,
     id: String,
 }
 
@@ -196,7 +214,12 @@ impl Guest for FakeGuest {
             let _ = tx
                 .send(out(exec_output::Output::Started(ExecStarted { pid: 1 })))
                 .await;
-            let banner = format!("fake-exec: {}\n", start.argv.join(" "));
+            let banner = format!(
+                "fake-exec[{}@{}]: {}\n",
+                start.user,
+                start.cwd,
+                start.argv.join(" ")
+            );
             let _ = tx
                 .send(out(exec_output::Output::Stdout(banner.into_bytes())))
                 .await;
@@ -226,6 +249,19 @@ impl Guest for FakeGuest {
         Ok(Response::new(SyncClockResponse {}))
     }
 
+    async fn prepare_workspaces(
+        &self,
+        req: Request<PrepareWorkspacesRequest>,
+    ) -> std::result::Result<Response<PrepareWorkspacesResponse>, Status> {
+        let req = req.into_inner();
+        for m in &req.mounts {
+            sbx_proto::workspace::check_target(&m.target).map_err(Status::failed_precondition)?;
+        }
+        let mut p = self.prepared.lock().unwrap_or_else(|p| p.into_inner());
+        p.insert(self.id.clone(), req);
+        Ok(Response::new(PrepareWorkspacesResponse {}))
+    }
+
     async fn shutdown(
         &self,
         _req: Request<ShutdownRequest>,
@@ -251,7 +287,38 @@ mod tests {
             kernel: "/k".into(),
             cmdline: String::new(),
             disks: vec![crate::Disk::read_write("/r")],
+            shares: Vec::new(),
             console_log: "/c".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_checks_shares() {
+        let d = FakeDriver::new();
+        let dir = tempfile::tempdir().unwrap();
+        let share = |tag: &str, path: &std::path::Path| crate::Share {
+            tag: tag.into(),
+            host_path: path.to_owned(),
+            read_only: false,
+        };
+        let mut ok = spec("ok");
+        ok.shares = vec![share("ws0", dir.path()), share("ws1", dir.path())];
+        d.create(&ok).await.unwrap();
+        assert_eq!(d.spec("ok").unwrap().shares.len(), 2);
+
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"").unwrap();
+        for bad in [
+            vec![share("", dir.path())],
+            vec![share("Has Space", dir.path())],
+            vec![share(&"a".repeat(37), dir.path())],
+            vec![share("ws0", dir.path()), share("ws0", dir.path())],
+            vec![share("ws0", std::path::Path::new("relative"))],
+            vec![share("ws0", &file)],
+        ] {
+            let mut s = spec("bad");
+            s.shares = bad;
+            assert!(matches!(d.create(&s).await, Err(DriverError::Invalid(_))));
         }
     }
 

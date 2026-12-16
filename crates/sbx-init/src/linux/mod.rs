@@ -4,6 +4,7 @@ mod server;
 mod state;
 mod system;
 mod tools;
+mod workspace;
 
 use tracing::{error, info};
 

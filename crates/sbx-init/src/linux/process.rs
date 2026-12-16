@@ -19,6 +19,8 @@ use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 use tracing::warn;
 
+use sbx_proto::workspace::AGENT_USER;
+
 use super::reaper::{ExitInfo, Registration};
 
 /// What to run.
@@ -27,6 +29,8 @@ pub struct Spec {
     pub argv: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: String,
+    /// `agent` or `root` (empty means root).
+    pub user: String,
     pub tty: bool,
     pub rows: u16,
     pub cols: u16,
@@ -68,12 +72,46 @@ fn default_argv() -> Vec<String> {
     vec![shell.to_owned(), "-l".to_owned()]
 }
 
-fn base_env(tty: bool) -> HashMap<String, String> {
+/// Who a process runs as.
+struct RunAs {
+    name: String,
+    /// `None` for root: stay as we are.
+    ids: Option<(u32, u32)>,
+    home: String,
+}
+
+/// Resolves `user` to ids from `/etc/passwd`. Only root and the agent user
+/// exist for exec; anything else is refused rather than guessed.
+fn run_as(user: &str) -> std::io::Result<RunAs> {
+    match user {
+        "" | "root" => Ok(RunAs {
+            name: "root".into(),
+            ids: None,
+            home: ROOT_HOME.into(),
+        }),
+        AGENT_USER => {
+            let passwd = std::fs::read_to_string("/etc/passwd")?;
+            let u = crate::accounts::find_user(&passwd, AGENT_USER).ok_or_else(|| {
+                std::io::Error::other("the agent user is not set up (no PrepareWorkspaces yet)")
+            })?;
+            Ok(RunAs {
+                name: u.name,
+                ids: Some((u.uid, u.gid)),
+                home: u.home,
+            })
+        }
+        other => Err(std::io::Error::other(format!(
+            "user {other:?} is not available; use {AGENT_USER:?} or \"root\""
+        ))),
+    }
+}
+
+fn base_env(tty: bool, who: &RunAs) -> HashMap<String, String> {
     let mut env = HashMap::from([
         ("PATH".to_owned(), DEFAULT_PATH.to_owned()),
-        ("HOME".to_owned(), ROOT_HOME.to_owned()),
-        ("USER".to_owned(), "root".to_owned()),
-        ("LOGNAME".to_owned(), "root".to_owned()),
+        ("HOME".to_owned(), who.home.clone()),
+        ("USER".to_owned(), who.name.clone()),
+        ("LOGNAME".to_owned(), who.name.clone()),
         ("LANG".to_owned(), "C.UTF-8".to_owned()),
     ]);
     if tty {
@@ -138,16 +176,22 @@ pub fn spawn(spec: &Spec, out: &OutTx) -> std::io::Result<Process> {
     } else {
         spec.argv.clone()
     };
-    let mut env = base_env(spec.tty);
+    let who = run_as(&spec.user)?;
+    let mut env = base_env(spec.tty, &who);
     env.extend(spec.env.clone());
     let cwd = if spec.cwd.is_empty() {
-        ROOT_HOME
+        who.home.as_str()
     } else {
         spec.cwd.as_str()
     };
 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).env_clear().envs(&env).current_dir(cwd);
+    if let Some((uid, gid)) = who.ids {
+        // std sets the gid, drops supplementary groups (we are root) and sets
+        // the uid in the child before exec and before pre_exec closures.
+        cmd.uid(uid).gid(gid);
+    }
 
     if spec.tty {
         let ws = winsize(spec.rows, spec.cols);

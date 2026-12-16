@@ -3370,6 +3370,7 @@ dependencies = [
  "async-trait",
  "futures",
  "sbx-proto",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",

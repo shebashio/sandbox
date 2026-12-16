@@ -1,5 +1,6 @@
 //! gRPC surface of sbxd: translates the `sbx.v1` API onto [`Daemon`].
 
+use sbx_proto::workspace::AGENT_USER;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -58,6 +59,15 @@ fn to_proto(v: View) -> Sandbox {
         driver: String::new(),
         created_at_unix: r.created_at_unix,
         error,
+        mounts: r
+            .mounts
+            .into_iter()
+            .map(|m| sbx_proto::v1::Mount {
+                host_path: m.host_path.to_string_lossy().into_owned(),
+                target: m.target,
+                read_only: m.read_only,
+            })
+            .collect(),
     }
 }
 
@@ -109,6 +119,7 @@ impl Sandboxes for Api {
                 template: r.template,
                 cpus: r.cpus,
                 memory_mib: r.memory_mib,
+                mounts: r.mounts,
             })
             .await?;
         Ok(Response::new(self.sandbox(v)))
@@ -167,11 +178,26 @@ impl Sandboxes for Api {
             return Err(Status::invalid_argument("first exec message must be start"));
         };
         let rec = self.d.running(&start.sandbox).await?;
+        // Agent commands run as the agent user in the primary workspace
+        // unless the caller asks otherwise.
+        match start.user.as_str() {
+            "" => start.user = AGENT_USER.to_owned(),
+            u if u == AGENT_USER || u == "root" => {}
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "user {other:?} does not exist in sandboxes; use {AGENT_USER:?} or \"root\""
+                )));
+            }
+        }
+        if start.cwd.is_empty() {
+            start.cwd = rec.workspace.to_string_lossy().into_owned();
+        }
         // argv can carry secrets, so only the program name is logged.
         info!(
             event = "sandbox.exec",
             sandbox = %rec.id,
             program = start.argv.first().map(String::as_str).unwrap_or("<shell>"),
+            user = %start.user,
             tty = start.tty
         );
         start.sandbox.clear();
