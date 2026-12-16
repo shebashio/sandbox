@@ -6,10 +6,13 @@ name: release
 # the attestations, and only then creates a *draft* GitHub release for a
 # person to review and publish.
 #
-# A tag `v<version>` (matching the workspace version) makes a release, which
-# must be Developer ID signed and notarized: the job fails without the
-# signing secrets below. workflow_dispatch builds the same files (signed if
-# the secrets exist, ad hoc otherwise) as a workflow artifact, unreleased.
+# A tag `v<version>` (matching the workspace version) makes a release. With
+# the signing secrets below it is Developer ID signed and notarized, .pkg
+# included. Without them it is an ad hoc signed *prerelease* for Homebrew
+# only: Homebrew does not quarantine what a formula installs, so Gatekeeper
+# never checks those binaries, while a downloaded .pkg would be blocked, so
+# none is published. workflow_dispatch builds the same files as a workflow
+# artifact, unreleased.
 #
 # Secrets (repository or `release` environment):
 #   MACOS_SIGN_P12           base64 .p12 holding the Developer ID Application
@@ -80,11 +83,9 @@ jobs:
           version="$(cargo metadata --no-deps --format-version 1 \
             | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "sbx"))')"
           [[ "${GITHUB_REF_NAME}" == "v${version}" ]] || { echo "tag ${GITHUB_REF_NAME} is not v${version}" >&2; exit 1; }
-      - name: A release must be signed
+      - name: Unsigned releases are Homebrew-only prereleases
         if: github.ref_type == 'tag' && env.HAS_SIGNING != 'true'
-        run: |
-          echo "the Developer ID signing secrets are not set; a tagged release must be signed and notarized" >&2
-          exit 1
+        run: echo "::notice::no Developer ID secrets; releasing an ad hoc signed prerelease without the .pkg"
       - name: Signing keychain
         if: env.HAS_SIGNING == 'true'
         env:
@@ -123,16 +124,18 @@ jobs:
             export SBX_NOTARY_PROFILE=sbx-notary
           fi
           scripts/package.sh
+          if [[ "${HAS_SIGNING}" != true ]]; then
+            # An ad hoc signed .pkg cannot pass Gatekeeper: do not ship it.
+            rm target/dist/*.pkg
+            (cd target/dist && shasum -a 256 -- *.tar.gz sbx.rb > SHA256SUMS)
+          fi
       - name: Remove the signing keychain
         if: always() && env.SBX_KEYCHAIN != ''
         run: security delete-keychain "${SBX_KEYCHAIN}"
       - name: Attest provenance
         uses: actions/attest@v4
         with:
-          subject-path: |
-            target/dist/*.tar.gz
-            target/dist/*.pkg
-            target/dist/sbx.rb
+          subject-path: target/dist/*
       - uses: actions/upload-artifact@v7
         with:
           name: dist
@@ -156,6 +159,7 @@ jobs:
       - name: Verify checksums and attestations
         working-directory: dist
         run: |
+          shopt -s nullglob
           shasum -a 256 -c SHA256SUMS
           for f in *.tar.gz *.pkg sbx.rb; do
             gh attestation verify "${f}" --repo "${GITHUB_REPOSITORY}" \
@@ -164,7 +168,15 @@ jobs:
           done
       - name: Draft release
         run: |
+          shopt -s nullglob
+          pkgs=(dist/*.pkg)
+          flags=()
+          notes="Draft: review, then publish. Copy sbx.rb into the Homebrew tap after publishing."
+          if (( ${#pkgs[@]} == 0 )); then
+            flags+=(--prerelease)
+            notes="Ad hoc signed prerelease: install with brew install shebashio/tap/sbx (no .pkg until Developer ID signing). ${notes}"
+          fi
           gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
-            --draft --verify-tag --title "SHE BASH Sandbox ${GITHUB_REF_NAME}" \
-            --notes "Draft: review, then publish. Copy sbx.rb into the Homebrew tap after publishing." \
-            dist/*.tar.gz dist/*.pkg dist/sbx.rb dist/SHA256SUMS verify.out
+            --draft --verify-tag "${flags[@]}" --title "SHE BASH Sandbox ${GITHUB_REF_NAME}" \
+            --notes "${notes}" \
+            dist/*.tar.gz "${pkgs[@]}" dist/sbx.rb dist/SHA256SUMS verify.out
