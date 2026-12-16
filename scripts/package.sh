@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Builds the macOS release into target/dist:
-#   sbx-<version>-darwin-arm64.tar.gz   bin/{sbx,sbxd} + share/sbx/guest/ (Homebrew)
+#   sbx-<version>-darwin-arm64.tar.gz   bin/{sbx,sbxd,git-remote-sbx} + share/sbx/guest/ (Homebrew)
 #   sbx-<version>-darwin-arm64.pkg      the same under /usr/local
 #   sbx.rb                              the Homebrew formula for that tarball
 #   SHA256SUMS
 #
 # Signing, from the environment (all optional; without them the binaries are
 # signed ad hoc, which runs on this Mac only):
-#   SBX_SIGN_IDENTITY       "Developer ID Application: …" for sbx and sbxd
+#   SBX_SIGN_IDENTITY       "Developer ID Application: …" for the binaries
 #                           (hardened runtime, secure timestamp)
 #   SBX_INSTALLER_IDENTITY  "Developer ID Installer: …" for the .pkg
 #   SBX_NOTARY_PROFILE      notarytool keychain profile: notarize and staple
@@ -40,7 +40,7 @@ cargo build --release --locked -p sbx -p sbxd
 rm -rf "${dist}"
 prefix="${stage}/usr/local"
 install -d "${prefix}/bin" "${prefix}/share/sbx/guest"
-install -m 755 target/release/sbx target/release/sbxd "${prefix}/bin/"
+install -m 755 target/release/sbx target/release/sbxd target/release/git-remote-sbx "${prefix}/bin/"
 install -m 644 "${guest}/Image" "${guest}/builder.img" "${prefix}/share/sbx/guest/"
 install -m 755 "${guest}/sbx-init" "${prefix}/share/sbx/guest/"
 
@@ -49,9 +49,9 @@ sign=(codesign --force --sign "${identity}")
 if [[ "${identity}" != "-" ]]; then
   sign+=(--options runtime --timestamp)
 fi
-"${sign[@]}" "${prefix}/bin/sbx"
+"${sign[@]}" "${prefix}/bin/sbx" "${prefix}/bin/git-remote-sbx"
 "${sign[@]}" --entitlements crates/sbxd/sbxd.entitlements "${prefix}/bin/sbxd"
-codesign --verify --strict "${prefix}/bin/sbx" "${prefix}/bin/sbxd"
+codesign --verify --strict "${prefix}/bin/sbx" "${prefix}/bin/sbxd" "${prefix}/bin/git-remote-sbx"
 codesign -d --entitlements - "${prefix}/bin/sbxd" 2>/dev/null | grep -q com.apple.security.virtualization \
   || { echo "sbxd lacks the virtualization entitlement" >&2; exit 1; }
 [[ "$("${prefix}/bin/sbx" --version)" == "sbx ${version}" ]] || { echo "sbx --version does not say ${version}" >&2; exit 1; }

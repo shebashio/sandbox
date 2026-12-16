@@ -12,7 +12,7 @@ class Sbx < Formula
   depends_on macos: :sonoma
 
   def install
-    bin.install "bin/sbx", "bin/sbxd"
+    bin.install "bin/sbx", "bin/sbxd", "bin/git-remote-sbx"
     (share/"sbx/guest").install Dir["share/sbx/guest/*"]
   end
 

@@ -74,7 +74,11 @@ jobs:
   vm-smoke:
     # Boots a real microVM. Runs only where a self-hosted Apple Silicon
     # runner labelled `sbx-vm` is registered.
-    if: vars.SBX_VM_RUNNER == 'true'
+    # Never for pull requests from forks: the runner is a real Mac.
+    if: >-
+      vars.SBX_VM_RUNNER == 'true' &&
+      (github.event_name == 'push' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, macOS, ARM64, sbx-vm]
     needs: macos
     steps:
