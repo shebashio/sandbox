@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use sbx_audit::{AuditLog, OtlpSink};
 use sbx_driver::Driver;
 use sbxd::{daemon::Daemon, paths};
 use tracing::info;
+use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 #[cfg(target_os = "macos")]
 const DEFAULT_DRIVER: &str = "vz";
@@ -49,6 +51,32 @@ struct Args {
     /// registry in development (repeatable).
     #[arg(long = "insecure-registry", value_name = "HOST:PORT")]
     insecure_registries: Vec<String>,
+    /// Also export audit events over OTLP (HTTP/protobuf) to this logs URL,
+    /// e.g. `http://collector:4318/v1/logs`. Without it, audit events are
+    /// exported when `OTEL_EXPORTER_OTLP_ENDPOINT` or
+    /// `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is set.
+    #[arg(long, env = "SBX_OTLP_ENDPOINT", value_name = "URL")]
+    otlp_endpoint: Option<String>,
+}
+
+/// Opens the audit log, with an OTLP exporter when one is configured.
+async fn open_audit(paths: &paths::Paths, endpoint: Option<String>) -> Result<Arc<AuditLog>> {
+    let log = AuditLog::open(&paths.audit)?;
+    let from_env = [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ]
+    .iter()
+    .any(|v| std::env::var_os(v).is_some_and(|s| !s.is_empty()));
+    if endpoint.is_none() && !from_env {
+        return Ok(Arc::new(log));
+    }
+    // The blocking HTTP client must not be made on a runtime thread.
+    let sink = tokio::task::spawn_blocking(move || {
+        OtlpSink::new(endpoint.as_deref(), env!("CARGO_PKG_VERSION"))
+    })
+    .await??;
+    Ok(Arc::new(log.with_sink(Box::new(sink))))
 }
 
 fn make_driver(name: &str) -> Result<Arc<dyn Driver>> {
@@ -78,25 +106,26 @@ async fn shutdown_signal() {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let filter = tracing_subscriber::EnvFilter::try_new(&args.log)?;
-    if args.log_pretty {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .init();
-    } else {
-        tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .init();
-    }
-
     let home = match args.home {
         Some(h) => h,
         None => paths::default_home()?,
     };
     let paths = paths::Paths::new(home, args.guest_dir);
     paths.ensure()?;
+    // One sbxd per home: claim the socket before writing to the audit log.
+    let listener = sbxd::bind_socket(&paths.socket).await?;
+    let audit = open_audit(&paths, args.otlp_endpoint).await?;
+
+    let console = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let console = if args.log_pretty {
+        console.with_filter(filter).boxed()
+    } else {
+        console.json().with_filter(filter).boxed()
+    };
+    tracing_subscriber::registry()
+        .with(console)
+        .with(sbx_audit::layer(audit.clone()))
+        .init();
 
     let driver = make_driver(&args.driver)?;
     let policy = sbx_image::Policy::load(&paths.trust_file)?;
@@ -122,12 +151,12 @@ async fn main() -> Result<()> {
     let daemon = Arc::new(Daemon::new(paths.clone(), driver, templates)?);
     daemon.restore().await?;
 
-    let listener = sbxd::bind_socket(&paths.socket).await?;
     info!(event = "daemon.start", socket = %paths.socket.display(), driver = %args.driver, version = env!("CARGO_PKG_VERSION"));
 
     let result = sbxd::serve(daemon.clone(), listener, shutdown_signal()).await;
     info!(event = "daemon.stopping");
     daemon.stop_all().await;
     let _ = std::fs::remove_file(&paths.socket);
+    let _ = tokio::task::spawn_blocking(move || audit.shutdown()).await;
     result
 }

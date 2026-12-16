@@ -119,6 +119,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: sbx::secrets::SecretCmd,
     },
+    /// The daemon's tamper-evident audit log.
+    Audit {
+        #[command(subcommand)]
+        cmd: sbx::audit::AuditCmd,
+    },
     /// Check that this machine can run sandboxes.
     Doctor,
 }
@@ -223,6 +228,9 @@ fn unlink_clone(s: &Sandbox) {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
+    if let Cmd::Audit { cmd } = cli.cmd {
+        return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
+    }
     let socket = socket_for(cli.home.as_deref())?;
     if let Cmd::Doctor = cli.cmd {
         return doctor(&socket).await;
@@ -358,7 +366,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Port { cmd } => sbx::ports::run(&mut c, cmd).await,
         Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
         Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
-        Cmd::Doctor => unreachable!("handled above"),
+        Cmd::Doctor | Cmd::Audit { .. } => unreachable!("handled above"),
     }
 }
 

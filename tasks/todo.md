@@ -127,7 +127,9 @@ Later (not M6): pin the agent image by digest if we stop following `latest`; `co
   - verified: resume 283 ms with tmpfs kept (unlocked); smokes check the cold-boot fallback while locked
 - [ ] launchd agent, signed + notarized `.pkg`, Homebrew tap
 - [ ] Attested release pipeline (`sec-provenance`)
-- [ ] Hash-chained audit log + OTel export
+- [x] Hash-chained audit log + OTel export
+  - `sbx-audit`: tracing layer with its own filter → `$SBX_HOME/audit/audit.jsonl` (SHA-256 chain, fixed member order, rotation at 64 MiB, torn-tail recovery, corrupt tail refused); `sbx audit verify [--json]`
+  - OTLP logs over HTTP/protobuf (`--otlp-endpoint` / `OTEL_EXPORTER_OTLP_*`) with seq/hash/prev attributes; opentelemetry 0.33.1 vetted with Sonatype
 
 ## Later
 - [ ] `kvm` driver (Firecracker / Cloud Hypervisor) for Linux

@@ -19,6 +19,7 @@ libc.workspace = true
 nix.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
+sbx-audit.workspace = true
 sbx-driver.workspace = true
 sbx-gateway.workspace = true
 sbx-image.workspace = true

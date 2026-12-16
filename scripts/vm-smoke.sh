@@ -329,4 +329,16 @@ sbx stop "${cname}" >/dev/null && sbx start "${cname}" >/dev/null || fail "resta
 sbx rm --force "${cname}" >/dev/null || fail "rm clone"
 ! g config --get "remote.${remote}.url" >/dev/null || fail "rm left remote ${remote} behind"
 
+echo "==> audit"
+# Everything above went into the hash-chained audit log; the chain holds and
+# the stored secret's value never appears in it.
+sbx audit verify | grep -q '^audit log intact' || fail "audit verify: $(sbx audit verify 2>&1)"
+audit="${SBX_HOME}/audit/audit.jsonl"
+for kind in daemon.start policy.init sandbox.create image.verified sandbox.exec sandbox.stop \
+  sandbox.start secret.set secret.remove gateway.conn port.publish sandbox.remove; do
+  grep -q "\"kind\":\"${kind}\"" "${audit}" || fail "no ${kind} in the audit log"
+done
+grep -q "${fake}" "${audit}" && fail "the secret value is in the audit log"
+[[ "$(stat -f %Lp "${audit}")" == 600 ]] || fail "audit log is not owner-only"
+
 echo "PASS"

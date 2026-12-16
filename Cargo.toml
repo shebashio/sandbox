@@ -10,6 +10,7 @@ members = [
   "crates/sbx-image",
   "crates/sbx-policy",
   "crates/sbx-gateway",
+  "crates/sbx-audit",
 ]
 # Coverage-guided fuzzing needs nightly; its own crate and lockfile (see fuzz/).
 exclude = ["fuzz"]
@@ -71,12 +72,19 @@ tonic-prost-build = "0.14.11"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+# Vetted with Sonatype on 2026-12-16 (all policy-compliant, Apache-2.0). OTLP
+# over HTTP/protobuf with the blocking reqwest client: the SDK's batch
+# processor exports from its own thread, outside any tokio runtime.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["logs"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["logs"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["logs", "http-proto", "reqwest-blocking-client"] }
 
 sbx-proto = { path = "crates/sbx-proto" }
 sbx-driver = { path = "crates/sbx-driver" }
 sbx-image = { path = "crates/sbx-image" }
 sbx-policy = { path = "crates/sbx-policy" }
 sbx-gateway = { path = "crates/sbx-gateway" }
+sbx-audit = { path = "crates/sbx-audit" }
 driver-vz = { path = "crates/driver-vz" }
 
 [workspace.lints.rust]

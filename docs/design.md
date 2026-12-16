@@ -385,7 +385,7 @@ second smoltcp stack over a real socket pair.
 into one entry per (sandbox, verdict, host, port, rule, reason) with a count,
 first and last seen, the last SNI, and summed bytes and duration; at most
 4096 entries, the least recently seen dropped first. Memory only: it starts
-empty when sbxd restarts, which the hash-chained audit log of M7 replaces.
+empty when sbxd restarts; the audit log below keeps every event durably.
 A removed sandbox's entries go with it. API `Policies.Log` returns the blocked
 then the allowed entries, most recent first, `limit` each;
 `Policies.FollowLog` streams each event as it is recorded (a follower more
@@ -419,6 +419,33 @@ stopped sandbox records the port for its next start instead of starting it;
 plus transparent path (TLS termination comes with credentials, M5); hard
 denies hold even under `allow-all`; the balanced list is published; no policy
 file in the project (rules are managed through the CLI, as in Docker).
+
+**Audit log (M7, as built)**: `sbx-audit`. sbxd's structured `tracing`
+events already name every security-relevant action (`event = "<kind>"`), so
+the audit log is a tracing layer with its own filter: INFO and above events
+whose kind is in `sbx_audit::AUDITED` (daemon start/stop and its risky
+flags, sandbox create/start/stop/remove/exec/agent, resume skips, secret
+set/remove, policy changes, template verification, published ports, and the
+gateway's connection, lookup, inbound, interception and secret events) are
+appended to `$SBX_HOME/audit/audit.jsonl` (`0600`, directory `0700`)
+whatever `--log` says. Each line is a JSON object with members in a fixed
+order (`seq`, `ts`, `kind`, `level`, `target`, `fields`, `prev`, `hash`);
+`hash` is the SHA-256 of the line with its trailing `,"hash":"…"` removed and
+`prev` the hash of the line before (64 zeros for the first). So any edit,
+insertion, removal or reordering breaks the chain at a reported line, and
+anyone can check it without our code. At 64 MiB the file is renamed
+`audit-<first seq>.jsonl` and the chain continues; sbxd never deletes old
+files. On start sbxd continues the chain from the last line, drops a line cut
+short by a crash (and logs `audit.truncated` with the byte count), and
+refuses to start if the last line fails its own hash. It claims the socket
+first, so only one sbxd writes a home's log. `sbx audit verify` checks the
+whole chain from the state directory (no daemon). Cutting lines off the end
+is not detectable locally: with `--otlp-endpoint URL` (or the standard
+`OTEL_EXPORTER_OTLP_*` variables) each record is also exported as an OTLP
+log record over HTTP/protobuf, with `audit.seq`, `audit.hash` and
+`audit.prev` attributes, so a collector holds a copy and can check the chain
+itself. Values of secrets are never in events; exec records the program, not
+its arguments.
 
 ## 8. Credentials
 

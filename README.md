@@ -27,6 +27,7 @@ Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 | `crates/driver-vz` | macOS backend on Apple Virtualization.framework (`objc2-virtualization`) |
 | `crates/sbx-policy` | Egress policy: presets, allow/deny rules, hard denies (pure, no I/O) |
 | `crates/sbx-gateway` | A sandbox's whole network: userspace TCP/IP (`smoltcp`) on the VM's only NIC, DNS, policy per connection |
+| `crates/sbx-audit` | Hash-chained audit log (JSON lines), verification, OTLP log export |
 | `crates/sbx-image` | OCI pull (blobs verified by digest, size-capped) and layer flattening with whiteouts |
 | `crates/sbx-init` | PID 1 in the guest: mounts, reaping, PTY/pipe exec, `Guest` API on vsock |
 | `guest/` | Guest kernel config and the Docker build for the kernel, builder disk and `sbx-init` |
@@ -361,6 +362,28 @@ host. Not covered yet: secrets for services outside the list, responses that
 echo the real value back, and HTTP/2 to intercepted hosts (ALPN offers
 HTTP/1.1 only, which every listed API accepts).
 
+### Audit log
+
+sbxd appends every security-relevant event to `$SBX_HOME/audit/audit.jsonl`:
+sandbox lifecycle and `exec` (program, user), secret and policy changes,
+template verification, published ports, and every connection, lookup and
+credential injection the gateway allowed or refused. Each line carries the
+SHA-256 of the line before it, so editing, removing or reordering lines is
+detected:
+
+```bash
+target/debug/sbx audit verify          # audit log intact: 1234 events (seq 1-1234) in 1 file
+target/debug/sbx audit verify --json
+```
+
+To keep a copy off the machine (which also catches lines cut off the end),
+export the events as OpenTelemetry logs:
+
+```bash
+target/debug/sbxd --otlp-endpoint http://collector.example:4318/v1/logs
+# or the standard variables: OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS
+```
+
 ### Why `sbxd` must be signed
 
 Virtualization.framework only works for binaries carrying the
@@ -476,6 +499,8 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
 | `sbxd is already running` | another daemon owns the socket; stop it or use `--home` |
 | Sandbox stuck after a crash | `sbx stop --force <name>`, then `sbx start` |
+| `sbxd: audit log … run sbx audit verify` at start | the last audit line fails its hash: `sbx audit verify` shows where; keep the file as evidence and move it aside (`audit/audit.jsonl`) to start a new chain |
+| `sbx audit verify` reports a break | the log was changed at that line (or a file in the middle removed); compare with your OTLP collector's copy |
 | `start` booted instead of resuming | sbxd log `sandbox.resume_skipped`: "permission denied" means the screen was locked (the saved state's key is in the Secure Enclave); "VM changed" means sbxd, the kernel or the sandbox's resources changed |
 
 State lives in `$SBX_HOME` (default `~/Library/Application Support/sbx`):
@@ -484,4 +509,4 @@ console log, state disk `state.img`, `machine-id`, and while stopped the saved
 VM `vm.state` + `vm.state.spec`), `images/blobs/sha256/` (pulled layers),
 `templates/<key>.img` and `templates/state-<format>.img` (template disks and
 the empty state disk; safe to delete, rebuilt on next use), `guest/` (kernel,
-builder disk, sbx-init).
+builder disk, sbx-init), `audit/` (the audit log; never deleted by sbxd).

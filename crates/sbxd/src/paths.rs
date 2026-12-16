@@ -34,6 +34,8 @@ pub struct Paths {
     /// Secrets, when they are kept in a file rather than the keychain
     /// (mode 0600).
     pub secrets_file: PathBuf,
+    /// Hash-chained audit log (`sbx-audit`).
+    pub audit: PathBuf,
 }
 
 /// Default home: `$SBX_HOME`, else the platform data dir + `sbx`
@@ -54,6 +56,7 @@ impl Paths {
             trust_file: home.join("trust.json"),
             policy_file: home.join("policy.json"),
             secrets_file: home.join("secrets.json"),
+            audit: home.join("audit"),
             guest: guest.unwrap_or_else(|| home.join("guest")),
             home,
         }

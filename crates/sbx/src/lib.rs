@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod exec;
 pub mod git;
 pub mod mounts;
