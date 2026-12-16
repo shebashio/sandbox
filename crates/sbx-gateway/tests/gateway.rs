@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sbx_gateway::{
-    Config, Conn, GATEWAY_IP, GUEST_IP, Gateway, HOST_ALIAS, PolicySource, Upstream,
+    Config, Conn, ConnEvent, EventSink, GATEWAY_IP, GUEST_IP, Gateway, HOST_ALIAS, PolicySource,
+    Upstream,
 };
 use sbx_policy::{Decision, Policy, Preset};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
@@ -121,6 +122,23 @@ async fn echo_server() -> SocketAddr {
     recording_server().await.0
 }
 
+// ---- the events, kept for the test to read ----
+
+#[derive(Debug, Default)]
+struct Recorder(Mutex<Vec<ConnEvent>>);
+
+impl EventSink for Recorder {
+    fn record(&self, event: ConnEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+impl Recorder {
+    fn find(&self, matches: impl Fn(&ConnEvent) -> bool) -> Option<ConnEvent> {
+        self.0.lock().unwrap().iter().find(|e| matches(e)).cloned()
+    }
+}
+
 // ---- the guest ----
 
 #[derive(Default)]
@@ -171,6 +189,7 @@ struct Guest {
     sockets: SocketSet<'static>,
     epoch: std::time::Instant,
     next_port: u16,
+    events: Arc<Recorder>,
     _gateway: Gateway,
 }
 
@@ -184,12 +203,14 @@ enum Lookup {
 impl Guest {
     fn start(policy: Arc<LivePolicy>, net: Arc<FakeNet>) -> Self {
         let (host, vm) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let events = Arc::new(Recorder::default());
         let gateway = Gateway::spawn(
             host.into(),
             Config {
                 sandbox: "sb1".into(),
                 policy,
                 upstream: net,
+                events: events.clone(),
             },
         )
         .unwrap();
@@ -216,6 +237,7 @@ impl Guest {
             sockets: SocketSet::new(Vec::new()),
             epoch: std::time::Instant::now(),
             next_port: 49152,
+            events,
             _gateway: gateway,
         }
     }
@@ -386,6 +408,22 @@ impl Guest {
         self.until(|set| (!set.get::<tcp::Socket>(h).is_active()).then_some(()))
             .await
             .is_some()
+    }
+
+    /// Closes a connection and waits for both ends to finish.
+    async fn close(&mut self, h: SocketHandle) {
+        self.sockets.get_mut::<tcp::Socket>(h).close();
+        self.until(|set| (!set.get::<tcp::Socket>(h).is_open()).then_some(()))
+            .await
+            .expect("connection did not close");
+    }
+
+    /// Runs the guest until the gateway records an event that matches.
+    async fn event(&mut self, matches: impl Fn(&ConnEvent) -> bool) -> ConnEvent {
+        let events = self.events.clone();
+        self.until(|_| events.find(&matches))
+            .await
+            .expect("no such event recorded")
     }
 }
 
@@ -606,4 +644,95 @@ async fn tls_must_ask_for_an_allowed_name() {
         !seen.windows(12).any(|w| w == b"evil.example"),
         "the ClientHello went upstream"
     );
+}
+
+#[tokio::test]
+async fn every_decision_is_recorded() {
+    let net = Arc::new(FakeNet::default());
+    let (server, _) = recording_server().await;
+    net.name("api.github.com", &[PUBLIC]);
+    net.name("down.example", &[PUBLIC]);
+    net.name("rebind.example", &["169.254.169.254"]);
+    net.route(SocketAddr::new(PUBLIC.parse().unwrap(), 443), server);
+    let p = policy(
+        Preset::DenyAll,
+        &[
+            (Decision::Allow, "api.github.com:443"),
+            (Decision::Allow, "down.example"),
+            (Decision::Allow, "rebind.example"),
+            (Decision::Deny, "blocked.example"),
+        ],
+    );
+    let mut g = Guest::start(p, net);
+
+    // A lookup with no rule, and one a deny rule refuses.
+    assert_eq!(g.lookup("example.com", 1).await, Some(Lookup::NxDomain));
+    let e = g.event(|e| e.host == "example.com").await;
+    assert_eq!((e.port, e.allowed, e.rule.as_ref()), (None, false, None));
+    assert!(e.reason.contains("default deny"), "{}", e.reason);
+    assert_eq!(e.sandbox, "sb1");
+    assert_eq!(g.lookup("blocked.example", 1).await, Some(Lookup::NxDomain));
+    let e = g.event(|e| e.host == "blocked.example").await;
+    assert_eq!(e.rule.unwrap().resource, "blocked.example");
+
+    // An allowed name on a port its rule does not cover.
+    let ip = g.resolve("api.github.com").await;
+    assert!(g.connect(ip, 22).await.is_err());
+    let e = g.event(|e| e.port == Some(22)).await;
+    assert_eq!((e.host.as_str(), e.allowed), ("api.github.com", false));
+
+    // Allowed, but upstream refuses; allowed, but every address is private.
+    let down = g.resolve("down.example").await;
+    assert!(g.connect(down, 80).await.is_err());
+    let e = g
+        .event(|e| e.host == "down.example" && e.port.is_some())
+        .await;
+    assert!(e.allowed, "the policy allowed it");
+    assert!(e.reason.starts_with("upstream failed"), "{}", e.reason);
+    assert_eq!(e.rule.unwrap().resource, "down.example");
+    let rebind = g.resolve("rebind.example").await;
+    assert!(g.connect(rebind, 443).await.is_err());
+    let e = g
+        .event(|e| e.host == "rebind.example" && e.port.is_some())
+        .await;
+    assert!(!e.allowed, "{e:?}");
+
+    // A finished connection, with what it carried each way.
+    let h = g.connect(ip, 443).await.unwrap();
+    assert_eq!(g.recv(h, 6).await, b"hello\n");
+    let hello = client_hello("api.github.com");
+    g.send(h, &hello).await;
+    assert_eq!(g.recv(h, hello.len()).await, hello);
+    g.close(h).await;
+    let e = g.event(|e| e.allowed && e.port == Some(443)).await;
+    assert_eq!(e.sni.as_deref(), Some("api.github.com"));
+    assert_eq!(e.bytes_up, hello.len() as u64);
+    assert_eq!(e.bytes_down, 6 + hello.len() as u64);
+    assert_eq!(e.rule.unwrap().resource, "api.github.com:443");
+
+    // A ClientHello for a name the policy does not allow.
+    let h = g.connect(ip, 443).await.unwrap();
+    assert_eq!(g.recv(h, 6).await, b"hello\n");
+    g.sockets
+        .get_mut::<tcp::Socket>(h)
+        .send_slice(&client_hello("evil.example"))
+        .unwrap();
+    assert!(g.reset(h).await);
+    let e = g.event(|e| e.sni.as_deref() == Some("evil.example")).await;
+    assert!(!e.allowed);
+    assert!(
+        e.reason.starts_with("TLS server name evil.example"),
+        "{}",
+        e.reason
+    );
+    // Refused after it was allowed, it is recorded once.
+    let n = g
+        .events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.port == Some(443) && e.host == "api.github.com")
+        .count();
+    assert_eq!(n, 2, "one finished, one refused");
 }

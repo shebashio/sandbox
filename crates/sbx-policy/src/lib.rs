@@ -326,25 +326,47 @@ impl Policy {
 
     /// Whether the sandbox's DNS should answer for `host` at all: some allow
     /// rule covers it on some port, and no deny rule covers it on every port.
-    /// Everything else is NXDOMAIN.
-    pub fn resolves(&self, host: &str, sandbox: Option<&str>) -> bool {
+    /// Everything else is NXDOMAIN, with this verdict's reason.
+    pub fn check_name(&self, host: &str, sandbox: Option<&str>) -> Verdict {
         let Ok(Destination::Host(h)) = Destination::parse(host) else {
-            return false;
+            return Verdict::deny("not a host name");
         };
-        if !self.is_initialised() || is_localhost(&h) {
-            return false;
+        if !self.is_initialised() {
+            return Verdict::deny("no egress policy (run `sbx policy init`)");
+        }
+        if is_localhost(&h) {
+            return Verdict::deny("always blocked: loopback");
         }
         let dest = Destination::Host(h);
         let covers = |r: &&Rule| r.resource.matches(&dest, None);
-        let denied = self
+        if let Some(r) = self
             .rules_for(sandbox)
             .filter(covers)
-            .any(|r| r.decision == Decision::Deny && r.resource.port.is_none());
-        !denied
-            && self
-                .rules_for(sandbox)
-                .filter(covers)
-                .any(|r| r.decision == Decision::Allow)
+            .find(|r| r.decision == Decision::Deny && r.resource.port.is_none())
+        {
+            return Verdict {
+                allowed: false,
+                rule: Some(r.clone()),
+                reason: "denied by rule".into(),
+            };
+        }
+        match self
+            .rules_for(sandbox)
+            .filter(covers)
+            .find(|r| r.decision == Decision::Allow)
+        {
+            Some(r) => Verdict {
+                allowed: true,
+                rule: Some(r.clone()),
+                reason: "allowed by rule".into(),
+            },
+            None => Verdict::deny("no matching allow rule (default deny)"),
+        }
+    }
+
+    /// [`Policy::check_name`]'s answer alone.
+    pub fn resolves(&self, host: &str, sandbox: Option<&str>) -> bool {
+        self.check_name(host, sandbox).allowed
     }
 }
 
@@ -574,6 +596,34 @@ mod tests {
         assert!(!p.check_host_loopback(8081, Some("sb1")).allowed);
         p.add(Decision::Deny, res("localhost:8080"), None).unwrap();
         assert!(!p.check_host_loopback(8080, Some("sb1")).allowed);
+    }
+
+    #[test]
+    fn name_verdicts_say_why() {
+        let mut p = deny_all();
+        assert_eq!(
+            p.check_name("github.com", None).reason,
+            "no matching allow rule (default deny)"
+        );
+        let r = p.add(Decision::Allow, res("github.com:443"), None).unwrap();
+        let v = p.check_name("GitHub.com", None);
+        assert!(v.allowed);
+        assert_eq!(v.rule.unwrap().id, r.id);
+        let d = p.add(Decision::Deny, res("github.com"), None).unwrap();
+        let v = p.check_name("github.com", None);
+        assert!(!v.allowed);
+        assert_eq!(v.rule.unwrap().id, d.id);
+        assert_eq!(
+            p.check_name("localhost", None).reason,
+            "always blocked: loopback"
+        );
+        assert_eq!(p.check_name("10.0.0.1", None).reason, "not a host name");
+        assert!(
+            Policy::default()
+                .check_name("github.com", None)
+                .reason
+                .contains("no egress policy")
+        );
     }
 
     #[test]

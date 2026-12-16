@@ -229,6 +229,20 @@ Inside a sandbox, only TCP gets out, and only where the policy says:
 - The host is `host.docker.internal`, reachable only on ports you allow as
   `localhost:PORT`: `sbx policy allow network localhost:3000`.
 
+What sandboxes tried to reach, blocked first, one row per host, rule and
+reason:
+
+```bash
+target/debug/sbx policy log                 # every sandbox; --limit N per section (default 50)
+target/debug/sbx policy log myproject-base --json
+target/debug/sbx policy log -f              # each decision as it happens (--json: one object per line)
+```
+
+The log is kept in sbxd's memory (up to 4096 rows, least recently seen
+dropped first) and starts empty when sbxd restarts; sbxd's own log has every
+event as `gateway.conn` and `gateway.lookup`. A sandbox's rows go when it is
+removed.
+
 See [design §7](docs/design.md#7-network-and-egress-policy).
 
 ### Why `sbxd` must be signed

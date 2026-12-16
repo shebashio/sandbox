@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use tonic::transport::Channel;
 use tracing::{info, warn};
 
+use crate::connlog::ConnLog;
 use crate::paths::Paths;
 use crate::policy::PolicyStore;
 use crate::store::{Record, Store, StoreError};
@@ -86,6 +87,8 @@ pub struct Daemon {
     pub templates: Arc<dyn Templates>,
     /// Egress policy for every sandbox.
     pub policy: Arc<PolicyStore>,
+    /// What the gateways decided, for `sbx policy log`.
+    pub connlog: Arc<ConnLog>,
     store: Store,
     /// The egress gateway of each running sandbox, its only network.
     gateways: Mutex<HashMap<String, Gateway>>,
@@ -187,6 +190,7 @@ impl Daemon {
             driver,
             templates,
             policy,
+            connlog: Arc::new(ConnLog::default()),
             store,
             gateways: Mutex::new(HashMap::new()),
             upstream: Arc::new(HostNetwork),
@@ -208,6 +212,7 @@ impl Daemon {
                 sandbox: id.to_owned(),
                 policy: self.policy.clone(),
                 upstream: self.upstream.clone(),
+                events: self.connlog.clone(),
             },
         )
         .map_err(io_err("starting the network gateway"))?;
@@ -517,6 +522,7 @@ impl Daemon {
         self.store.remove(&rec.id)?;
         // Its own policy rules go with it.
         self.policy.remove_sandbox(&rec.id)?;
+        self.connlog.remove_sandbox(&rec.id);
         info!(event = "sandbox.remove", sandbox = %rec.id);
         Ok(())
     }

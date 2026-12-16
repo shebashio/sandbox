@@ -33,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 mod dns;
+mod events;
 mod filter;
 mod sni;
 mod stack;
@@ -48,6 +49,7 @@ use sbx_policy::Policy;
 use tracing::{info, warn};
 
 pub use dns::FAKE_POOL;
+pub use events::{ConnEvent, EventSink, NoEvents, RuleRef};
 pub use upstream::{Conn, HostNetwork, Upstream};
 
 /// The guest's address.
@@ -82,6 +84,8 @@ pub struct Config {
     pub sandbox: String,
     pub policy: Arc<dyn PolicySource>,
     pub upstream: Arc<dyn Upstream>,
+    /// Every refused lookup, refused connection and finished connection.
+    pub events: Arc<dyn EventSink>,
 }
 
 /// A running gateway. Dropping it stops the gateway and every connection it

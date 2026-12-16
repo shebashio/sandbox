@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use sbx_policy::{Destination, Policy, Verdict};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
@@ -21,6 +21,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info};
 
 use crate::dns::{FakeDns, Outcome};
+use crate::events::{ConnEvent, EventSink, RuleRef};
 use crate::filter::{self, Frame};
 use crate::sni::{self, Peek};
 use crate::upstream::Conn;
@@ -122,6 +123,13 @@ struct Flow {
     port: u16,
     /// Read the TLS ClientHello before relaying (not for the host itself).
     check_sni: bool,
+    /// The rule that allowed it, and the reason given.
+    rule: Option<RuleRef>,
+    reason: String,
+    at: SystemTime,
+    started: std::time::Instant,
+    /// Its event is out already (it was refused after being allowed).
+    logged: bool,
     state: FlowState,
 }
 
@@ -146,10 +154,42 @@ struct Relay {
     closing: bool,
     /// The first bytes from the guest, held until the ClientHello is read.
     inspect: Option<Vec<u8>>,
+    /// The server name its ClientHello asked for.
+    sni: Option<String>,
+    bytes_up: u64,
+    bytes_down: u64,
     task: AbortHandle,
 }
 
-type Connected = (FlowKey, Result<Box<dyn Conn>, String>);
+/// Why an allowed connection got no further.
+#[derive(Debug)]
+enum Failure {
+    /// Every address the name resolved to is one the policy refuses.
+    Blocked(Box<Verdict>),
+    /// Resolution or connection failed upstream.
+    Failed(String),
+}
+
+/// A connection refused after it was allowed (by its TLS ClientHello).
+#[derive(Debug)]
+struct Refusal {
+    reason: String,
+    rule: Option<RuleRef>,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self { reason, rule: None }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_owned().into()
+    }
+}
+
+type Connected = (FlowKey, Result<Box<dyn Conn>, Failure>);
 
 enum Event {
     Frames,
@@ -163,6 +203,7 @@ pub(crate) struct Stack {
     sandbox: String,
     policy: Arc<dyn PolicySource>,
     upstream: Arc<dyn Upstream>,
+    events: Arc<dyn EventSink>,
     socket: UnixDatagram,
     iface: Interface,
     wire: Wire,
@@ -219,6 +260,7 @@ impl Stack {
             sandbox: config.sandbox,
             policy: config.policy,
             upstream: config.upstream,
+            events: config.events,
             socket,
             iface,
             wire,
@@ -345,28 +387,33 @@ impl Stack {
         let (_, dst, port) = key;
         let policy = self.policy.current();
         let (plan, dest, verdict) = self.plan(&policy, dst, port);
+        let refused = |reason: String, rule: Option<RuleRef>| ConnEvent {
+            sandbox: self.sandbox.clone(),
+            at: SystemTime::now(),
+            host: dest.clone(),
+            port: Some(port),
+            sni: None,
+            allowed: false,
+            rule,
+            reason,
+            bytes_up: 0,
+            bytes_down: 0,
+            duration: Duration::ZERO,
+        };
         if !verdict.allowed {
-            info!(
-                event = "gateway.blocked",
-                sandbox = %self.sandbox,
-                dest = %dest,
-                port,
-                reason = %verdict.reason,
-                rule = verdict.rule.as_ref().map_or("", |r| r.id.as_str()),
+            emit(
+                &*self.events,
+                refused(verdict.reason.clone(), RuleRef::of(&verdict)),
             );
             return false;
         }
         if self.flows.len() >= MAX_FLOWS {
-            info!(event = "gateway.blocked", sandbox = %self.sandbox, dest = %dest, port, reason = "too many open connections");
+            emit(
+                &*self.events,
+                refused("too many open connections".into(), None),
+            );
             return false;
         }
-        debug!(
-            event = "gateway.allowed",
-            sandbox = %self.sandbox,
-            dest = %dest,
-            port,
-            rule = verdict.rule.as_ref().map_or("", |r| r.id.as_str()),
-        );
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
             tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
@@ -392,7 +439,7 @@ impl Stack {
                 connect(&*upstream, &*policy, &sandbox, plan, port),
             )
             .await
-            .unwrap_or_else(|_| Err("timed out connecting".into()));
+            .unwrap_or_else(|_| Err(Failure::Failed("timed out connecting".into())));
             (key, result)
         });
         self.flows.insert(
@@ -402,6 +449,11 @@ impl Stack {
                 dest,
                 port,
                 check_sni,
+                rule: RuleRef::of(&verdict),
+                reason: verdict.reason,
+                at: SystemTime::now(),
+                started: std::time::Instant::now(),
+                logged: false,
                 state: FlowState::Connecting,
             },
         );
@@ -420,13 +472,29 @@ impl Stack {
                 socket.abort();
                 return;
             }
-            Err(why) => {
-                info!(
-                    event = "gateway.upstream_failed",
-                    sandbox = %self.sandbox,
-                    dest = %flow.dest,
-                    port = flow.port,
-                    reason = %why,
+            Err(failure) => {
+                let (allowed, rule, reason) = match failure {
+                    Failure::Blocked(v) => (false, RuleRef::of(&v), v.reason),
+                    Failure::Failed(why) => {
+                        (true, flow.rule.clone(), format!("upstream failed: {why}"))
+                    }
+                };
+                flow.logged = true;
+                emit(
+                    &*self.events,
+                    ConnEvent {
+                        sandbox: self.sandbox.clone(),
+                        at: flow.at,
+                        host: flow.dest.clone(),
+                        port: Some(flow.port),
+                        sni: None,
+                        allowed,
+                        rule,
+                        reason,
+                        bytes_up: 0,
+                        bytes_down: 0,
+                        duration: flow.started.elapsed(),
+                    },
                 );
                 socket.abort();
                 return;
@@ -446,6 +514,9 @@ impl Stack {
             up_done: false,
             closing: false,
             inspect: flow.check_sni.then(Vec::new),
+            sni: None,
+            bytes_up: 0,
+            bytes_down: 0,
             task,
         });
     }
@@ -458,19 +529,30 @@ impl Stack {
             sockets,
             policy,
             sandbox,
+            events,
             ..
         } = self;
         for flow in flows.values_mut() {
             let socket = sockets.get_mut::<tcp::Socket>(flow.handle);
             if let FlowState::Relaying(relay) = &mut flow.state
-                && let Err(why) = pump(socket, relay, &flow.dest, flow.port, &**policy, sandbox)
+                && let Err(refusal) = pump(socket, relay, &flow.dest, flow.port, &**policy, sandbox)
             {
-                info!(
-                    event = "gateway.blocked",
-                    sandbox = %sandbox,
-                    dest = %flow.dest,
-                    port = flow.port,
-                    reason = %why,
+                flow.logged = true;
+                emit(
+                    &**events,
+                    ConnEvent {
+                        sandbox: sandbox.clone(),
+                        at: flow.at,
+                        host: flow.dest.clone(),
+                        port: Some(flow.port),
+                        sni: relay.sni.clone(),
+                        allowed: false,
+                        rule: refusal.rule,
+                        reason: refusal.reason,
+                        bytes_up: 0,
+                        bytes_down: 0,
+                        duration: flow.started.elapsed(),
+                    },
                 );
                 socket.abort();
             }
@@ -486,10 +568,23 @@ impl Stack {
         while let Ok((query, meta)) = socket.recv() {
             let query = query.to_vec();
             let (reply, outcome) = self.dns.answer(&query, &policy, &self.sandbox);
-            match &outcome {
-                Outcome::Refused(name) => {
-                    debug!(event = "gateway.dns.refused", sandbox = %self.sandbox, name = %name)
-                }
+            match outcome {
+                Outcome::Refused(name, verdict) => emit(
+                    &*self.events,
+                    ConnEvent {
+                        sandbox: self.sandbox.clone(),
+                        at: SystemTime::now(),
+                        host: name,
+                        port: None,
+                        sni: None,
+                        allowed: false,
+                        rule: RuleRef::of(&verdict),
+                        reason: verdict.reason,
+                        bytes_up: 0,
+                        bytes_down: 0,
+                        duration: Duration::ZERO,
+                    },
+                ),
                 Outcome::Answered(name, ip) => {
                     debug!(event = "gateway.dns.answered", sandbox = %self.sandbox, name = %name, ip = %ip)
                 }
@@ -519,8 +614,26 @@ impl Stack {
 
     fn remove(&mut self, key: FlowKey) {
         if let Some(flow) = self.flows.remove(&key) {
-            if let FlowState::Relaying(relay) = &flow.state {
+            if let FlowState::Relaying(relay) = flow.state {
                 relay.task.abort();
+                if !flow.logged {
+                    emit(
+                        &*self.events,
+                        ConnEvent {
+                            sandbox: self.sandbox.clone(),
+                            at: flow.at,
+                            host: flow.dest,
+                            port: Some(flow.port),
+                            sni: relay.sni,
+                            allowed: true,
+                            rule: flow.rule,
+                            reason: flow.reason,
+                            bytes_up: relay.bytes_up,
+                            bytes_down: relay.bytes_down,
+                            duration: flow.started.elapsed(),
+                        },
+                    );
+                }
             }
             self.sockets.remove(flow.handle);
         }
@@ -567,36 +680,43 @@ async fn connect(
     sandbox: &str,
     plan: Plan,
     port: u16,
-) -> Result<Box<dyn Conn>, String> {
+) -> Result<Box<dyn Conn>, Failure> {
     let direct = |ip: IpAddr| SocketAddr::new(ip, port);
     match plan {
         Plan::Loopback => upstream
             .connect(direct(Ipv4Addr::LOCALHOST.into()))
             .await
-            .map_err(|e| format!("host port {port}: {e}")),
+            .map_err(|e| Failure::Failed(format!("host port {port}: {e}"))),
         Plan::Ip(ip) => upstream
             .connect(direct(ip.into()))
             .await
-            .map_err(|e| e.to_string()),
+            .map_err(|e| Failure::Failed(e.to_string())),
         Plan::Host(name) => {
             let addrs = upstream
                 .resolve(&name, port)
                 .await
-                .map_err(|e| format!("cannot resolve {name}: {e}"))?;
+                .map_err(|e| Failure::Failed(format!("cannot resolve {name}: {e}")))?;
             let policy = policy.current();
-            let mut why = format!("{name} has no addresses");
+            let mut denied = None;
+            let mut failed = None;
             for addr in addrs {
                 let verdict = policy.check_resolved(addr.ip(), port, Some(sandbox));
                 if !verdict.allowed {
-                    why = verdict.reason;
+                    denied = Some(verdict);
                     continue;
                 }
                 match upstream.connect(direct(addr.ip())).await {
                     Ok(conn) => return Ok(conn),
-                    Err(e) => why = format!("{}: {e}", addr.ip()),
+                    Err(e) => failed = Some(format!("{}: {e}", addr.ip())),
                 }
             }
-            Err(why)
+            // An address that was tried and failed says more than one
+            // the policy skipped.
+            Err(match (failed, denied) {
+                (Some(why), _) => Failure::Failed(why),
+                (None, Some(verdict)) => Failure::Blocked(Box::new(verdict)),
+                (None, None) => Failure::Failed(format!("{name} has no addresses")),
+            })
         }
     }
 }
@@ -610,7 +730,7 @@ fn pump(
     port: u16,
     policy: &dyn PolicySource,
     sandbox: &str,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     // Guest to upstream.
     loop {
         if let Some(chunk) = r.outgoing.take() {
@@ -634,6 +754,7 @@ fn pump(
             break;
         }
         chunk.truncate(n);
+        r.bytes_up += n as u64;
         let Some(held) = &mut r.inspect else {
             r.outgoing = Some(chunk);
             continue;
@@ -643,11 +764,12 @@ fn pump(
             Peek::Incomplete if held.len() < sni::MAX_PEEK => {}
             Peek::NotTls => r.outgoing = r.inspect.take(),
             Peek::Hello(name) => {
+                r.sni.clone_from(&name);
                 check_sni(name.as_deref(), dest, port, policy, sandbox)?;
                 r.outgoing = r.inspect.take();
             }
             Peek::Incomplete => return Err("TLS ClientHello too long to check".into()),
-            Peek::Malformed(why) => return Err(format!("unreadable TLS ClientHello: {why}")),
+            Peek::Malformed(why) => return Err(format!("unreadable TLS ClientHello: {why}").into()),
         }
     }
     let guest_done = !socket.can_recv()
@@ -685,7 +807,10 @@ fn pump(
             break;
         }
         match socket.send_slice(&chunk[*sent..]) {
-            Ok(n) => *sent += n,
+            Ok(n) => {
+                *sent += n;
+                r.bytes_down += n as u64;
+            }
             Err(_) => break,
         }
         if *sent < chunk.len() {
@@ -708,7 +833,7 @@ fn check_sni(
     port: u16,
     policy: &dyn PolicySource,
     sandbox: &str,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let Some(name) = name else {
         return Ok(());
     };
@@ -721,8 +846,40 @@ fn check_sni(
     if verdict.allowed {
         Ok(())
     } else {
-        Err(format!("TLS server name {name}: {}", verdict.reason))
+        Err(Refusal {
+            reason: format!("TLS server name {name}: {}", verdict.reason),
+            rule: RuleRef::of(&verdict),
+        })
     }
+}
+
+/// Logs one decision and hands it to the sink.
+fn emit(events: &dyn EventSink, ev: ConnEvent) {
+    let rule = ev.rule.as_ref().map_or("", |r| r.id.as_str());
+    match ev.port {
+        None => info!(
+            event = "gateway.lookup",
+            sandbox = %ev.sandbox,
+            host = %ev.host,
+            allowed = ev.allowed,
+            rule,
+            reason = %ev.reason,
+        ),
+        Some(port) => info!(
+            event = "gateway.conn",
+            sandbox = %ev.sandbox,
+            host = %ev.host,
+            port,
+            sni = ev.sni.as_deref().unwrap_or(""),
+            allowed = ev.allowed,
+            rule,
+            reason = %ev.reason,
+            bytes_up = ev.bytes_up,
+            bytes_down = ev.bytes_down,
+            duration_ms = u64::try_from(ev.duration.as_millis()).unwrap_or(u64::MAX),
+        ),
+    }
+    events.record(ev);
 }
 
 /// The host side of one connection.

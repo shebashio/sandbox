@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
-use sbx_policy::Policy;
+use sbx_policy::{Policy, Verdict};
 
 use crate::{GATEWAY_IP, HOST_ALIAS};
 
@@ -166,8 +166,8 @@ pub(crate) enum Outcome {
     Answered(String, Ipv4Addr),
     /// An allowed name, asked for a type other than A.
     NoData(String),
-    /// Not a name the sandbox may reach.
-    Refused(String),
+    /// Not a name the sandbox may reach, and why.
+    Refused(String, Verdict),
     /// Malformed, or not a query.
     Invalid,
 }
@@ -227,28 +227,35 @@ impl FakeDns {
             Err((Some(h), rcode)) => return (Some(reply(&h, rcode, None, None)), Outcome::Invalid),
             Err((None, _)) => return (None, Outcome::Invalid),
         };
+        let refused = |reason: &str| Verdict {
+            allowed: false,
+            rule: None,
+            reason: reason.into(),
+        };
         let shown = q.name.clone().unwrap_or_else(|| "<invalid name>".into());
         if q.qclass != CLASS_IN {
             return (
                 Some(reply(&h, Rcode::Refused, Some(q.raw), None)),
-                Outcome::Refused(shown),
+                Outcome::Refused(shown, refused("not an Internet-class query")),
             );
         }
         let Some(name) = q.name else {
             return (
                 Some(reply(&h, Rcode::NxDomain, Some(q.raw), None)),
-                Outcome::Refused(shown),
+                Outcome::Refused(shown, refused("not a host name")),
             );
         };
         let ip = if name == HOST_ALIAS {
             Some(GATEWAY_IP)
-        } else if policy.resolves(&name, Some(sandbox)) {
-            None
         } else {
-            return (
-                Some(reply(&h, Rcode::NxDomain, Some(q.raw), None)),
-                Outcome::Refused(name),
-            );
+            let verdict = policy.check_name(&name, Some(sandbox));
+            if !verdict.allowed {
+                return (
+                    Some(reply(&h, Rcode::NxDomain, Some(q.raw), None)),
+                    Outcome::Refused(name, verdict),
+                );
+            }
+            None
         };
         if q.qtype != TYPE_A {
             return (
@@ -349,7 +356,10 @@ pub(crate) mod tests {
         ] {
             let (r, out) = d.answer(&query(name, TYPE_A), &p, "sb");
             assert_eq!(decode(&r.unwrap()), (3, None), "{name}");
-            assert_eq!(out, Outcome::Refused(name.into()));
+            assert!(
+                matches!(&out, Outcome::Refused(n, v) if n == name && !v.allowed),
+                "{out:?}"
+            );
         }
         // AAAA for an allowed name: no error, no answer, so clients use IPv4.
         let (r, out) = d.answer(&query("github.com", 28), &p, "sb");
