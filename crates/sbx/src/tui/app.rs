@@ -88,6 +88,10 @@ pub struct SecretForm {
     pub scope: usize,
     pub value: SecretValue,
     pub field: SecretField,
+    /// The (service, sandbox id) opened with enter to replace its value.
+    /// Only that same pair is stored with replace; a new entry that turns
+    /// out to exist is refused by the daemon instead of overwritten.
+    pub editing: Option<(String, String)>,
 }
 
 impl SecretForm {
@@ -153,14 +157,17 @@ impl CreateForm {
 
     /// The `sbx run` arguments this form stands for.
     pub fn run_args(&self) -> Vec<String> {
+        // Exactly as typed: trimming could name a different directory
+        // (`/tmp/project ` and `/tmp/project` can both exist). Blank only
+        // decides whether a value was given at all.
         let mut args = vec![
             "run".to_owned(),
             self.template().to_owned(),
-            self.workspace.trim().to_owned(),
+            self.workspace.clone(),
         ];
         if !self.name.trim().is_empty() {
             args.push("--name".into());
-            args.push(self.name.trim().to_owned());
+            args.push(self.name.clone());
         }
         if self.clone {
             args.push("--clone".into());
@@ -184,6 +191,13 @@ pub enum Modal {
         service: String,
         sandbox: String,
         label: String,
+    },
+    /// A global allow or deny rule for one literal destination, shown in
+    /// full before it is saved.
+    ConfirmRule {
+        allow: bool,
+        resource: String,
+        seen_from: String,
     },
 }
 
@@ -234,9 +248,27 @@ pub struct Toast {
     pub until: Instant,
 }
 
-/// One row of the network panel: every connection with the same sandbox,
-/// destination and verdict, merged as the daemon reports them.
-pub type LogKey = (String, String, u32, bool);
+/// One row of the network panel, grouped as the daemon groups them:
+/// sandbox, verdict, host, port, rule id and reason.
+pub type LogKey = (String, bool, String, u32, String, String);
+
+fn log_key(e: &LogEntry) -> LogKey {
+    (
+        e.sandbox_id.clone(),
+        e.allowed,
+        e.host.clone(),
+        e.port,
+        e.rule_id.clone(),
+        e.reason.clone(),
+    )
+}
+
+/// A stored secret's identity: (service, sandbox id; empty for global).
+pub type SecretKey = (String, String);
+
+fn secret_key(s: &StoredSecret) -> SecretKey {
+    (s.service.clone(), s.sandbox_id.clone())
+}
 
 #[derive(Debug)]
 pub struct App {
@@ -246,7 +278,9 @@ pub struct App {
     pub selected: usize,
     pub panel: Panel,
     log: BTreeMap<LogKey, LogEntry>,
-    pub log_selected: usize,
+    /// The selected log row, by identity: live updates reorder the rows,
+    /// and the selection must not slide onto another host.
+    log_pick: Option<LogKey>,
     pub modal: Modal,
     pub toast: Option<Toast>,
     /// Sandboxes with an action under way, and what it is ("stopping").
@@ -258,7 +292,8 @@ pub struct App {
     /// Stored secrets (never values), and the services one can be stored for.
     pub secrets: Vec<StoredSecret>,
     pub services: Vec<ServiceInfo>,
-    pub secret_selected: usize,
+    /// The selected secret, by identity, for the same reason as `log_pick`.
+    secret_pick: Option<SecretKey>,
     cwd: String,
 }
 
@@ -271,7 +306,7 @@ impl App {
             selected: 0,
             panel: Panel::Sandboxes,
             log: BTreeMap::new(),
-            log_selected: 0,
+            log_pick: None,
             modal: Modal::None,
             toast: None,
             busy: HashMap::new(),
@@ -279,7 +314,7 @@ impl App {
             columns: 1,
             secrets: Vec::new(),
             services: Vec::new(),
-            secret_selected: 0,
+            secret_pick: None,
             cwd,
         }
     }
@@ -338,47 +373,110 @@ impl App {
         });
         self.secrets = list;
         self.services = r.services;
-        self.secret_selected = self
-            .secret_selected
-            .min(self.secrets.len().saturating_sub(1));
+        if let Some(pick) = &self.secret_pick
+            && !self.secrets.iter().any(|s| &secret_key(s) == pick)
+        {
+            self.secret_pick = None;
+        }
     }
 
-    /// A form for a new secret. Its scope starts at the sandbox selected on
-    /// the Sandboxes panel, the narrowest choice; "all sandboxes" is last.
-    fn secret_form(&self, service: Option<&str>, sandbox: Option<&str>) -> SecretForm {
-        let services: Vec<String> = self.services.iter().map(|s| s.name.clone()).collect();
+    /// Where the selected secret is in the list, if one is selected.
+    pub fn secret_selected(&self) -> Option<usize> {
+        let pick = self.secret_pick.as_ref()?;
+        self.secrets.iter().position(|s| &secret_key(s) == pick)
+    }
+
+    fn picked_secret(&self) -> Option<&StoredSecret> {
+        self.secret_selected().and_then(|i| self.secrets.get(i))
+    }
+
+    /// A form for a secret. A new one's scope starts at the sandbox
+    /// selected on the Sandboxes panel, the narrowest choice; "all
+    /// sandboxes" is last. Replacing one (`edit`) keeps its own service and
+    /// scope even when the lists here have not caught up with it, so it
+    /// can never fall back to another service or to every sandbox.
+    fn secret_form(&self, edit: Option<&StoredSecret>) -> SecretForm {
+        let mut services: Vec<String> = self.services.iter().map(|s| s.name.clone()).collect();
         let mut scopes: Vec<(String, String)> = self
             .sandboxes
             .iter()
             .map(|s| (s.id.clone(), s.name.clone()))
             .collect();
+        if let Some(e) = edit {
+            if !services.contains(&e.service) {
+                services.push(e.service.clone());
+            }
+            if !e.sandbox_id.is_empty() && !scopes.iter().any(|(id, _)| *id == e.sandbox_id) {
+                let label = if e.sandbox_name.is_empty() {
+                    e.sandbox_id.clone()
+                } else {
+                    e.sandbox_name.clone()
+                };
+                scopes.push((e.sandbox_id.clone(), label));
+            }
+        }
         scopes.push((String::new(), "all sandboxes".into()));
-        let want = sandbox.or_else(|| self.selected().map(|s| s.id.as_str()));
-        let scope = want
-            .and_then(|id| scopes.iter().position(|(i, _)| i == id))
-            .unwrap_or(scopes.len() - 1);
-        let service = service
-            .and_then(|name| services.iter().position(|s| s == name))
-            .unwrap_or(0);
+        let (service, scope) = match edit {
+            Some(e) => (
+                services.iter().position(|s| *s == e.service).unwrap_or(0),
+                scopes
+                    .iter()
+                    .position(|(id, _)| *id == e.sandbox_id)
+                    .unwrap_or(scopes.len() - 1),
+            ),
+            None => (
+                0,
+                self.selected()
+                    .and_then(|sel| scopes.iter().position(|(id, _)| *id == sel.id))
+                    .unwrap_or(scopes.len() - 1),
+            ),
+        };
         SecretForm {
             services,
             service,
             scopes,
             scope,
             value: SecretValue::default(),
-            field: if sandbox.is_some() {
+            field: if edit.is_some() {
                 SecretField::Value
             } else {
                 SecretField::Service
             },
+            editing: edit.map(secret_key),
         }
     }
 
-    /// Adds or updates one network log row; drops the stalest past
-    /// [`MAX_LOG`].
-    pub fn push_log(&mut self, e: LogEntry) {
-        let key = (e.sandbox_id.clone(), e.host.clone(), e.port, e.allowed);
-        self.log.insert(key, e);
+    /// The daemon's aggregated log, fetched on (re)connecting: it replaces
+    /// what is shown, so nothing is counted twice across a reconnect.
+    pub fn replace_log(&mut self, entries: Vec<LogEntry>) {
+        self.log.clear();
+        for e in entries {
+            self.merge_log(e);
+        }
+        self.drop_lost_pick();
+    }
+
+    /// One live event (`count` 1) or aggregate: added to its row's totals.
+    pub fn merge_log(&mut self, e: LogEntry) {
+        match self.log.get_mut(&log_key(&e)) {
+            Some(row) => accumulate(row, e),
+            None => {
+                self.log.insert(log_key(&e), e);
+            }
+        }
+        self.trim_log();
+    }
+
+    fn drop_lost_pick(&mut self) {
+        if let Some(pick) = &self.log_pick
+            && !self.log.contains_key(pick)
+        {
+            self.log_pick = None;
+        }
+    }
+
+    /// Drops the stalest rows past [`MAX_LOG`].
+    fn trim_log(&mut self) {
         while self.log.len() > MAX_LOG {
             let stalest = self
                 .log
@@ -392,7 +490,13 @@ impl App {
                 None => break,
             }
         }
-        self.log_selected = self.log_selected.min(self.log.len().saturating_sub(1));
+        self.drop_lost_pick();
+    }
+
+    /// Where the selected log row is, if one is selected.
+    pub fn log_selected(&self) -> Option<usize> {
+        let pick = self.log_pick.as_ref()?;
+        self.log_rows().iter().position(|e| &log_key(e) == pick)
     }
 
     /// Log rows, most recently seen first.
@@ -451,6 +555,19 @@ impl App {
             }
             Modal::Create(form) => return self.on_form_key(form, k, ctrl_c),
             Modal::Secret(form) => return self.on_secret_form_key(form, k, ctrl_c, now),
+            Modal::ConfirmRule {
+                allow, resource, ..
+            } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Saving a global rule for {resource}…"), now);
+                    return if allow {
+                        Action::Allow(resource)
+                    } else {
+                        Action::Deny(resource)
+                    };
+                }
+                return Action::None;
+            }
             Modal::ConfirmRemoveSecret {
                 service,
                 sandbox,
@@ -552,61 +669,60 @@ impl App {
     }
 
     fn on_network_key(&mut self, code: KeyCode, now: Instant) -> Action {
-        let n = self.log.len();
-        match code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.log_selected = self.log_selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.log_selected = (self.log_selected + 1).min(n.saturating_sub(1));
-            }
-            KeyCode::Home => self.log_selected = 0,
-            KeyCode::End => self.log_selected = n.saturating_sub(1),
-            KeyCode::Char(c @ ('a' | 'b')) => {
-                let Some(host) = self.log_rows().get(self.log_selected).map(|e| target(e)) else {
-                    return Action::None;
-                };
-                if host.is_empty() {
-                    return Action::None;
-                }
-                let verb = if c == 'a' { "Allowing" } else { "Blocking" };
-                self.notify(format!("{verb} {host}…"), now);
-                return if c == 'a' {
-                    Action::Allow(host)
-                } else {
-                    Action::Deny(host)
+        let rows = self.log_rows();
+        if let Some(i) = step(code, self.log_selected(), rows.len()) {
+            self.log_pick = rows.get(i).map(|e| log_key(e));
+            return Action::None;
+        }
+        let KeyCode::Char(c @ ('a' | 'b')) = code else {
+            return Action::None;
+        };
+        let Some(e) = self.log_selected().and_then(|i| rows.get(i)) else {
+            self.notify("Select a connection first (↑↓)", now);
+            return Action::None;
+        };
+        // What is shown in the confirm is exactly what gets saved: the
+        // target is fixed now, not looked up again when the user says yes.
+        match rule_target(e) {
+            Some(resource) => {
+                self.modal = Modal::ConfirmRule {
+                    allow: c == 'a',
+                    resource,
+                    seen_from: e.sandbox_name.clone(),
                 };
             }
-            _ => {}
+            None => self.fail(
+                format!(
+                    "{} is not a plain host name or address; no rule made",
+                    target(e)
+                ),
+                now,
+            ),
         }
         Action::None
     }
 
     fn on_secrets_key(&mut self, code: KeyCode, now: Instant) -> Action {
-        let n = self.secrets.len();
+        if let Some(i) = step(code, self.secret_selected(), self.secrets.len()) {
+            self.secret_pick = self.secrets.get(i).map(secret_key);
+            return Action::None;
+        }
         match code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.secret_selected = self.secret_selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.secret_selected = (self.secret_selected + 1).min(n.saturating_sub(1));
-            }
             KeyCode::Char('n') => {
                 if self.services.is_empty() {
                     self.fail("No services known yet; is the daemon running?", now);
                 } else {
-                    self.modal = Modal::Secret(self.secret_form(None, None));
+                    self.modal = Modal::Secret(self.secret_form(None));
                 }
             }
             // Enter replaces the selected secret's value.
             KeyCode::Enter => {
-                if let Some(s) = self.secrets.get(self.secret_selected).cloned() {
-                    self.modal =
-                        Modal::Secret(self.secret_form(Some(&s.service), Some(&s.sandbox_id)));
+                if let Some(s) = self.picked_secret().cloned() {
+                    self.modal = Modal::Secret(self.secret_form(Some(&s)));
                 }
             }
             KeyCode::Char('r') => {
-                if let Some(s) = self.secrets.get(self.secret_selected) {
+                if let Some(s) = self.picked_secret() {
                     self.modal = Modal::ConfirmRemoveSecret {
                         service: s.service.clone(),
                         sandbox: s.sandbox_id.clone(),
@@ -643,14 +759,13 @@ impl App {
             (KeyCode::Enter, _) => {
                 if f.value.is_empty() {
                     f.field = SecretField::Value;
+                } else if f.service().is_empty() || f.scopes.get(f.scope).is_none() {
+                    self.fail("Choose a service and who it is for", now);
                 } else {
                     let service = f.service().to_owned();
                     let (sandbox, label) = f.scope();
                     let (sandbox, label) = (sandbox.to_owned(), label.to_owned());
-                    let replace = self
-                        .secrets
-                        .iter()
-                        .any(|s| s.service == service && s.sandbox_id == sandbox);
+                    let replace = f.editing.as_ref() == Some(&(service.clone(), sandbox.clone()));
                     self.notify(format!("Storing the {service} secret for {label}…"), now);
                     return Action::SetSecret {
                         service,
@@ -723,6 +838,63 @@ pub fn scope_label(s: &StoredSecret) -> String {
         "all sandboxes".into()
     } else {
         s.sandbox_name.clone()
+    }
+}
+
+/// Adds a live event (or aggregate) for the same row to `row`'s totals.
+fn accumulate(row: &mut LogEntry, e: LogEntry) {
+    row.count = row.count.saturating_add(e.count);
+    row.bytes_up = row.bytes_up.saturating_add(e.bytes_up);
+    row.bytes_down = row.bytes_down.saturating_add(e.bytes_down);
+    row.duration_ms = row.duration_ms.saturating_add(e.duration_ms);
+    row.first_seen_ms = row.first_seen_ms.min(e.first_seen_ms);
+    row.last_seen_ms = row.last_seen_ms.max(e.last_seen_ms);
+    if !e.sni.is_empty() {
+        row.sni = e.sni;
+    }
+    if !e.rule.is_empty() {
+        row.rule = e.rule;
+    }
+    if !e.sandbox_name.is_empty() {
+        row.sandbox_name = e.sandbox_name;
+    }
+    for s in e.secrets {
+        if !row.secrets.contains(&s) {
+            row.secrets.push(s);
+        }
+    }
+}
+
+/// ↑↓ / jk / Home / End over `n` rows from `at`: the row to select, or
+/// `None` when `code` is not a move. Nothing selected yet starts at the top.
+fn step(code: KeyCode, at: Option<usize>, n: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let last = n - 1;
+    Some(match (code, at) {
+        (KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j'), None)
+        | (KeyCode::Home, _) => 0,
+        (KeyCode::Up | KeyCode::Char('k'), Some(i)) => i.saturating_sub(1),
+        (KeyCode::Down | KeyCode::Char('j'), Some(i)) => (i + 1).min(last),
+        (KeyCode::End, _) => last,
+        _ => return None,
+    })
+}
+
+/// The one literal destination a dashboard rule may name: the TLS name if
+/// the guest sent one, else the host or address it reached, normalised.
+/// `None` for anything that is not a plain host name or IP address. These
+/// strings come from the guest, and a rule resource can be a pattern
+/// (`*.x`, `**`, a CIDR) or a list, so nothing else may pass.
+pub fn rule_target(e: &LogEntry) -> Option<String> {
+    use sbx_policy::Destination;
+    use std::net::IpAddr;
+    let raw = if e.sni.is_empty() { &e.host } else { &e.sni };
+    match Destination::parse(raw).ok()? {
+        Destination::Host(h) => Some(h),
+        Destination::Ip(IpAddr::V4(ip)) => Some(ip.to_string()),
+        Destination::Ip(IpAddr::V6(ip)) => Some(format!("{ip}/128")),
     }
 }
 
@@ -939,39 +1111,178 @@ mod tests {
         assert!(a.usage.is_empty());
     }
 
-    #[test]
-    fn network_rows_merge_and_allow_takes_the_tls_name() {
-        let now = Instant::now();
-        let mut a = app_with(vec![]);
-        a.panel = Panel::Network;
-        let entry = |host: &str, sni: &str, seen: i64| LogEntry {
+    fn entry(host: &str, sni: &str, seen: i64) -> LogEntry {
+        LogEntry {
             sandbox_id: "1".into(),
+            sandbox_name: "web".into(),
             host: host.into(),
             sni: sni.into(),
             port: 443,
+            count: 1,
+            first_seen_ms: seen,
             last_seen_ms: seen,
             ..Default::default()
-        };
-        a.push_log(entry("10.0.0.1", "api.example.com", 1));
-        a.push_log(entry("evil.test", "", 5));
-        a.push_log(entry("evil.test", "", 9)); // same row, seen again
-        assert_eq!(a.log_rows().len(), 2);
+        }
+    }
+
+    fn network_app() -> App {
+        let mut a = app_with(vec![]);
+        a.panel = Panel::Network;
+        a
+    }
+
+    /// Presses `key`, then `y` on the confirm; returns the action and the
+    /// confirm that was shown.
+    fn confirm_rule(a: &mut App, k: char, now: Instant) -> (Modal, Action) {
+        assert_eq!(
+            a.on_key(key(KeyCode::Char(k)), now),
+            Action::None,
+            "asks first"
+        );
+        let shown = a.modal.clone();
+        (shown, a.on_key(key(KeyCode::Char('y')), now))
+    }
+
+    #[test]
+    fn allow_and_block_take_the_tls_name_and_confirm_first() {
+        let now = Instant::now();
+        let mut a = network_app();
+        a.merge_log(entry("10.0.0.1", "api.example.com", 1));
+        a.merge_log(entry("evil.test", "", 5));
         assert_eq!(
             a.on_key(key(KeyCode::Char('b')), now),
-            Action::Deny("evil.test".into())
+            Action::None,
+            "nothing selected"
         );
+        a.on_key(key(KeyCode::Down), now); // evil.test, the newest
+        let (shown, action) = confirm_rule(&mut a, 'b', now);
+        assert!(
+            matches!(shown, Modal::ConfirmRule { allow: false, ref resource, .. } if resource == "evil.test")
+        );
+        assert_eq!(action, Action::Deny("evil.test".into()));
         a.on_key(key(KeyCode::Down), now);
+        let (_, action) = confirm_rule(&mut a, 'a', now);
+        assert_eq!(action, Action::Allow("api.example.com".into()));
+        // No to the confirm saves nothing.
+        a.on_key(key(KeyCode::Char('a')), now);
+        assert_eq!(a.on_key(key(KeyCode::Char('n')), now), Action::None);
+    }
+
+    #[test]
+    fn rule_syntax_from_the_guest_never_becomes_a_rule() {
+        let now = Instant::now();
+        // Everything here is guest-supplied text that AddRules would read as
+        // a pattern, a network or a list.
+        for (host, sni) in [
+            ("1.2.3.4", "*.com"),
+            ("1.2.3.4", "**"),
+            ("1.2.3.4", "**.example.com"),
+            ("1.2.3.4", "a.com,b.com"),
+            ("1.2.3.4", "a.com b.com"),
+            ("1.2.3.4", "example.com:22"),
+            ("1.2.3.4", "10.0.0.0/8"),
+            ("**", ""),
+            ("0.0.0.0/0", ""),
+            ("evil.test,github.com", ""),
+            ("", ""),
+        ] {
+            let mut a = network_app();
+            a.merge_log(entry(host, sni, 1));
+            a.on_key(key(KeyCode::Down), now);
+            for k in ['a', 'b'] {
+                assert_eq!(a.on_key(key(KeyCode::Char(k)), now), Action::None);
+                assert_eq!(a.modal, Modal::None, "{host:?}/{sni:?} offered a rule");
+                assert!(a.toast(now).unwrap().error);
+            }
+        }
+    }
+
+    #[test]
+    fn rule_targets_are_one_literal_destination() {
+        use sbx_policy::{HostPattern, Resource, Target};
+        for (host, sni, want) in [
+            ("1.2.3.4", "API.Example.com.", "api.example.com"),
+            ("evil.test", "", "evil.test"),
+            ("10.1.2.3", "", "10.1.2.3"),
+            ("2001:db8::1", "", "2001:db8::1/128"),
+            ("[2001:db8::1]", "", "2001:db8::1/128"),
+        ] {
+            let got = rule_target(&entry(host, sni, 1)).unwrap();
+            assert_eq!(got, want);
+            let r: Resource = got.parse().unwrap();
+            assert_eq!(r.port, None);
+            assert_eq!(
+                r.to_string().trim_end_matches("/32"),
+                got.trim_end_matches("/32")
+            );
+            match r.target {
+                Target::Host(HostPattern::Exact(_)) => {}
+                Target::Net(n) => assert!(
+                    n.to_string().ends_with("/128")
+                        || !n.to_string().contains('/')
+                        || n.to_string().ends_with("/32"),
+                    "{got} is a network: {n}"
+                ),
+                other => panic!("{got} is not literal: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_host_while_rows_arrive() {
+        let now = Instant::now();
+        let mut a = network_app();
+        a.merge_log(entry("one.test", "", 1));
+        a.on_key(key(KeyCode::Down), now);
+        // A newer row sorts above the selected one.
+        a.merge_log(entry("two.test", "", 2));
+        assert_eq!(a.log_selected(), Some(1));
+        let (_, action) = confirm_rule(&mut a, 'a', now);
+        assert_eq!(action, Action::Allow("one.test".into()));
+
+        // The confirm keeps the target it showed, even if the row's TLS
+        // name changes before the yes.
+        a.on_key(key(KeyCode::Char('a')), now);
+        a.merge_log(entry("one.test", "other.test", 3));
         assert_eq!(
-            a.on_key(key(KeyCode::Char('a')), now),
-            Action::Allow("api.example.com".into())
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::Allow("one.test".into())
         );
+
+        // A row that disappears takes the selection with it.
+        a.replace_log(vec![entry("two.test", "", 2)]);
+        assert_eq!(a.log_selected(), None);
+        assert_eq!(a.on_key(key(KeyCode::Char('a')), now), Action::None);
+        assert_eq!(a.modal, Modal::None);
+    }
+
+    #[test]
+    fn live_hits_add_to_the_snapshot_and_a_reconnect_does_not_double_them() {
+        let mut a = network_app();
+        let mut snap = entry("evil.test", "", 1);
+        snap.count = 12;
+        a.replace_log(vec![snap.clone()]);
+        a.merge_log(entry("evil.test", "", 2));
+        assert_eq!(a.log_rows()[0].count, 13);
+        assert_eq!(a.log_rows()[0].last_seen_ms, 2);
+        assert_eq!(a.log_rows()[0].first_seen_ms, 1);
+        // Reconnecting brings the daemon's totals; they replace, not add.
+        snap.count = 13;
+        a.replace_log(vec![snap]);
+        assert_eq!(a.log_rows()[0].count, 13);
+        // A different rule or reason is a different row, as in the daemon.
+        let mut other = entry("evil.test", "", 3);
+        other.reason = "denied by rule".into();
+        other.rule_id = "r9".into();
+        a.merge_log(other);
+        assert_eq!(a.log_rows().len(), 2);
     }
 
     #[test]
     fn the_log_keeps_the_freshest_rows() {
         let mut a = app_with(vec![]);
         for i in 0..(MAX_LOG + 10) {
-            a.push_log(LogEntry {
+            a.merge_log(LogEntry {
                 host: format!("h{i}"),
                 last_seen_ms: i64::try_from(i).unwrap(),
                 ..Default::default()
@@ -1066,6 +1377,9 @@ mod tests {
     fn enter_on_a_secret_replaces_it_and_r_removes_it_after_a_yes() {
         let now = Instant::now();
         let mut a = secrets_app();
+        assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None);
+        assert_eq!(a.modal, Modal::None, "nothing selected yet");
+        a.on_key(key(KeyCode::Down), now);
         a.on_key(key(KeyCode::Enter), now);
         let Modal::Secret(f) = &a.modal else {
             panic!("{:?}", a.modal)
@@ -1094,6 +1408,7 @@ mod tests {
     fn esc_drops_a_typed_secret() {
         let now = Instant::now();
         let mut a = secrets_app();
+        a.on_key(key(KeyCode::Down), now);
         a.on_key(key(KeyCode::Enter), now);
         type_str(&mut a, "secret", now);
         assert_eq!(a.on_key(key(KeyCode::Esc), now), Action::None);
@@ -1101,6 +1416,110 @@ mod tests {
         a.on_key(key(KeyCode::Enter), now);
         let Modal::Secret(f) = &a.modal else { panic!() };
         assert!(f.value.is_empty());
+    }
+
+    #[test]
+    fn editing_a_secret_before_its_sandbox_is_listed_keeps_its_scope() {
+        let now = Instant::now();
+        // Secrets can arrive before the sandbox list does.
+        let mut a = app_with(vec![]);
+        a.panel = Panel::Secrets;
+        a.set_secrets(ListSecretsResponse {
+            secrets: vec![StoredSecret {
+                sandbox_id: "abc123".into(),
+                sandbox_name: "web".into(),
+                service: "xai".into(),
+                ..Default::default()
+            }],
+            services: vec![],
+        });
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        type_str(&mut a, "dummy", now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::SetSecret {
+                service: "xai".into(),
+                sandbox: "abc123".into(),
+                value: SecretValue("dummy".into()),
+                replace: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_new_secret_never_replaces_one_without_being_asked() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.set_sandboxes(vec![sb("1", "web", State::Running)]); // web selected
+        a.on_key(key(KeyCode::Char('n')), now);
+        a.on_key(key(KeyCode::Right), now); // github: already stored for web
+        a.on_key(key(KeyCode::Tab), now);
+        a.on_key(key(KeyCode::Tab), now);
+        type_str(&mut a, "dummy", now);
+        assert!(matches!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::SetSecret { ref service, ref sandbox, replace: false, .. }
+                if service == "github" && sandbox == "1"
+        ));
+
+        // Opened to replace, then moved to another scope: that one is new.
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Up), now); // scope field
+        a.on_key(key(KeyCode::Right), now); // all sandboxes
+        a.on_key(key(KeyCode::Tab), now);
+        type_str(&mut a, "dummy", now);
+        assert!(matches!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::SetSecret { ref sandbox, replace: false, .. } if sandbox.is_empty()
+        ));
+    }
+
+    #[test]
+    fn the_secret_selection_stays_put_when_the_list_changes() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Down), now); // web / github
+        let mut r = ListSecretsResponse {
+            secrets: a.secrets.clone(),
+            services: a.services.clone(),
+        };
+        // A global secret sorts first.
+        r.secrets.push(StoredSecret {
+            service: "anthropic".into(),
+            ..Default::default()
+        });
+        a.set_secrets(r);
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::RemoveSecret {
+                service: "github".into(),
+                sandbox: "1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn the_workspace_goes_to_sbx_run_exactly_as_typed() {
+        let now = Instant::now();
+        let mut a = App::new("/tmp/project ".into());
+        a.on_key(key(KeyCode::Char('c')), now);
+        a.on_key(key(KeyCode::Tab), now);
+        a.on_key(key(KeyCode::Tab), now); // name
+        type_str(&mut a, " web", now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::Create(
+                ["run", "claude", "/tmp/project ", "--name", " web"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        let mut blank = App::new("   ".into());
+        blank.on_key(key(KeyCode::Char('c')), now);
+        assert_eq!(blank.on_key(key(KeyCode::Enter), now), Action::None);
     }
 
     #[test]

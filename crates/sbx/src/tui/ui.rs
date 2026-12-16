@@ -87,6 +87,23 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
         ),
         Modal::Create(form) => create(f, area, form),
         Modal::Secret(form) => secret_form(f, area, form),
+        Modal::ConfirmRule {
+            allow,
+            resource,
+            seen_from,
+        } => confirm(
+            f,
+            area,
+            if *allow {
+                "Global allow rule"
+            } else {
+                "Global deny rule"
+            },
+            &format!(
+                "Save a global {} rule for exactly {resource}? It applies to every sandbox (seen from {seen_from}); a sandbox's own rules can still override it.  y / n",
+                if *allow { "allow" } else { "deny" }
+            ),
+        ),
         Modal::ConfirmRemoveSecret { service, label, .. } => confirm(
             f,
             area,
@@ -330,7 +347,7 @@ fn network(f: &mut Frame, app: &App, area: Rect) {
             .borders(Borders::TOP)
             .border_style(Style::new().fg(DARK_GREY)),
     );
-    let mut state = TableState::new().with_selected(Some(app.log_selected));
+    let mut state = TableState::new().with_selected(app.log_selected());
     f.render_stateful_widget(table, area, &mut state);
 }
 
@@ -389,7 +406,7 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
             .borders(Borders::TOP)
             .border_style(Style::new().fg(DARK_GREY)),
     );
-    let mut state = TableState::new().with_selected(Some(app.secret_selected));
+    let mut state = TableState::new().with_selected(app.secret_selected());
     f.render_stateful_widget(table, area, &mut state);
 }
 
@@ -537,7 +554,7 @@ fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str) -> Rec
 }
 
 fn confirm(f: &mut Frame, area: Rect, title: &str, text: &str) {
-    let inner = popup(f, area, 56, 7, title);
+    let inner = popup(f, area, 60, 8, title);
     f.render_widget(
         Paragraph::new(text.to_owned()).wrap(Wrap { trim: true }),
         inner,
@@ -810,7 +827,7 @@ mod tests {
     fn network_panel_lists_blocked_hosts() {
         let mut app = App::new("/".into());
         app.panel = Panel::Network;
-        app.push_log(LogEntry {
+        app.merge_log(LogEntry {
             sandbox_name: "app-claude".into(),
             host: "evil.test".into(),
             port: 443,
@@ -859,6 +876,7 @@ mod tests {
             scope: 0,
             value: Default::default(),
             field: super::super::app::SecretField::Value,
+            editing: None,
         });
         for c in "ghp_TOPSECRET".chars() {
             app.on_key(

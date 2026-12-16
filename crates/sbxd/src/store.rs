@@ -102,7 +102,12 @@ impl Store {
     /// Resolves an exact id, an exact name, or a unique id prefix.
     pub fn resolve(&self, query: &str) -> Result<Record, StoreError> {
         let records = self.lock();
-        if let Some(r) = records.iter().find(|r| r.id == query || r.name == query) {
+        // An exact id first, then an exact name: a sandbox may be named like
+        // another's id, and the id must still mean that other sandbox.
+        if let Some(r) = records.iter().find(|r| r.id == query) {
+            return Ok(r.clone());
+        }
+        if let Some(r) = records.iter().find(|r| r.name == query) {
             return Ok(r.clone());
         }
         if query.len() >= MIN_PREFIX {
@@ -211,6 +216,19 @@ mod tests {
         assert_eq!(s2.list(), vec![rec("abcdef123456", "proj-base")]);
         s2.remove("abcdef123456").unwrap();
         assert!(Store::load(&path).unwrap().list().is_empty());
+    }
+
+    #[test]
+    fn an_id_beats_a_sandbox_named_like_it() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::load(&t.path().join("s.json")).unwrap();
+        // A sandbox named "ffffffffffff" sorts before "zz-target", whose id that is.
+        s.insert(rec("ffffffffffff", "zz-target")).unwrap();
+        s.insert(rec("aaaaaaaaaaaa", "ffffffffffff")).unwrap();
+        assert_eq!(s.resolve("ffffffffffff").unwrap().name, "zz-target");
+        // Its own name still works when no id equals it.
+        assert_eq!(s.resolve("zz-target").unwrap().id, "ffffffffffff");
+        assert_eq!(s.resolve("aaaaaaaaaaaa").unwrap().name, "ffffffffffff");
     }
 
     #[test]

@@ -39,6 +39,9 @@ enum Msg {
     Snapshot(Vec<Sandbox>, Vec<(String, GuestStats)>),
     Secrets(ListSecretsResponse),
     Offline(String),
+    /// The aggregated log, on (re)connecting.
+    LogSnapshot(Vec<LogEntry>),
+    /// One live event.
     Log(LogEntry),
     Done {
         id: Option<String>,
@@ -59,8 +62,11 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
     let poller = tokio::spawn(poll(client.clone(), tx.clone(), refresh.clone()));
     let follower = tokio::spawn(follow(client.clone(), tx.clone()));
 
+    // The create form's default workspace, only if it can be written down
+    // exactly: a lossy conversion could name a different directory.
     let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_default();
     let mut app = App::new(cwd);
     let mut terminal = ratatui::try_init().context("cannot take over the terminal")?;
@@ -137,7 +143,8 @@ async fn event_loop(
                 }
                 Msg::Secrets(r) => app.set_secrets(r),
                 Msg::Offline(why) => app.offline = Some(why),
-                Msg::Log(e) => app.push_log(e),
+                Msg::LogSnapshot(entries) => app.replace_log(entries),
+                Msg::Log(e) => app.merge_log(e),
                 Msg::Done { id, result } => {
                     if let Some(id) = id {
                         app.busy.remove(&id);
@@ -285,6 +292,22 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
                     force: replace,
                 })
                 .await;
+            drop(value);
+            if let Err(e) = &r
+                && e.code() == tonic::Code::FailedPrecondition
+                && !replace
+            {
+                let _ = tx
+                    .send(Msg::Done {
+                        id: None,
+                        result: Err(format!(
+                            "A {service} secret is already stored there; nothing changed. \
+                             Select it and press enter to replace it."
+                        )),
+                    })
+                    .await;
+                return;
+            }
             let scope = if sandbox.is_empty() {
                 "all sandboxes".to_owned()
             } else {
@@ -334,6 +357,13 @@ async fn remove(client: &Client, id: &str) -> Result<String, String> {
     })
     .await
     .map_err(|e| e.message().to_owned())?;
+    // Fail closed: the record found must be the one the user confirmed.
+    if s.id != id {
+        return Err(format!(
+            "{} no longer names the sandbox you chose; nothing removed",
+            id
+        ));
+    }
     if s.git_clone {
         let remote = sbx_proto::workspace::remote_name(&s.name);
         if let Err(e) = crate::git::remove_remote(Path::new(&s.workspace), &s.name) {
@@ -360,12 +390,14 @@ async fn add_rule(
             sandbox: String::new(),
         })
         .await?;
-    let verb = if decision == Decision::Allow {
-        "Allowed"
+    // Saved is all this confirms: a sandbox's own rule can still decide
+    // otherwise for that sandbox.
+    let kind = if decision == Decision::Allow {
+        "allow"
     } else {
-        "Blocked"
+        "deny"
     };
-    Ok(format!("{verb} {host} for every sandbox"))
+    Ok(format!("Global {kind} rule saved for {host}"))
 }
 
 /// Posts the sandbox list and their usage every [`REFRESH`], and the
@@ -377,13 +409,6 @@ async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
     let mut tick: u32 = 0;
     let mut woken = true;
     loop {
-        if (woken || tick.is_multiple_of(SECRETS_EVERY))
-            && let Ok(r) = secrets.list(ListSecretsRequest::default()).await
-            && tx.send(Msg::Secrets(r.into_inner())).await.is_err()
-        {
-            return;
-        }
-        tick = tick.wrapping_add(1);
         let msg = match sandboxes.list(ListRequest {}).await {
             Ok(list) => {
                 // An older daemon has no Stats: show no usage, not an error.
@@ -405,6 +430,15 @@ async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
         if tx.send(msg).await.is_err() {
             return;
         }
+        // After the sandboxes, so a sandbox's secret never arrives before
+        // the sandbox it belongs to.
+        if (woken || tick.is_multiple_of(SECRETS_EVERY))
+            && let Ok(r) = secrets.list(ListSecretsRequest::default()).await
+            && tx.send(Msg::Secrets(r.into_inner())).await.is_err()
+        {
+            return;
+        }
+        tick = tick.wrapping_add(1);
         woken = tokio::select! {
             () = tokio::time::sleep(REFRESH) => false,
             () = now.notified() => true,
@@ -423,12 +457,12 @@ async fn follow(client: Client, tx: mpsc::Sender<Msg>) {
                 limit: 200,
             })
             .await
+            && tx
+                .send(Msg::LogSnapshot(log.into_inner().entries))
+                .await
+                .is_err()
         {
-            for e in log.into_inner().entries {
-                if tx.send(Msg::Log(e)).await.is_err() {
-                    return;
-                }
-            }
+            return;
         }
         if let Ok(live) = policies.follow_log(LogRequest::default()).await {
             let mut live = live.into_inner();
