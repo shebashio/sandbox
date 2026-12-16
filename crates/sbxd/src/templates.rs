@@ -8,7 +8,7 @@
 //! host needs no packages. The builder sees the tar read-only and its own root
 //! read-only; its only writable disk is the one being made.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,12 +23,25 @@ use crate::daemon::{Error, Result};
 use crate::guest;
 use crate::paths::Paths;
 
-/// Built-in template names and the images they stand for, pinned by digest.
-/// `base` is built from `templates/base` by `.github/workflows/templates.yml`.
-pub const BUILTIN: &[(&str, &str)] = &[(
-    "base",
-    "ghcr.io/shebashio/sandbox/base@sha256:5e7256083e0b2ddf03e623f822df7fbfb0e8e3f8c745ee531928616913f20c2b",
-)];
+/// The image behind the agent templates, built from `templates/agent`. They
+/// follow its `latest` tag, as Docker Sandboxes' agent templates follow
+/// theirs, so Docker and Node.js fixes reach new sandboxes without an sbx
+/// release. The tag is resolved once per create, that digest's signature is
+/// checked against the built-in trust rule, and it is recorded on the sandbox.
+pub const AGENT_IMAGE: &str = "ghcr.io/shebashio/sandbox/agent:latest";
+
+/// Built-in template names and the images they stand for. Both images are
+/// built by `.github/workflows/templates.yml`; `base` is pinned by digest.
+/// The agent templates are described in [`crate::agents`].
+pub const BUILTIN: &[(&str, &str)] = &[
+    (
+        "base",
+        "ghcr.io/shebashio/sandbox/base@sha256:5e7256083e0b2ddf03e623f822df7fbfb0e8e3f8c745ee531928616913f20c2b",
+    ),
+    ("claude", AGENT_IMAGE),
+    ("codex", AGENT_IMAGE),
+    ("gemini", AGENT_IMAGE),
+];
 
 /// Bumped whenever the disk layout below changes, so old disks are rebuilt.
 const DISK_FORMAT: &str = "ext4-8g-v1";
@@ -93,6 +106,8 @@ pub struct OciTemplates {
     policy: Policy,
     verifier: Verifier,
     allow_unverified: bool,
+    /// Template names set with `sbxd --template NAME=REF`, over the built-ins.
+    aliases: BTreeMap<String, String>,
     /// One build at a time per disk key.
     builds: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -105,13 +120,18 @@ impl fmt::Debug for OciTemplates {
     }
 }
 
-/// The image reference a template name or reference stands for.
-pub fn resolve(template: &str) -> Result<String> {
+/// The image reference a template name or reference stands for: an alias,
+/// else a built-in name, else the reference itself.
+pub fn resolve(template: &str, aliases: &BTreeMap<String, String>) -> Result<String> {
+    if let Some(reference) = aliases.get(template) {
+        return Ok(reference.clone());
+    }
     if let Some((_, reference)) = BUILTIN.iter().find(|(name, _)| *name == template) {
         return Ok((*reference).to_owned());
     }
     if !template.contains('/') {
-        let names: Vec<&str> = BUILTIN.iter().map(|(n, _)| *n).collect();
+        let mut names: Vec<&str> = BUILTIN.iter().map(|(n, _)| *n).collect();
+        names.extend(aliases.keys().map(String::as_str));
         return Err(Error::Invalid(format!(
             "unknown template {template:?}: use one of {} or an image reference such as \
              registry.example/team/image@sha256:…",
@@ -121,6 +141,27 @@ pub fn resolve(template: &str) -> Result<String> {
     sbx_image::parse_reference(template)
         .map(|r| r.whole)
         .map_err(|e| Error::Invalid(e.to_string()))
+}
+
+/// Parses `sbxd --template NAME=REF`: a template name (as `sbx run` takes
+/// it, no `/`) for an image reference. A built-in name may be redirected,
+/// e.g. to a mirror; its trust rule still applies to the new reference.
+pub fn parse_alias(s: &str) -> std::result::Result<(String, String), String> {
+    let (name, reference) = s
+        .split_once('=')
+        .ok_or_else(|| format!("{s:?}: expected NAME=REFERENCE"))?;
+    let valid = name.len() <= 63
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !valid {
+        return Err(format!(
+            "template name {name:?}: use lowercase letters, digits and '-'"
+        ));
+    }
+    let parsed = sbx_image::parse_reference(reference).map_err(|e| e.to_string())?;
+    Ok((name.to_owned(), parsed.whole))
 }
 
 impl OciTemplates {
@@ -142,8 +183,23 @@ impl OciTemplates {
             policy,
             verifier,
             allow_unverified,
+            aliases: BTreeMap::new(),
             builds: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Adds template names (`sbxd --template NAME=REF`).
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: BTreeMap<String, String>) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    /// Reaches these registries over plain HTTP (`sbxd --insecure-registry`).
+    #[must_use]
+    pub fn with_insecure_registries(mut self, registries: Vec<String>) -> Self {
+        self.store = self.store.with_insecure_registries(registries);
+        self
     }
 
     /// Whether images from `repository` may be used at all: a trust rule
@@ -369,11 +425,11 @@ impl OciTemplates {
 #[async_trait::async_trait]
 impl Templates for OciTemplates {
     fn validate(&self, template: &str) -> Result<()> {
-        resolve(template).map(|_| ())
+        resolve(template, &self.aliases).map(|_| ())
     }
 
     async fn disk(&self, template: &str) -> Result<TemplateDisk> {
-        let reference = resolve(template)?;
+        let reference = resolve(template, &self.aliases)?;
         for asset in [self.paths.kernel(), self.paths.builder_disk()] {
             if !asset.is_file() {
                 return Err(Error::Precondition(format!(
@@ -513,7 +569,11 @@ mod tests {
         let policy = sbx_image::Policy::builtin();
         for (name, reference) in BUILTIN {
             let parsed = sbx_image::parse_reference(reference).unwrap();
-            assert!(parsed.digest.is_some(), "{name} is not pinned by digest");
+            // Only the agent image may follow a tag (see AGENT_IMAGE).
+            assert!(
+                parsed.digest.is_some() || *reference == AGENT_IMAGE,
+                "{name} is not pinned by digest"
+            );
             assert!(
                 !policy.rules_for(&parsed.repository).is_empty(),
                 "{name}: no built-in trust rule covers {}",
@@ -524,16 +584,54 @@ mod tests {
 
     #[test]
     fn names_and_references_resolve() {
+        let none = BTreeMap::new();
         assert!(
-            resolve("base")
+            resolve("base", &none)
                 .unwrap()
                 .starts_with("ghcr.io/shebashio/sandbox/base@sha256:")
         );
+        assert_eq!(resolve("claude", &none).unwrap(), AGENT_IMAGE);
         assert_eq!(
-            resolve("ghcr.io/acme/agent:1.2").unwrap(),
+            resolve("ghcr.io/acme/agent:1.2", &none).unwrap(),
             "ghcr.io/acme/agent:1.2"
         );
-        assert!(matches!(resolve("nope"), Err(Error::Invalid(_))));
-        assert!(matches!(resolve("ghcr.io/Bad Ref"), Err(Error::Invalid(_))));
+        assert!(matches!(resolve("nope", &none), Err(Error::Invalid(_))));
+        assert!(matches!(
+            resolve("ghcr.io/Bad Ref", &none),
+            Err(Error::Invalid(_))
+        ));
+        let aliases = BTreeMap::from([
+            ("claude".to_owned(), "localhost:5000/agent:dev".to_owned()),
+            ("mine".to_owned(), "ghcr.io/acme/agent:2".to_owned()),
+        ]);
+        assert_eq!(
+            resolve("claude", &aliases).unwrap(),
+            "localhost:5000/agent:dev"
+        );
+        assert_eq!(resolve("mine", &aliases).unwrap(), "ghcr.io/acme/agent:2");
+        let Err(Error::Invalid(msg)) = resolve("nope", &aliases) else {
+            panic!("expected Invalid")
+        };
+        assert!(msg.contains("mine"), "{msg}");
+    }
+
+    #[test]
+    fn parses_template_aliases() {
+        assert_eq!(
+            parse_alias("claude=localhost:5000/sandbox/agent:dev").unwrap(),
+            (
+                "claude".to_owned(),
+                "localhost:5000/sandbox/agent:dev".to_owned()
+            )
+        );
+        for bad in [
+            "claude",
+            "Claude=ghcr.io/a/b",
+            "a/b=ghcr.io/a/b",
+            "=ghcr.io/a/b",
+            "x=ghcr.io/Bad Ref",
+        ] {
+            assert!(parse_alias(bad).is_err(), "{bad}");
+        }
     }
 }

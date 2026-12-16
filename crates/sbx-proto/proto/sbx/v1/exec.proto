@@ -20,6 +20,10 @@ message ExecStart {
   // User to run as: "agent" or "root". Empty means "agent" on the host API;
   // in the guest, empty means root (sbxd always names the user).
   string user = 7;
+  // Host API only (`sbx run`): when the sandbox's template is an agent
+  // (claude, codex, gemini), start that agent, installing it first if
+  // needed, with argv as its arguments. No effect on other templates.
+  bool agent = 8;
 }
 
 message WindowSize {

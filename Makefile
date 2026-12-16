@@ -7,7 +7,7 @@ BIN := target/$(PROFILE)
 SBX_HOME ?= $(HOME)/Library/Application Support/sbx
 ENTITLEMENTS := crates/sbxd/sbxd.entitlements
 
-.PHONY: help build sbx sbxd guest guest-install test lint deny smoke fuzz clean-guest template-lock template-scan
+.PHONY: help build sbx sbxd guest guest-install test lint deny smoke smoke-agent fuzz clean-guest template-lock template-scan
 
 help: ## Show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -46,6 +46,9 @@ deny: ## Licences, advisories, sources
 
 smoke: build ## Boot a real VM and run commands in it (needs `make guest`)
 	scripts/vm-smoke.sh
+
+smoke-agent: build ## Boot the agent template: Docker in the VM, `sbx run claude` (needs `make guest`, docker)
+	scripts/agent-smoke.sh
 
 FUZZ_TIME ?= 60
 FUZZ_TOOLCHAIN ?= nightly

@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use oci_client::client::ClientConfig;
+use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::manifest::{
     IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE, IMAGE_DOCKER_LAYER_TAR_MEDIA_TYPE,
     IMAGE_LAYER_GZIP_MEDIA_TYPE, IMAGE_LAYER_MEDIA_TYPE, ImageIndexEntry, OciDescriptor,
@@ -139,6 +139,8 @@ pub struct Image {
 pub struct Store {
     root: PathBuf,
     arch: &'static str,
+    /// Registries reached over plain HTTP (`host:port`, as in a reference).
+    insecure: Vec<String>,
 }
 
 impl Store {
@@ -147,6 +149,27 @@ impl Store {
         Self {
             root: root.into(),
             arch: oci_arch(),
+            insecure: Vec::new(),
+        }
+    }
+
+    /// Talks plain HTTP to these registries (`host:port`), as Docker's
+    /// `insecure-registries` does: for a local registry in development.
+    /// Signatures are still checked wherever a trust rule applies.
+    #[must_use]
+    pub fn with_insecure_registries(mut self, registries: Vec<String>) -> Self {
+        self.insecure = registries;
+        self
+    }
+
+    fn client_config(&self) -> ClientConfig {
+        ClientConfig {
+            protocol: if self.insecure.is_empty() {
+                ClientProtocol::Https
+            } else {
+                ClientProtocol::HttpsExcept(self.insecure.clone())
+            },
+            ..ClientConfig::default()
         }
     }
 
@@ -175,7 +198,7 @@ impl Store {
             sha256_hex(d)?;
             return Ok(d.to_owned());
         }
-        let digest = Client::new(ClientConfig::default())
+        let digest = Client::new(self.client_config())
             .fetch_manifest_digest(&parsed, &RegistryAuth::Anonymous)
             .await
             .map_err(|e| Error::Registry(e.to_string()))?;
@@ -195,7 +218,7 @@ impl Store {
         let arch = self.arch;
         let client = Client::new(ClientConfig {
             platform_resolver: Some(Box::new(move |m: &[ImageIndexEntry]| resolve(m, arch))),
-            ..ClientConfig::default()
+            ..self.client_config()
         });
 
         let (manifest, manifest_digest, index_digest) = client

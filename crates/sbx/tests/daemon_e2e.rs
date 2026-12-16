@@ -22,7 +22,7 @@ struct OneDisk(std::path::PathBuf);
 #[async_trait::async_trait]
 impl sbxd::templates::Templates for OneDisk {
     fn validate(&self, template: &str) -> sbxd::daemon::Result<()> {
-        if template == "base" {
+        if template == "base" || template == "claude" {
             Ok(())
         } else {
             Err(sbxd::daemon::Error::Invalid(format!(
@@ -1344,4 +1344,63 @@ async fn secrets_stay_on_the_host() {
     assert_eq!(err.message(), "no anthropic secret is stored globally");
 
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_starts_the_agent_of_an_agent_template_only() {
+    let mut h = harness().await;
+    let base = h.create_req();
+    let claude = CreateRequest {
+        template: "claude".into(),
+        ..h.create_req()
+    };
+    let c = &mut h.client.sandboxes;
+    let b = c.create(base).await.unwrap().into_inner();
+    let a = c.create(claude).await.unwrap().into_inner();
+    assert_eq!(a.template, "claude");
+    for id in [&a.id, &b.id] {
+        c.start(StartRequest {
+            sandbox: id.clone(),
+        })
+        .await
+        .unwrap();
+    }
+
+    // `sbx run claude . -- --continue`: the launcher, then the agent's own
+    // flags, then the user's.
+    let (out, code) = exec_once(
+        c,
+        ExecStart {
+            sandbox: a.id.clone(),
+            argv: vec!["--continue".into()],
+            agent: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+    assert!(out.contains("/bin/sh -c "), "{out}");
+    assert!(
+        out.trim_end().ends_with(
+            "sbx-agent @anthropic-ai/claude-code claude Claude Code --dangerously-skip-permissions --continue"
+        ),
+        "{out}"
+    );
+
+    // `sbx exec` on the same sandbox, and `sbx run` on base, run argv as is.
+    for (id, agent) in [(&a.id, false), (&b.id, true)] {
+        let (out, _) = exec_once(
+            c,
+            ExecStart {
+                sandbox: id.clone(),
+                argv: vec!["pwd".into()],
+                agent,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.ends_with("]: pwd\n"), "{out}");
+    }
 }

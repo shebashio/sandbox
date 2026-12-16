@@ -1,6 +1,6 @@
 name: templates
 
-# Builds the sandbox templates in templates/<name>/ with apko from the
+# Builds the sandbox templates in templates/<name>/ (base, agent) with apko from the
 # committed lockfile and scans them with Trivy. On main, publishes each to
 # ghcr.io/shebashio/sandbox/<name>, signs it with cosign (keyless), attests
 # provenance and per-arch SBOMs with actions/attest, verifies all three, and
@@ -38,14 +38,18 @@ concurrency:
   group: templates-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  TEMPLATE: base
-  IMAGE: ghcr.io/shebashio/sandbox/base
-
+# One job per template. apko builds are reproducible from the lockfile, so
+# republishing an unchanged template pushes the same digest again.
 jobs:
   scan:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        template: [base, agent]
+    env:
+      TEMPLATE: ${{ matrix.template }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/template.sh scan "$TEMPLATE"
@@ -53,6 +57,13 @@ jobs:
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        template: [base, agent]
+    env:
+      TEMPLATE: ${{ matrix.template }}
+      IMAGE: ghcr.io/shebashio/sandbox/${{ matrix.template }}
     permissions:
       contents: read
       packages: write

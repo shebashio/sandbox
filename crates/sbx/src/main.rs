@@ -30,8 +30,9 @@ struct Cli {
 enum Cmd {
     /// Create or resume the sandbox for a folder and attach to it.
     Run {
-        /// Template: a built-in name (`base`) or an OCI image reference,
-        /// ideally pinned by digest (`registry/repo@sha256:…`).
+        /// Template: a built-in name (`base`, or an agent: `claude`,
+        /// `codex`, `gemini`) or an OCI image reference, ideally pinned by
+        /// digest (`registry/repo@sha256:…`).
         #[arg(default_value = "base")]
         template: String,
         /// Workspaces: the first is the primary (default: the current
@@ -61,7 +62,8 @@ enum Cmd {
         /// Working directory in the sandbox (default: the primary workspace).
         #[arg(short = 'w', long)]
         workdir: Option<String>,
-        /// Command to run instead of a login shell.
+        /// Command to run instead of a login shell; for an agent template,
+        /// arguments for the agent (`sbx run claude . -- --continue`).
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -139,6 +141,7 @@ impl SessionArgs {
             tty,
             user: self.user.unwrap_or_default(),
             cwd: self.workdir.unwrap_or_default(),
+            agent: false,
         }
     }
 }
@@ -274,6 +277,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 tty: auto_tty(),
                 user: String::new(),
                 cwd: workdir.unwrap_or_default(),
+                agent: true,
             };
             Ok(exec::run(&mut c.sandboxes, &s.id, session).await?.code)
         }

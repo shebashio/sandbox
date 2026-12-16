@@ -187,9 +187,23 @@ only other end is our gateway (§7).
     boundary. A non-root agent user arrives with workspace uid mapping (M3).
   - Provenance is SLSA Build Level 2; the build is not in an isolated
     reusable workflow (`sec-provenance` §3).
-- Agent CLIs are **installed at template build time from their official
-  sources**, never redistributed from a private copy; users bring their own
-  agent licence / API key.
+- Agent CLIs come **from their official sources**, never redistributed
+  from a private copy; users bring their own agent licence / API key.
+  *As built (M6):* one `agent` image (`templates/agent`: base plus Docker 29,
+  containerd, Node.js 26, Python 3.13, gh, ripgrep) behind the built-in
+  `claude`, `codex` and `gemini` templates (`crates/sbxd/src/agents.rs`).
+  apko cannot run `npm install`, and baking a vendor CLI into our published
+  image would redistribute it, so the CLI is installed **on first run**
+  instead of at build time: `sbx run <agent>` asks sbxd to start the agent,
+  and sbxd runs a small launcher that `npm install --prefix ~/.local`s the
+  vendor package (allowing only that package's install script) if the
+  command is missing, then execs it with the agent's own approval prompts
+  off and the user's arguments after `--`. `~/.local` is on the state disk.
+  The agent templates follow `ghcr.io/shebashio/sandbox/agent:latest`
+  (resolved and signature-checked per create, digest recorded), as Docker
+  Sandboxes' agent templates follow their tags; `base` stays pinned.
+  `sbxd --template NAME=REF` adds or redirects names (mirrors, local
+  builds) and `--insecure-registry HOST:PORT` allows a plain-HTTP registry.
 
 ## 6. Workspace
 
@@ -429,8 +443,24 @@ only inside its own VM); HTTP/2 to intercepted hosts is negotiated down.
 ## 9. Private Docker engine
 
 `dockerd` (Moby, Apache-2.0) runs inside the guest, supervised by `sbx-init`,
-storage on the state disk. The agent gets `DOCKER_HOST` pointing at it. Registry
-pulls go through the same egress policy. No host Docker socket is ever exposed.
+storage on the state disk. Registry pulls go through the same egress policy.
+No host Docker socket is ever exposed.
+
+*As built (M6):* in any template that has `/usr/bin/dockerd`, sbx-init starts
+it once per boot after the workspaces are prepared (the agent's group exists
+then), with `--group=<agent gid>` (std's `Command::uid` drops supplementary
+groups, so the socket goes to the agent's primary group rather than a
+`docker` group), `--ip6tables=false` (no IPv6 in the guest) and
+`--shutdown-timeout=5`; restarts it with backoff (1 s doubling to 30 s,
+reset after a minute up); and on `sbx stop` sends it SIGTERM and waits up to
+7 s before powering off (the host waits 10 s). The socket is the default
+`/var/run/docker.sock`, so no `DOCKER_HOST` is needed. Docker 29 uses the
+containerd image store (`overlayfs` snapshotter) on the ext4 state disk.
+The guest kernel gained namespaces, cgroup v2 controllers with cgroup BPF
+(runc's device filter), overlayfs, veth, bridge and netfilter (legacy
+xtables, which Wolfi's `iptables` drives, plus nf_tables). Container traffic
+is NATed to the guest's address and leaves through the sbxd gateway, so
+container DNS and connections obey the sandbox's policy.
 
 ## 10. CLI
 

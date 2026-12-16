@@ -104,6 +104,7 @@ pub async fn run(args: &[String]) -> Result<i32> {
         tty: false,
         user: String::new(),
         cwd: String::new(),
+        agent: false,
     };
     Ok(exec::run(&mut c.sandboxes, &s.id, session).await?.code)
 }

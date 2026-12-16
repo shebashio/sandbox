@@ -258,6 +258,14 @@ impl Sandboxes for Api {
         if start.cwd.is_empty() {
             start.cwd = rec.workspace.to_string_lossy().into_owned();
         }
+        // `sbx run` on an agent template starts the agent; argv are its
+        // arguments. The guest never sees the flag.
+        if std::mem::take(&mut start.agent)
+            && let Some(agent) = crate::agents::find(&rec.template)
+        {
+            start.argv = crate::agents::argv(agent, &start.argv);
+            info!(event = "sandbox.agent", sandbox = %rec.id, agent = agent.name);
+        }
         // The sandbox CA and secret placeholders, unless the caller set
         // the variable itself.
         for (k, v) in self.d.sandbox_env(&rec.id).await {

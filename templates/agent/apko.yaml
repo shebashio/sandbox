@@ -1,0 +1,63 @@
+# The `agent` sandbox template, behind the built-in `claude`, `codex` and
+# `gemini` templates: base plus a private Docker engine (sbx-init starts
+# dockerd at boot) and the runtimes agent CLIs need. The agent CLIs are not in
+# the image: sbxd installs each from its vendor's npm package into the
+# sandbox's home on first run, so nothing proprietary is redistributed here.
+#
+# A VM root filesystem, not a container image; see templates/base/apko.yaml.
+# Package versions are pinned in apko.lock.json (`make template-lock TEMPLATE=agent`).
+contents:
+  keyring:
+    - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  repositories:
+    - https://packages.wolfi.dev/os
+  packages:
+    - wolfi-baselayout
+    - busybox
+    - bash
+    - ca-certificates-bundle
+    - coreutils
+    - curl
+    - diffutils
+    - findutils
+    - gawk
+    - gh
+    - git
+    - grep
+    - jq
+    - less
+    - make
+    - nano
+    - openssh-client
+    - procps
+    - ripgrep
+    - sed
+    - sudo
+    - unzip
+    # Docker engine, CLI, buildx and compose.
+    - docker-29
+    - containerd-2
+    # Runtimes for agent CLIs and the code they write.
+    - nodejs-26
+    - npm
+    - python-3.13
+    - py3.13-pip
+
+accounts:
+  run-as: "0"
+
+environment:
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  LANG: C.UTF-8
+
+cmd: /bin/bash -l
+
+archs:
+  - aarch64
+  - x86_64
+
+annotations:
+  org.opencontainers.image.title: sandbox-agent
+  org.opencontainers.image.description: SHE BASH Sandbox agent template (Docker, Node.js, Python)
+  org.opencontainers.image.source: https://github.com/shebashio/sandbox
+  org.opencontainers.image.vendor: SHE BASH

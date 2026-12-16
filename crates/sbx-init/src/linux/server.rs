@@ -21,7 +21,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::info;
 
 use super::process::{self, Control, Spec};
-use super::{system, workspace};
+use super::{docker, system, workspace};
 
 fn only_host(req: Request<()>) -> Result<Request<()>, Status> {
     let cid = req
@@ -145,11 +145,14 @@ impl Guest for GuestSvc {
         req: Request<PrepareWorkspacesRequest>,
     ) -> Result<Response<PrepareWorkspacesResponse>, Status> {
         let req = req.into_inner();
+        let gid = req.gid;
         // Mounting and rewriting /etc are blocking filesystem work.
         tokio::task::spawn_blocking(move || workspace::prepare(&req))
             .await
             .map_err(|e| Status::internal(format!("prepare task failed: {e}")))?
             .map_err(Status::failed_precondition)?;
+        // The engine's socket is for the agent's group, which exists now.
+        docker::start(gid);
         Ok(Response::new(PrepareWorkspacesResponse {}))
     }
 
@@ -161,6 +164,7 @@ impl Guest for GuestSvc {
         tokio::spawn(async {
             // Reply first, then give every process a chance to exit cleanly.
             tokio::time::sleep(Duration::from_millis(100)).await;
+            docker::stop().await;
             // kill(-1) reaches every process but init; only safe as PID 1.
             if std::process::id() == 1 {
                 let _ = kill(Pid::from_raw(-1), Signal::SIGTERM);

@@ -40,6 +40,15 @@ struct Args {
     /// verified.
     #[arg(long, env = "SBX_ALLOW_UNVERIFIED_TEMPLATES")]
     allow_unverified_templates: bool,
+    /// Add or redirect a template name: `NAME=REFERENCE` (repeatable), e.g.
+    /// `claude=registry.example/mirror/agent:latest`. The reference is
+    /// verified like any other.
+    #[arg(long = "template", value_name = "NAME=REF", value_parser = sbxd::templates::parse_alias)]
+    templates: Vec<(String, String)>,
+    /// Pull from this registry (`host:port`) over plain HTTP, e.g. a local
+    /// registry in development (repeatable).
+    #[arg(long = "insecure-registry", value_name = "HOST:PORT")]
+    insecure_registries: Vec<String>,
 }
 
 fn make_driver(name: &str) -> Result<Arc<dyn Driver>> {
@@ -97,12 +106,19 @@ async fn main() -> Result<()> {
             "templates without a trust rule will be used unverified"
         );
     }
-    let templates = Arc::new(sbxd::templates::OciTemplates::new(
-        paths.clone(),
-        driver.clone(),
-        policy,
-        args.allow_unverified_templates,
-    ));
+    for registry in &args.insecure_registries {
+        tracing::warn!(event = "daemon.insecure_registry", registry = %registry, "pulling over plain HTTP");
+    }
+    let templates = Arc::new(
+        sbxd::templates::OciTemplates::new(
+            paths.clone(),
+            driver.clone(),
+            policy,
+            args.allow_unverified_templates,
+        )
+        .with_aliases(args.templates.into_iter().collect())
+        .with_insecure_registries(args.insecure_registries),
+    );
     let daemon = Arc::new(Daemon::new(paths.clone(), driver, templates)?);
     daemon.restore().await?;
 

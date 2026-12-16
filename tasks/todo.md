@@ -115,8 +115,10 @@ Later (not M4): approval requests for blocked hosts (Docker's balanced/deny-all 
 Later (not M5): custom services, response scanning for echoed values, HTTP/2 to intercepted hosts, Secrets Manager / Vault for hosted.
 
 ## M6 — Private Docker + agent templates · LAB-9
-- [ ] dockerd in guest supervised by `sbx-init`
-- [ ] `claude`, `codex`, `gemini` templates; `sbx run claude .` end-to-end
+- [x] dockerd in guest supervised by `sbx-init` (container kernel config; socket for the agent's group; clean stop; restart with backoff)
+- [x] `claude`, `codex`, `gemini` templates; `sbx run claude .` end-to-end (`templates/agent` image, CLIs installed from the vendor's npm package on first run; `make smoke-agent` on Apple Silicon)
+
+Later (not M6): pin the agent image by digest if we stop following `latest`; `copilot` and `polyglot` templates; `sbx template ls|pull|build`.
 
 ## M7 — Ship macOS v1 · LAB-10
 - [ ] VM state save/restore for fast resume; `stop/start`

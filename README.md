@@ -6,15 +6,15 @@ disk, no path back to the host. CLI `sbx`, daemon `sbxd`. Rust throughout.
 Design: [docs/design.md](docs/design.md) · Plan: [tasks/todo.md](tasks/todo.md) ·
 Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 
-> Status: **M0–M3 done, M4 in progress** — daemon, API, CLI, fake driver, a
+> Status: **M0–M6 done, M7 in progress** — daemon, API, CLI, fake driver, a
 > real Virtualization.framework microVM on Apple Silicon with exec/shell over
 > vsock, templates pulled from OCI registries and turned into disks in a
 > builder VM after their cosign signature is verified, a per-sandbox state
 > disk, workspaces shared live at their host paths (or cloned with `--clone`)
-> with commands running as an unprivileged `agent` user, and a guest network
-> that is only a userspace gateway enforcing the egress policy (presets and
-> allow/deny rules). No connection log, published ports or credentials yet
-> (M4 slices 3–4, M5).
+> with commands running as an unprivileged `agent` user, a guest network that
+> is only a userspace gateway enforcing the egress policy, published ports,
+> credentials that stay on the host, and agent templates (`claude`, `codex`,
+> `gemini`) with a private Docker engine in the VM.
 
 ## Layout
 
@@ -71,6 +71,54 @@ flowchart TD
   E --> F[mkfs.ext4, extract tar, e2fsck]
   F --> G[templates/&lt;key&gt;.img, key = image digest + sbx-init digest + disk format]
 ```
+
+### Agent templates
+
+`claude`, `codex` and `gemini` are the `agent` image (built from
+`templates/agent`: Wolfi with Docker 29, Node.js 26, Python 3.13, git, gh,
+ripgrep) plus the vendor's CLI, as in Docker Sandboxes:
+
+```bash
+target/debug/sbx secret set anthropic       # once; the key stays on the host
+target/debug/sbx run claude .               # Claude Code, approval prompts off
+target/debug/sbx run claude . -- --continue # arguments after -- go to the agent
+target/debug/sbx run codex ~/src/api        # Codex CLI (secret: openai)
+target/debug/sbx run gemini .               # Gemini CLI (secret: google)
+```
+
+The CLIs are not in the image. The first `sbx run` in a sandbox installs the
+vendor's npm package (`@anthropic-ai/claude-code`, `@openai/codex`,
+`@google/gemini-cli`) into `~/.local` on the state disk, so it is there after
+`sbx stop`/`start` and can update itself; we redistribute nothing proprietary.
+They run with their own approval prompts off
+(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`,
+`--yolo`): the microVM, the egress policy and host-side credentials are the
+boundary. `sbx exec` and `sbx shell` on the same sandbox run commands as
+usual. The agent templates follow the image's `latest` tag (signature-checked,
+digest recorded on the sandbox); `base` is pinned by digest.
+
+**Docker in the sandbox.** sbx-init starts `dockerd` at boot in templates
+that have it, restarts it if it dies, and stops it cleanly (containers get
+5 s) before the VM powers off. Its socket is `/var/run/docker.sock`, owned by
+the agent's group, so `docker`, `docker compose` and `docker buildx` work
+without sudo; images and volumes live in `/var/lib/docker` on the state disk.
+Containers' traffic leaves through the sandbox's gateway like everything
+else, so the egress policy applies to them and to image pulls (the balanced
+preset allows Docker Hub, ghcr.io, cgr.dev, quay.io and public.ecr.aws). The
+host's Docker is never reachable. Engine log: `sbx exec -u root <sbx> -- cat
+/var/log/dockerd.log`.
+
+To try an unpublished build of a template, serve it from a local registry
+and point a name at it (`scripts/agent-smoke.sh` does exactly this):
+
+```bash
+sbxd --allow-unverified-templates --insecure-registry localhost:5000 \
+     --template claude=localhost:5000/sandbox/agent:dev
+```
+
+`--template NAME=REF` also redirects a built-in name to a mirror (its trust
+rule still applies); `--insecure-registry` uses plain HTTP for that
+registry only.
 
 ### Trust policy
 
@@ -320,6 +368,7 @@ make test    # unit + integration tests (fake driver, real unix socket)
 make lint    # fmt + clippy for host crates and the Linux guest target
 make deny    # licence policy (no copyleft), advisories, sources
 make smoke   # boots real VMs: template build + cache, state disk persistence, exec, exit codes, no NIC, stop/start/rm
+make smoke-agent  # the agent image from its lockfile via a local registry: sbx run claude/codex/gemini, Docker in the VM
 make fuzz    # coverage-guided fuzzing, FUZZ_TIME=60 seconds per target
 ```
 
@@ -377,6 +426,11 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
   (virtio-fs on VZ has no id mapping) and passwordless sudo, as in Docker
   Sandboxes: the VM is the boundary, not the guest user. Only `agent` and
   `root` are accepted for `-u`.
+- **Agents and Docker**: agent CLIs run with their own approval prompts off,
+  and the agent can use the in-VM Docker engine (root in the guest, as sudo
+  already is). Neither widens the boundary: containers share the VM's
+  kernel, network gateway and policy, and the host Docker socket is never
+  shared. The launcher lets npm run only the vendor package's install script.
 - **Templates**: signature-verified with the Sigstore public-good trust root
   (fetched over TUF) against the trust policy, over the exact digest that is
   then pulled. Blobs are stored only under their verified sha256 (a registry
@@ -403,6 +457,8 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 | `cannot pull …` | network or registry; private registries are not supported yet (anonymous pulls only) |
 | Agent gets 401 from its API in a sandbox | `sbx secret ls` (scope), `sbx policy log` (`secrets` column), sbxd log `gateway.secret` events |
 | TLS errors to an AI API in the sandbox | the tool must trust `/etc/sbx/ca.pem` (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` are set); sbxd log `gateway.intercept` |
+| `docker: Cannot connect to the Docker daemon` | engine still starting (a few seconds after boot) or crashing: `/var/log/dockerd.log` in the sandbox (as root) |
+| `sbx run claude` stops at `installing … failed` | `sbx policy log` (registry.npmjs.org must be allowed); the npm output is printed above the error |
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
 | `sbxd is already running` | another daemon owns the socket; stop it or use `--home` |
 | Sandbox stuck after a crash | `sbx stop --force <name>`, then `sbx start` |
