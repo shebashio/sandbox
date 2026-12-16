@@ -161,11 +161,20 @@ jobs:
         run: |
           shopt -s nullglob
           shasum -a 256 -c SHA256SUMS
-          for f in *.tar.gz *.pkg sbx.rb; do
+          # gh prints nothing when stdout is not a terminal: keep the JSON
+          # result, one line per file, as the release's verify.out.
+          for f in *.tar.gz *.pkg sbx.rb SHA256SUMS; do
             gh attestation verify "${f}" --repo "${GITHUB_REPOSITORY}" \
               --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --format json \
+              | jq -c --arg f "${f}" '.[0].verificationResult | {file: $f,
+                  predicateType: .statement.predicateType,
+                  signer: .signature.certificate.buildSignerURI,
+                  ref: .signature.certificate.sourceRepositoryRef,
+                  commit: .signature.certificate.sourceRepositoryDigest}' \
               | tee -a ../verify.out
           done
+          [[ -s ../verify.out ]] || { echo "no verification results" >&2; exit 1; }
       - name: Draft release
         run: |
           shopt -s nullglob
