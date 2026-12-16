@@ -44,7 +44,7 @@ echo "    ${out} (in $(( $(date +%s) - start ))s)"
 name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
 
 echo "==> template"
-disks=("${SBX_HOME}"/templates/*.img)
+disks=("${SBX_HOME}"/templates/[0-9a-f]*.img)
 [[ ${#disks[@]} == 1 && -f "${disks[0]}" ]] || fail "want one template disk, got: ${disks[*]}"
 [[ -z "$(ls -A "${SBX_HOME}/templates/builds")" ]] || fail "builder left files behind"
 [[ "$(sbx exec -T "${name}" -- sh -c '. /etc/os-release && echo $ID' < /dev/null)" == "wolfi" ]] || fail "root is not the wolfi image"
@@ -54,7 +54,7 @@ sbx run base "${work2}" -- true < /dev/null || fail "second run"
 took=$(( $(date +%s) - start ))
 echo "    second sandbox from the cached disk in ${took}s"
 (( took < 10 )) || fail "second sandbox took ${took}s; template cache not used?"
-disks=("${SBX_HOME}"/templates/*.img)
+disks=("${SBX_HOME}"/templates/[0-9a-f]*.img)
 [[ ${#disks[@]} == 1 ]] || fail "template disk was rebuilt"
 second="$(sbx ls | awk -v n="${name}" 'NR>1 && $1 != n {print $1; exit}')"
 sbx rm --force "${second}" >/dev/null || fail "rm second"
@@ -70,9 +70,18 @@ skew=$(( $(sbx exec -T "${name}" -- date +%s < /dev/null) - $(date +%s) ))
 nics="$(sbx exec -T "${name}" -- sh -c 'ls /sys/class/net | grep -vx lo || true' < /dev/null)"
 [[ -z "${nics}" ]] || fail "guest has network interfaces: ${nics}"
 
+echo "==> state disk"
+[[ -f "$(echo "${SBX_HOME}"/templates/state-*.img)" ]] || fail "no cached empty state disk"
+mounts="$(sbx exec -T "${name}" -- cat /proc/mounts < /dev/null)"
+grep -q "^/dev/vdb /.sbx/state ext4" <<<"${mounts}" || fail "state disk not mounted: ${mounts}"
+grep -q " /root ext4" <<<"${mounts}" || fail "/root not on the state disk"
+grep -q " /var/lib/docker ext4" <<<"${mounts}" || fail "/var/lib/docker not on the state disk"
+sbx exec -T "${name}" -- sh -c 'echo kept > /root/marker && echo kept > /var/lib/docker/marker' < /dev/null || fail "write state"
+
 echo "==> stop / start / rm"
 sbx stop "${name}" | grep -q stopped || fail "stop"
 sbx start "${name}" >/dev/null || fail "restart"
+[[ "$(sbx exec -T "${name}" -- cat /root/marker /var/lib/docker/marker < /dev/null)" == $'kept\nkept' ]] || fail "state did not survive stop/start"
 sbx rm --force "${name}" >/dev/null || fail "rm"
 [[ "$(sbx ls | wc -l | tr -d ' ')" == 1 ]] || fail "sandbox still listed"
 

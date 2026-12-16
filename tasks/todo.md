@@ -38,7 +38,7 @@ Slice 2 — convert in a builder VM and boot from it
 - [x] Smoke test boots `base` from the converted wolfi-base disk
 
 Slice 3 — state disk
-- [ ] Per-sandbox state disk cloned from a cached empty ext4; `sbx-init` mounts it for `/root` and `/var/lib/docker`
+- [x] Per-sandbox state disk (64 GiB sparse) cloned from a cached empty ext4; `sbx-init` mounts it for `/root` (seeded from the image) and `/var/lib/docker`; boot stops if it cannot mount
 
 Slice 4 — verify and publish
 - [ ] Cosign (keyless) verification of templates before conversion

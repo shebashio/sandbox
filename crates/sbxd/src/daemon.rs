@@ -23,6 +23,10 @@ const MAX_CPUS: u32 = 64;
 const MIN_MEMORY_MIB: u64 = 256;
 const MAX_MEMORY_MIB: u64 = 64 * 1024;
 
+/// Per-sandbox disk files, inside the sandbox's directory.
+const ROOT_DISK: &str = "root.img";
+const STATE_DISK: &str = "state.img";
+
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -225,13 +229,21 @@ impl Daemon {
 
     fn vm_spec(&self, rec: &Record) -> VmSpec {
         let dir = self.paths.sandbox_dir(&rec.id);
+        let mut cmdline = cmdline(&rec.id, &rec.name, true);
+        let mut disks = vec![Disk::read_write(dir.join(ROOT_DISK))];
+        // Sandboxes made before state disks existed have none.
+        let state = dir.join(STATE_DISK);
+        if state.is_file() {
+            disks.push(Disk::read_write(state));
+            cmdline.push_str(" sbx.state=/dev/vdb");
+        }
         VmSpec {
             id: rec.id.clone(),
             cpus: rec.cpus,
             memory_mib: rec.memory_mib,
             kernel: self.paths.kernel(),
-            cmdline: cmdline(&rec.id, &rec.name, true),
-            disks: vec![Disk::read_write(dir.join("root.img"))],
+            cmdline,
+            disks,
             console_log: dir.join("console.log"),
         }
     }
@@ -327,6 +339,7 @@ impl Daemon {
             )));
         }
         let base = self.templates.disk(&template).await?;
+        let state = self.templates.state_disk().await?;
 
         let record = Record {
             id: id.clone(),
@@ -342,8 +355,10 @@ impl Daemon {
         let result = async {
             std::fs::create_dir_all(&dir).map_err(io_err(format!("creating {}", dir.display())))?;
             // On APFS, std::fs::copy clones the file: instant and copy-on-write.
-            let disk = dir.join("root.img");
-            std::fs::copy(&base.path, &disk).map_err(io_err("cloning the template disk"))?;
+            std::fs::copy(&base.path, dir.join(ROOT_DISK))
+                .map_err(io_err("cloning the template disk"))?;
+            std::fs::copy(&state, dir.join(STATE_DISK))
+                .map_err(io_err("cloning the empty state disk"))?;
             self.driver.create(&self.vm_spec(&record)).await?;
             self.store.insert(record.clone())?;
             Ok::<_, Error>(())

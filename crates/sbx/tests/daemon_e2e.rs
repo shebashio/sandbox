@@ -34,6 +34,12 @@ impl sbxd::templates::Templates for OneDisk {
             image: "sha256:test".into(),
         })
     }
+
+    async fn state_disk(&self) -> sbxd::daemon::Result<std::path::PathBuf> {
+        let state = self.0.with_file_name("state.img");
+        std::fs::write(&state, b"state").unwrap();
+        Ok(state)
+    }
 }
 
 fn daemon(paths: &sbxd::paths::Paths) -> sbxd::daemon::Daemon {
@@ -259,6 +265,7 @@ async fn state_survives_daemon_restart() {
             .await
             .unwrap();
         assert!(paths.sandbox_dir(&v.record.id).join("root.img").is_file());
+        assert!(paths.sandbox_dir(&v.record.id).join("state.img").is_file());
         v.record.id
     };
     let d = daemon(&paths);

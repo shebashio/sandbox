@@ -104,6 +104,7 @@ pub fn setup() -> std::io::Result<()> {
     {
         warn!(error = %e, "cannot set hostname");
     }
+    super::state::setup(&cmdline).map_err(std::io::Error::other)?;
     info!(kernel = %kernel_release(), "system ready");
     Ok(())
 }

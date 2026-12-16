@@ -2162,6 +2162,7 @@ dependencies = [
  "libc",
  "nix 0.32.0",
  "sbx-proto",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-vsock",

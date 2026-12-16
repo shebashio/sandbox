@@ -9,8 +9,8 @@ Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 > Status: **M0 + M1 done, M2 in progress** — daemon, API, CLI, fake driver, a
 > real Virtualization.framework microVM on Apple Silicon with exec/shell over
 > vsock, and templates pulled from OCI registries and turned into disks in a
-> builder VM. No state disk, cosign verification, workspace sharing, network or
-> credentials yet (M2–M5).
+> builder VM, plus a per-sandbox state disk. No cosign verification, workspace
+> sharing, network or credentials yet (M2–M5).
 
 ## Layout
 
@@ -60,6 +60,12 @@ flowchart TD
   E --> F[mkfs.ext4, extract tar, e2fsck]
   F --> G[templates/&lt;key&gt;.img, key = image digest + sbx-init digest + disk format]
 ```
+
+Each sandbox also gets a **state disk** (64 GiB sparse ext4, cloned from one
+empty disk the builder makes once). `sbx-init` mounts it at `/.sbx/state` and
+bind-mounts `/root` and `/var/lib/docker` from it, seeding `/root` from the
+image the first time. Both survive `sbx stop` / `sbx start`; `sbx rm` deletes
+them with the sandbox.
 
 Image contents are never unpacked onto the host, and `mkfs.ext4` (GPL) runs
 only inside the guest. A reference pinned by digest whose disk is already built
@@ -118,7 +124,7 @@ and works on Linux and in CI.
 make test    # unit + integration tests (fake driver, real unix socket)
 make lint    # fmt + clippy for host crates and the Linux guest target
 make deny    # licence policy (no copyleft), advisories, sources
-make smoke   # boots real VMs: template build + cache, exec, stdin, exit codes, hostname, no NIC, stop/start/rm
+make smoke   # boots real VMs: template build + cache, state disk persistence, exec, exit codes, no NIC, stop/start/rm
 ```
 
 `make smoke` needs Apple Silicon, the guest assets and network access to
@@ -155,6 +161,7 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 | Symptom | Look at |
 |---|---|
 | `guest did not become ready` | `$SBX_HOME/sandboxes/<id>/console.log` (kernel + sbx-init output) |
+| `cannot mount state disk` (sandbox powers off at boot) | sandbox `console.log`; the state disk is `sandboxes/<id>/state.img` |
 | `builder VM failed to make the disk` | `$SBX_HOME/templates/builds/<key>.console.log` (kept on failure) |
 | `cannot pull …` | network or registry; private registries are not supported yet (anonymous pulls only) |
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
@@ -163,6 +170,7 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 
 State lives in `$SBX_HOME` (default `~/Library/Application Support/sbx`):
 `sandboxes.json` (records, `0600`), `sandboxes/<id>/` (root disk clone,
-console log), `images/blobs/sha256/` (pulled layers), `templates/<key>.img`
-(template disks; safe to delete, rebuilt on next use), `guest/` (kernel,
+console log, state disk `state.img`), `images/blobs/sha256/` (pulled layers),
+`templates/<key>.img` and `templates/state-<format>.img` (template disks and
+the empty state disk; safe to delete, rebuilt on next use), `guest/` (kernel,
 builder disk, sbx-init).

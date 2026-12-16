@@ -50,6 +50,18 @@ tar -xpf /dev/vdb -C /run/target
 e2fsck -fn /dev/vdc >/dev/null
 sync";
 
+/// Bumped whenever the state disk layout changes. Existing sandboxes keep
+/// the state disk they were made with.
+const STATE_FORMAT: &str = "ext4-64g-v1";
+/// State disks are sparse; this is their apparent size.
+const STATE_BYTES: u64 = 64 << 30;
+
+/// Runs in the builder: /dev/vdb is the new, empty state disk.
+const STATE_SCRIPT: &str = "set -eu
+mkfs.ext4 -q -F -L sbx-state -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb
+e2fsck -fn /dev/vdb >/dev/null
+sync";
+
 /// A template's bootable root disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateDisk {
@@ -67,6 +79,9 @@ pub trait Templates: Send + Sync + fmt::Debug {
     fn validate(&self, template: &str) -> Result<()>;
     /// Returns the template's disk, making it first if needed.
     async fn disk(&self, template: &str) -> Result<TemplateDisk>;
+    /// Returns the empty state disk new sandboxes clone, making it first if
+    /// needed.
+    async fn state_disk(&self) -> Result<PathBuf>;
 }
 
 /// Templates from OCI registries, converted in a builder VM.
@@ -190,21 +205,47 @@ impl OciTemplates {
         file.set_len(DISK_BYTES).map_err(|e| io(e, &disk))?;
         drop(file);
 
-        let id = format!("build-{}", &key[..12]);
+        info!(event = "template.build", key = %key, image = %image.manifest_digest, entries = stats.entries, bytes = stats.bytes, skipped = stats.skipped);
+        let result = self
+            .run_builder(
+                &key[..12],
+                vec![Disk::read_only(tar.clone()), Disk::read_write(disk.clone())],
+                CONVERT_SCRIPT,
+                &console,
+            )
+            .await;
+        let _ = std::fs::remove_file(&tar);
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&disk);
+            return Err(e);
+        }
+        std::fs::rename(&disk, dest).map_err(|e| io(e, dest))?;
+        info!(event = "template.ready", key = %key, disk = %dest.display());
+        Ok(())
+    }
+
+    /// Boots a builder VM with `disks` after its own read-only root (so they
+    /// are /dev/vdb, /dev/vdc, …), runs `script`, and powers it off. The
+    /// console log is removed on success and kept on failure.
+    async fn run_builder(
+        &self,
+        name: &str,
+        disks: Vec<Disk>,
+        script: &str,
+        console: &Path,
+    ) -> Result<()> {
+        let id = format!("build-{name}");
+        let mut all = vec![Disk::read_only(self.paths.builder_disk())];
+        all.extend(disks);
         let spec = VmSpec {
             id: id.clone(),
             cpus: BUILDER_CPUS,
             memory_mib: BUILDER_MEMORY_MIB,
             kernel: self.paths.kernel(),
             cmdline: crate::daemon::cmdline(&id, "sbx-builder", false),
-            disks: vec![
-                Disk::read_only(self.paths.builder_disk()),
-                Disk::read_only(tar.clone()),
-                Disk::read_write(disk.clone()),
-            ],
-            console_log: console.clone(),
+            disks: all,
+            console_log: console.to_owned(),
         };
-        info!(event = "template.build", key = %key, image = %image.manifest_digest, entries = stats.entries, bytes = stats.bytes, skipped = stats.skipped);
         self.driver.create(&spec).await?;
         let result = async {
             self.driver.start(&id).await?;
@@ -212,7 +253,7 @@ impl OciTemplates {
             let out = guest::run(
                 &self.driver,
                 &id,
-                &["/bin/sh", "-c", CONVERT_SCRIPT],
+                &["/bin/sh", "-c", script],
                 CONVERT_TIMEOUT,
             )
             .await?;
@@ -231,15 +272,42 @@ impl OciTemplates {
             let _ = self.driver.stop(&id, sbx_driver::StopMode::Force).await;
         }
         let _ = self.driver.delete(&id).await;
-        let _ = std::fs::remove_file(&tar);
+        match result {
+            Ok(()) => {
+                let _ = std::fs::remove_file(console);
+                Ok(())
+            }
+            Err(e) => {
+                warn!(vm = %id, console = %console.display(), "builder VM failed");
+                Err(e)
+            }
+        }
+    }
+
+    /// Makes the empty state disk every sandbox's state disk is cloned from.
+    async fn build_state(&self, dest: &Path) -> Result<()> {
+        let builds = &self.paths.builds;
+        std::fs::create_dir_all(builds).map_err(|e| io(e, builds))?;
+        let disk = builds.join("state.img");
+        let console = builds.join("state.console.log");
+        let file = std::fs::File::create(&disk).map_err(|e| io(e, &disk))?;
+        file.set_len(STATE_BYTES).map_err(|e| io(e, &disk))?;
+        drop(file);
+        info!(event = "state.build", bytes = STATE_BYTES);
+        let result = self
+            .run_builder(
+                "state",
+                vec![Disk::read_write(disk.clone())],
+                STATE_SCRIPT,
+                &console,
+            )
+            .await;
         if let Err(e) = result {
             let _ = std::fs::remove_file(&disk);
-            warn!(key = %key, console = %console.display(), "template build failed");
             return Err(e);
         }
-        let _ = std::fs::remove_file(&console);
         std::fs::rename(&disk, dest).map_err(|e| io(e, dest))?;
-        info!(event = "template.ready", key = %key, disk = %dest.display());
+        info!(event = "state.ready", disk = %dest.display());
         Ok(())
     }
 }
@@ -299,6 +367,23 @@ impl Templates for OciTemplates {
             path: dest,
             image: image.manifest_digest,
         })
+    }
+
+    async fn state_disk(&self) -> Result<PathBuf> {
+        let dest = self
+            .paths
+            .templates
+            .join(format!("state-{STATE_FORMAT}.img"));
+        if dest.is_file() {
+            return Ok(dest);
+        }
+        std::fs::create_dir_all(&self.paths.templates).map_err(|e| io(e, &self.paths.templates))?;
+        let lock = self.build_lock("state");
+        let _guard = lock.lock().await;
+        if !dest.is_file() {
+            self.build_state(&dest).await?;
+        }
+        Ok(dest)
     }
 }
 

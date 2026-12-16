@@ -1,6 +1,7 @@
 mod process;
 mod reaper;
 mod server;
+mod state;
 mod system;
 mod tools;
 
@@ -27,6 +28,7 @@ pub fn main() {
     if pid1 {
         if let Err(e) = system::setup() {
             error!(error = %e, "system setup failed");
+            system::fatal();
         }
     } else if let Err(e) = nix::sys::prctl::set_child_subreaper(true) {
         // Outside a VM (tests), become the reaper for our own subtree.

@@ -149,6 +149,13 @@ only other end is our gateway (§7).
   `clonefile` on macOS, reflink on Linux): instant and near-free.
 - **State disk** (`/var/lib/docker`, `$HOME`) persists for the sandbox's life so
   caches, tools and agent memory survive `stop`/`start`.
+  *As built (M2 slice 3):* one empty 64 GiB sparse ext4 is made once by the
+  builder VM and APFS-cloned per sandbox, attached as `/dev/vdb` and named on
+  the kernel command line (`sbx.state=`). `sbx-init` mounts it at `/.sbx/state`
+  and bind-mounts `root/` → `/root` (seeded from the image on first boot,
+  written to a temp dir and renamed so a crash cannot leave it half-seeded) and
+  `docker/` → `/var/lib/docker`. A configured state disk that fails to mount
+  powers the VM off rather than running without its state.
 - Template images are built **from Chainguard/Wolfi** with `apko`/`melange`,
   pinned by digest, scanned with Trivy, SBOM + cosign signature (standard
   `containers`). Official templates: `base`, `claude`, `codex`, `gemini`,
