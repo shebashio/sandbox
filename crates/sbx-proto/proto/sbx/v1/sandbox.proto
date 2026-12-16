@@ -16,6 +16,12 @@ service Sandboxes {
   rpc Remove(RemoveRequest) returns (RemoveResponse);
   // Run a process in a running sandbox. First input must be `start`.
   rpc Exec(stream ExecInput) returns (stream ExecOutput);
+  // Publish host ports into a sandbox, all or none. Listened on at once
+  // while it runs, otherwise from its next start; kept across stops.
+  rpc PublishPorts(PortsRequest) returns (PortsResponse);
+  // Stop publishing every port the specs match; returns those removed.
+  rpc UnpublishPorts(PortsRequest) returns (PortsResponse);
+  rpc ListPorts(GetRequest) returns (PortsResponse);
 }
 
 service System {
@@ -50,6 +56,35 @@ message Sandbox {
   // The primary workspace is a clone of the host repository (`--clone`),
   // fetched back with `git fetch sandbox-<name>`, not a live mount.
   bool git_clone = 12;
+  repeated PublishedPort ports = 13;
+}
+
+// A host TCP port forwarded to a port in the sandbox.
+message PublishedPort {
+  string host_ip = 1;
+  // 0 when the OS picks the host port each time the sandbox starts.
+  uint32 host_port = 2;
+  uint32 sandbox_port = 3;
+  // Always "tcp4": the sandbox network is IPv4 and TCP only.
+  string protocol = 4;
+  // "active" (listening), "inactive" (sandbox not running) or "failed".
+  string state = 5;
+  // The host port listened on, when active.
+  uint32 bound_port = 6;
+  // Why the host port could not be had, when failed.
+  string error = 7;
+}
+
+message PortsRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+  // [[HOST_IP:]HOST_PORT:]SANDBOX_PORT[/PROTOCOL]; HOST_IP defaults to
+  // 127.0.0.1, a missing HOST_PORT is picked by the OS.
+  repeated string specs = 2;
+}
+
+message PortsResponse {
+  repeated PublishedPort ports = 1;
 }
 
 // An extra workspace: a host directory mounted in the guest.
@@ -76,6 +111,9 @@ message CreateRequest {
   // instead of mounting it; the host repository is shared read-only. Fixed
   // when the sandbox is created.
   bool git_clone = 7;
+  // Ports to publish (see PortsRequest.specs). Applied when the sandbox is
+  // created; ignored when it already exists (use PublishPorts).
+  repeated string publish = 8;
 }
 
 message GetRequest {

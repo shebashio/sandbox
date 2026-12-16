@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod guest;
 pub mod paths;
 pub mod policy;
+pub mod ports;
 pub mod store;
 pub mod templates;
 pub mod workspaces;

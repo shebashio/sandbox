@@ -138,6 +138,34 @@ wait "${http_pid}" 2>/dev/null || true
 http_pid=
 sbx policy reset --force >/dev/null && sbx policy init balanced >/dev/null || fail "back to balanced"
 
+echo "==> ports"
+# A server in the guest on 0.0.0.0 (the template has none: build a tiny one
+# and run it from the shared workspace), published on an OS-picked host port.
+(cd "${root}" && cargo build -q -p sbx-init --example smoke_server --target aarch64-unknown-linux-musl) \
+  || fail "building the guest test server"
+cp "${root}/target/aarch64-unknown-linux-musl/debug/examples/smoke_server" "${work}/smoke_server"
+guest_server() {
+  sbx exec -T "${name}" -- sh -c "setsid nohup '$(cd "${work}" && pwd -P)/smoke_server' 8080 from-guest-server >/dev/null 2>&1 &" < /dev/null
+}
+guest_server || fail "starting a server in the guest"
+# From the host; the guest server may take a moment to come up.
+hcurl() { curl -sS -m 10 --retry 5 --retry-all-errors --retry-delay 1 "$@"; }
+[[ "$(sbx port ls "${name}")" == *"No published ports"* ]] || fail "port ls before publishing"
+sbx port publish "${name}" 8080 >/dev/null || fail "port publish"
+pub="$(sbx port ls "${name}" --json | python3 -c 'import json,sys; p=json.load(sys.stdin)[0]; assert p["state"]=="active" and p["host_ip"]=="127.0.0.1", p; print(p["bound_port"])')" \
+  || fail "port ls --json"
+[[ "$(hcurl "http://127.0.0.1:${pub}/")" == from-guest-server ]] || fail "published port does not reach the guest server"
+lsof -nP -iTCP:"${pub}" -sTCP:LISTEN | grep -q "127.0.0.1:${pub} (LISTEN)" || fail "published port not bound to loopback only"
+[[ "$(sbx ls)" == *"127.0.0.1:${pub}->8080/tcp4"* ]] || fail "sbx ls does not show the port"
+fixed=$(( 20000 + RANDOM % 20000 ))
+sbx port publish "${name}" "${fixed}:8080" >/dev/null || fail "port publish ${fixed}:8080"
+[[ "$(hcurl "http://127.0.0.1:${fixed}/")" == from-guest-server ]] || fail "fixed host port does not reach the guest"
+set +e; sbx port publish "${name}" 9090/udp >/dev/null 2>&1; code=$?; set -e
+[[ ${code} != 0 ]] || fail "a UDP port was accepted"
+[[ "$(sbx port unpublish "${name}" "${pub}:8080")" == "unpublished 127.0.0.1:${pub}->8080/tcp4" ]] || fail "port unpublish"
+set +e; curl -sS -m 5 -o /dev/null "http://127.0.0.1:${pub}/" 2>/dev/null; code=$?; set -e
+[[ ${code} == 7 ]] || fail "an unpublished port still answers (curl exit ${code})"
+
 echo "==> workspaces"
 # Host paths as the guest sees them: canonical, so /var -> /private/var on macOS.
 ws="$(cd "${work}" && pwd -P)"
@@ -184,10 +212,16 @@ sbx exec -T "${name}" -- sh -c 'echo kept > ~/marker' < /dev/null || fail "write
 
 echo "==> stop / start / rm"
 sbx stop "${name}" | grep -q stopped || fail "stop"
+[[ "$(sbx port ls "${name}")" == *"127.0.0.1:${fixed}->8080/tcp4  inactive"* ]] || fail "published port not kept (inactive) while stopped"
+set +e; curl -sS -m 5 -o /dev/null "http://127.0.0.1:${fixed}/" 2>/dev/null; code=$?; set -e
+[[ ${code} == 7 ]] || fail "a stopped sandbox's port still answers (curl exit ${code})"
 sbx start "${name}" >/dev/null || fail "restart"
+guest_server || fail "restarting the guest server"
+[[ "$(hcurl "http://127.0.0.1:${fixed}/")" == from-guest-server ]] || fail "published port not back after restart"
 [[ "$(sbx exec -T -u root "${name}" -- cat /root/marker /var/lib/docker/marker /home/agent/marker < /dev/null)" == $'kept\nkept\nkept' ]] || fail "state did not survive stop/start"
 [[ "$(sbx exec -T "${name}" -- cat h.txt < /dev/null)" == $'from-host\nmore' ]] || fail "workspace not remounted after restart"
 sbx rm --force "${name}" >/dev/null || fail "rm"
+lsof -nP -iTCP:"${fixed}" -sTCP:LISTEN >/dev/null && fail "rm did not release the published port"
 [[ "$(sbx ls | wc -l | tr -d ' ')" == 1 ]] || fail "sandbox still listed"
 
 echo "==> clone"

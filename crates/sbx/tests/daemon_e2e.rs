@@ -812,6 +812,242 @@ async fn policy_log_records_what_the_gateway_decides() {
     h.shutdown().await;
 }
 
+/// A host port nothing listens on (right now).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Plays the guest's NIC until the gateway sends a SYN to `port`: answers
+/// its ARP for the guest's address first.
+async fn guest_sees_syn(guest: &tokio::net::UnixDatagram, port: u16) -> bool {
+    use sbx_gateway::{GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
+    let mac = [0x02, 0, 0, 0, 0, 0x15];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut buf = [0u8; 2048];
+    loop {
+        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, guest.recv(&mut buf)).await else {
+            return false;
+        };
+        let f = &buf[..n];
+        if f.len() >= 42
+            && f[12..14] == [0x08, 0x06]
+            && f[20..22] == [0, 1]
+            && f[38..42] == GUEST_IP.octets()
+        {
+            let mut reply = GATEWAY_MAC.to_vec();
+            reply.extend(mac);
+            reply.extend([0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, 0, 2]);
+            reply.extend(mac);
+            reply.extend(GUEST_IP.octets());
+            reply.extend(GATEWAY_MAC);
+            reply.extend(GATEWAY_IP.octets());
+            guest.send(&reply).await.unwrap();
+        } else if f.len() >= 54
+            && f[12..14] == [0x08, 0x00]
+            && f[23] == 6
+            && f[30..34] == GUEST_IP.octets()
+            && u16::from_be_bytes([f[36], f[37]]) == port
+            && f[47] & 0x12 == 0x02
+        {
+            return true;
+        }
+    }
+}
+
+#[tokio::test]
+async fn published_ports_follow_the_sandbox() {
+    use sbx_proto::v1::PortsRequest;
+    let mut h = harness().await;
+    let fixed = free_port();
+    let mut req = h.create_req();
+    req.publish = vec![format!("{fixed}:8080"), "3000".into()];
+    let s = h.client.sandboxes.create(req).await.unwrap().into_inner();
+    assert_eq!(s.ports.len(), 2);
+    assert!(
+        s.ports.iter().all(|p| p.state == "inactive"),
+        "{:?}",
+        s.ports
+    );
+    let spec = |sandbox: &str, specs: &[&str]| PortsRequest {
+        sandbox: sandbox.into(),
+        specs: specs.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let ports = |c: &mut sbx::Client, name: &str| {
+        let name = name.to_owned();
+        let mut c = c.sandboxes.clone();
+        async move {
+            c.list_ports(GetRequest { sandbox: name })
+                .await
+                .unwrap()
+                .into_inner()
+                .ports
+        }
+    };
+
+    // Running: both listen, the OS-picked one on some port, on loopback.
+    h.client
+        .sandboxes
+        .start(StartRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap();
+    let fd = h.driver.take_guest_network(&s.id).unwrap();
+    let std = std::os::unix::net::UnixDatagram::from(fd);
+    std.set_nonblocking(true).unwrap();
+    let guest = tokio::net::UnixDatagram::from_std(std).unwrap();
+    let live = ports(&mut h.client, &s.name).await;
+    assert!(live.iter().all(|p| p.state == "active"), "{live:?}");
+    let picked = live
+        .iter()
+        .find(|p| p.sandbox_port == 3000)
+        .unwrap()
+        .bound_port;
+    assert!(picked != 0);
+    assert_eq!(
+        live.iter()
+            .find(|p| p.sandbox_port == 8080)
+            .unwrap()
+            .bound_port,
+        u32::from(fixed)
+    );
+
+    // A host connection becomes the gateway connecting to the guest's port.
+    let _conn = tokio::net::TcpStream::connect(("127.0.0.1", fixed))
+        .await
+        .unwrap();
+    assert!(
+        guest_sees_syn(&guest, 8080).await,
+        "no SYN to the guest's port 8080"
+    );
+
+    // Refused, changing nothing: a bad spec, a duplicate, a host port
+    // another process holds, a port another sandbox publishes.
+    let sb = &mut h.client.sandboxes;
+    for (bad, code) in [
+        ("9090/udp", Code::InvalidArgument),
+        ("[::1]:9090:80", Code::InvalidArgument),
+        (&*format!("{fixed}:8080"), Code::InvalidArgument),
+        (&*format!("{fixed}:9999"), Code::InvalidArgument),
+    ] {
+        let e = sb.publish_ports(spec(&s.name, &[bad])).await.unwrap_err();
+        assert_eq!(e.code(), code, "{bad}: {e:?}");
+    }
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    let e = sb
+        .publish_ports(spec(&s.name, &["4000", &format!("{held_port}:5000")]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e:?}");
+    drop(held);
+    assert_eq!(ports(&mut h.client, &s.name).await.len(), 2, "all or none");
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = h
+        .client
+        .sandboxes
+        .create(CreateRequest {
+            workspace: other_dir.path().to_string_lossy().into_owned(),
+            template: "base".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let e = h
+        .client
+        .sandboxes
+        .publish_ports(spec(&other.name, &[&format!("0.0.0.0:{fixed}:80")]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+    assert!(e.message().contains(&s.name), "{}", e.message());
+
+    // Publishing while running listens at once; unpublishing stops it.
+    let sb = &mut h.client.sandboxes;
+    let after = sb
+        .publish_ports(spec(&s.name, &["4000"]))
+        .await
+        .unwrap()
+        .into_inner();
+    let extra = after
+        .ports
+        .iter()
+        .find(|p| p.sandbox_port == 4000)
+        .unwrap()
+        .bound_port;
+    tokio::net::TcpStream::connect(("127.0.0.1", u16::try_from(extra).unwrap()))
+        .await
+        .expect("a port published while running listens");
+    let gone = sb
+        .unpublish_ports(spec(&s.name, &["4000", "3000"]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(gone.ports.len(), 2);
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", u16::try_from(extra).unwrap()))
+            .await
+            .is_err(),
+        "an unpublished port still listens"
+    );
+    let e = sb
+        .unpublish_ports(spec(&s.name, &["4000"]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+
+    // Stopped: kept, inactive, released; started again: back on the same port.
+    sb.stop(StopRequest {
+        sandbox: s.name.clone(),
+        force: true,
+    })
+    .await
+    .unwrap();
+    let stopped = ports(&mut h.client, &s.name).await;
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].state, "inactive");
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", fixed))
+            .await
+            .is_err()
+    );
+    let sb = &mut h.client.sandboxes;
+    let started = sb
+        .start(StartRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(started.ports[0].state, "active");
+    assert_eq!(started.ports[0].bound_port, u32::from(fixed));
+    let listed = sb.list(ListRequest {}).await.unwrap().into_inner();
+    let mine = listed.sandboxes.iter().find(|x| x.id == s.id).unwrap();
+    assert_eq!(
+        sbx::ports::display(&mine.ports[0]),
+        format!("127.0.0.1:{fixed}->8080/tcp4")
+    );
+
+    // Removing the sandbox releases its ports.
+    sb.remove(RemoveRequest {
+        sandbox: s.id.clone(),
+        force: true,
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", fixed))
+            .await
+            .is_err()
+    );
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn rejects_bad_mounts() {
     let mut h = harness().await;

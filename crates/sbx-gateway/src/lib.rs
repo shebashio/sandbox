@@ -24,6 +24,10 @@
 //!   ([`sni`]).
 //! - **The host** is reachable as [`HOST_ALIAS`] (the gateway's address),
 //!   only on ports an allow rule names as `localhost:PORT`.
+//! - **Published ports** go the other way: sbxd accepts a connection on the
+//!   host and hands it to [`Dialer::forward`]; the gateway connects to the
+//!   guest's port from its own address and relays. The guest's service must
+//!   listen on its network address (`0.0.0.0`), not only on loopback.
 //!
 //! Policy changes apply to the next DNS query and the next connection;
 //! connections already open are not cut.
@@ -46,6 +50,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use sbx_policy::Policy;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 pub use dns::FAKE_POOL;
@@ -88,11 +93,44 @@ pub struct Config {
     pub events: Arc<dyn EventSink>,
 }
 
+/// Host connections waiting to be opened into the guest, per gateway.
+const INBOUND_QUEUE: usize = 64;
+
+/// A host connection for a port in the guest.
+pub(crate) struct Inbound {
+    pub(crate) port: u16,
+    pub(crate) conn: Box<dyn Conn>,
+}
+
+/// Hands host connections to a gateway, to be relayed to a port in its
+/// guest. Cheap to clone; useless once the gateway stops.
+#[derive(Debug, Clone)]
+pub struct Dialer(mpsc::Sender<Inbound>);
+
+impl Dialer {
+    /// Relays `conn` to `port` in the guest. If nothing in the guest accepts
+    /// the connection, `conn` is closed. Fails if the gateway has stopped
+    /// or is too far behind.
+    pub fn forward(&self, port: u16, conn: Box<dyn Conn>) -> io::Result<()> {
+        self.0
+            .try_send(Inbound { port, conn })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "gateway busy")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    io::Error::new(io::ErrorKind::NotConnected, "gateway stopped")
+                }
+            })
+    }
+}
+
 /// A running gateway. Dropping it stops the gateway and every connection it
 /// relays.
 #[derive(Debug)]
 pub struct Gateway {
     task: tokio::task::JoinHandle<()>,
+    dialer: Dialer,
 }
 
 impl Gateway {
@@ -103,7 +141,8 @@ impl Gateway {
         std.set_nonblocking(true)?;
         let socket = tokio::net::UnixDatagram::from_std(std)?;
         let sandbox = config.sandbox.clone();
-        let stack = stack::Stack::new(socket, config);
+        let (tx, rx) = mpsc::channel(INBOUND_QUEUE);
+        let stack = stack::Stack::new(socket, config, rx);
         let task = tokio::spawn(async move {
             info!(event = "gateway.start", sandbox = %sandbox);
             let e = stack.run().await;
@@ -113,7 +152,15 @@ impl Gateway {
                 warn!(event = "gateway.stop", sandbox = %sandbox, error = %e, "gateway failed");
             }
         });
-        Ok(Self { task })
+        Ok(Self {
+            task,
+            dialer: Dialer(tx),
+        })
+    }
+
+    /// For connections to the guest's published ports.
+    pub fn dialer(&self) -> Dialer {
+        self.dialer.clone()
     }
 
     /// Whether the gateway has stopped on its own (its VM went away).

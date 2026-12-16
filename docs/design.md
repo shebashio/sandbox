@@ -356,8 +356,27 @@ than 1024 events behind skips ahead). CLI: `sbx policy log [SANDBOX]
 [--limit N] [--json] [-f]`, Docker's BLOCKED/ALLOWED sections and SANDBOX,
 HOST, RULE, REASON, LAST SEEN, COUNT columns; a lookup shows as
 `host (lookup)`. `-f` is ours.
-**Inbound (slice 4)**: `-p` / `sbx port publish`, bound to 127.0.0.1 by
-default.
+**Inbound (slice 4, as built)**: as Docker's `sbx run -p` and
+`sbx port publish|unpublish|ls`. A spec is
+`[[HOST_IP:]HOST_PORT:]SANDBOX_PORT[/PROTOCOL]`; the host address defaults
+to 127.0.0.1 and a missing host port is picked by the OS on each start.
+Ports are stored with the sandbox (`-p` applies at create and is ignored on
+re-attach, as in Docker; `sbx port publish` adds to a stopped or running
+sandbox) and kept across stops. While the sandbox runs, sbxd listens on each
+and hands every accepted connection to the gateway (`Dialer::forward`),
+which opens a TCP connection from 10.0.2.2 to the guest's port over smoltcp
+and relays it with the same machinery as egress. Inbound connections are
+not egress decisions: no policy check, no `sbx policy log` entry. Publishing
+on a running sandbox binds all the new ports or none; a host port another
+sandbox publishes, or that overlaps one (0.0.0.0 vs 127.0.0.1), is refused.
+A port that cannot be had when the sandbox starts is shown `failed` in
+`sbx port ls` without stopping the start. The guest's service must listen on
+0.0.0.0, as in Docker.
+
+Differences: IPv4 and TCP only (`tcp`/`tcp4`; `tcp6` and `udp*` are refused
+with the reason), since the guest network has neither; publishing on a
+stopped sandbox records the port for its next start instead of starting it;
+`sbx port ls` has a table and `--json` (no YAML).
 
 **Differences from Docker**: one userspace stack instead of a forward proxy
 plus transparent path (TLS termination comes with credentials, M5); hard
@@ -402,6 +421,7 @@ sbx shell [-u U] [-w D] <sbx>   interactive shell
 sbx stop|start|rm <sbx>         lifecycle (stop saves state for fast resume)
 sbx logs <sbx> [-f]             agent + system logs
 sbx policy init|reset|allow|deny|rm|ls|check|log  egress policy
+sbx port publish|unpublish|ls <sbx> [spec...]   host ports into a sandbox (-p on run)
 sbx secret set|ls|rm <name>     credentials (values never printed)
 sbx sync pull|push <sbx>        copy/git workspace modes
 sbx template ls|pull|build      templates
