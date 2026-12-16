@@ -9,7 +9,10 @@ use anyhow::{Context, Result, bail};
 
 /// File names of the guest assets inside the guest directory.
 pub const KERNEL_FILE: &str = "Image";
-pub const ROOT_DISK_FILE: &str = "root.img";
+/// Root disk of the builder VM that turns template images into disks.
+pub const BUILDER_DISK_FILE: &str = "builder.img";
+/// The guest init binary injected into every template disk.
+pub const INIT_FILE: &str = "sbx-init";
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -18,6 +21,12 @@ pub struct Paths {
     pub state_file: PathBuf,
     pub sandboxes: PathBuf,
     pub guest: PathBuf,
+    /// OCI blob store.
+    pub images: PathBuf,
+    /// Finished template disks, by key.
+    pub templates: PathBuf,
+    /// Scratch space for template builds.
+    pub builds: PathBuf,
 }
 
 /// Default home: `$SBX_HOME`, else the platform data dir + `sbx`
@@ -32,6 +41,9 @@ impl Paths {
             socket: sbx_proto::local::socket_path(&home),
             state_file: home.join("sandboxes.json"),
             sandboxes: home.join("sandboxes"),
+            images: home.join("images"),
+            templates: home.join("templates"),
+            builds: home.join("templates").join("builds"),
             guest: guest.unwrap_or_else(|| home.join("guest")),
             home,
         }
@@ -40,7 +52,13 @@ impl Paths {
     /// Creates the directories with owner-only permissions, and refuses a
     /// home another user can read or write.
     pub fn ensure(&self) -> Result<()> {
-        for dir in [&self.home, &self.sandboxes] {
+        for dir in [
+            &self.home,
+            &self.sandboxes,
+            &self.images,
+            &self.templates,
+            &self.builds,
+        ] {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -72,8 +90,12 @@ impl Paths {
         self.guest.join(KERNEL_FILE)
     }
 
-    pub fn base_root_disk(&self) -> PathBuf {
-        self.guest.join(ROOT_DISK_FILE)
+    pub fn builder_disk(&self) -> PathBuf {
+        self.guest.join(BUILDER_DISK_FILE)
+    }
+
+    pub fn guest_init(&self) -> PathBuf {
+        self.guest.join(INIT_FILE)
     }
 }
 

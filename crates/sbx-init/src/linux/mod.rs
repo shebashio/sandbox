@@ -2,10 +2,16 @@ mod process;
 mod reaper;
 mod server;
 mod system;
+mod tools;
 
 use tracing::{error, info};
 
 pub fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = tools::run(&args) {
+        std::process::exit(code);
+    }
+
     // Logs go to the console, which the host captures to console.log.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

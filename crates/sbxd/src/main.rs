@@ -84,7 +84,11 @@ async fn main() -> Result<()> {
     paths.ensure()?;
 
     let driver = make_driver(&args.driver)?;
-    let daemon = Arc::new(Daemon::new(paths.clone(), driver)?);
+    let templates = Arc::new(sbxd::templates::OciTemplates::new(
+        paths.clone(),
+        driver.clone(),
+    ));
+    let daemon = Arc::new(Daemon::new(paths.clone(), driver, templates)?);
     daemon.restore().await?;
 
     let listener = sbxd::bind_socket(&paths.socket).await?;

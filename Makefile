@@ -26,9 +26,9 @@ sbxd: ## Build sbxd and sign it with the virtualization entitlement (ad hoc)
 guest: ## Build the guest kernel and root disk (Docker) into target/guest
 	guest/build.sh
 
-guest-install: ## Copy the guest kernel and root disk into $SBX_HOME/guest
+guest-install: ## Copy the guest kernel, builder disk and init into $SBX_HOME/guest
 	install -d -m 700 "$(SBX_HOME)" "$(SBX_HOME)/guest"
-	install -m 600 target/guest/Image target/guest/root.img "$(SBX_HOME)/guest/"
+	install -m 600 target/guest/Image target/guest/builder.img target/guest/sbx-init "$(SBX_HOME)/guest/"
 	@echo "installed guest into $(SBX_HOME)/guest"
 
 test: ## Unit and integration tests (no VM)

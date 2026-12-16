@@ -250,7 +250,7 @@ mod tests {
             memory_mib: 256,
             kernel: "/k".into(),
             cmdline: String::new(),
-            root_disk: "/r".into(),
+            disks: vec![crate::Disk::read_write("/r")],
             console_log: "/c".into(),
         }
     }

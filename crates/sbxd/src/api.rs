@@ -205,7 +205,8 @@ impl System for Api {
             .collect();
         for (name, path) in [
             ("guest kernel", self.d.paths.kernel()),
-            ("guest root disk", self.d.paths.base_root_disk()),
+            ("guest builder disk", self.d.paths.builder_disk()),
+            ("guest init", self.d.paths.guest_init()),
         ] {
             let ok = path.is_file();
             checks.push(Check {

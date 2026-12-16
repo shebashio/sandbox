@@ -31,7 +31,8 @@ struct Cli {
 enum Cmd {
     /// Create or resume the sandbox for a folder and attach to it.
     Run {
-        /// Template to run.
+        /// Template: a built-in name (`base`) or an OCI image reference,
+        /// ideally pinned by digest (`registry/repo@sha256:…`).
         #[arg(default_value = "base")]
         template: String,
         /// Project folder (the sandbox's workspace).

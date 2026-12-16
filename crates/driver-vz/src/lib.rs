@@ -108,7 +108,18 @@ fn path_str(p: &std::path::Path) -> Result<&str> {
 /// Must run on the driver queue (it is only called from queue closures).
 fn build_config(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>> {
     let kernel = NSURL::fileURLWithPath(&NSString::from_str(path_str(&spec.kernel)?));
-    let disk_url = NSURL::fileURLWithPath(&NSString::from_str(path_str(&spec.root_disk)?));
+    if spec.disks.is_empty() {
+        return Err(backend("a VM needs at least a root disk"));
+    }
+    let disk_urls = spec
+        .disks
+        .iter()
+        .map(|d| {
+            Ok(NSURL::fileURLWithPath(&NSString::from_str(path_str(
+                &d.path,
+            )?)))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // The console log is opened owner-only; the file handle takes the fd.
     let console = OpenOptions::new()
@@ -132,25 +143,27 @@ fn build_config(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>
         cfg.setCPUCount(spec.cpus as usize);
         cfg.setMemorySize(spec.memory_mib * 1024 * 1024);
 
-        let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
-            VZDiskImageStorageDeviceAttachment::alloc(),
-            &disk_url,
-            false,
-        )
-        .map_err(|e| {
-            backend(format!(
-                "root disk {}: {}",
-                spec.root_disk.display(),
-                ns_error_text(&e)
-            ))
-        })?;
-        let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(
-            VZVirtioBlockDeviceConfiguration::alloc(),
-            &attachment,
-        );
-        cfg.setStorageDevices(&NSArray::from_retained_slice(&[Retained::into_super(
-            block,
-        )]));
+        let mut storage = Vec::with_capacity(spec.disks.len());
+        for (disk, url) in spec.disks.iter().zip(&disk_urls) {
+            let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
+                VZDiskImageStorageDeviceAttachment::alloc(),
+                url,
+                disk.read_only,
+            )
+            .map_err(|e| {
+                backend(format!(
+                    "disk {}: {}",
+                    disk.path.display(),
+                    ns_error_text(&e)
+                ))
+            })?;
+            let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(
+                VZVirtioBlockDeviceConfiguration::alloc(),
+                &attachment,
+            );
+            storage.push(Retained::into_super(block));
+        }
+        cfg.setStorageDevices(&NSArray::from_retained_slice(&storage));
 
         let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(
             NSFileHandle::alloc(),

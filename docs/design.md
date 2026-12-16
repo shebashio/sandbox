@@ -129,13 +129,22 @@ only other end is our gateway (§7).
 
 - **Kernel**: upstream LTS, minimal virtio-only config (arm64 first, x86_64 for
   Linux hosts). We publish the config and a source offer (GPL-2.0).
-- **`sbx-init`** is baked into every root disk at `/sbin/sbx-init` and booted
-  with `init=/sbin/sbx-init`. No systemd in the guest.
+- **`sbx-init`** is injected into every root disk at `/.sbx/sbx-init` and booted
+  with `init=/.sbx/sbx-init`: a directory of its own, so no image layout
+  (merged `/usr`, a symlinked `/sbin`) can redirect it. No systemd in the guest.
 - **Templates are OCI images.** `sbxd` pulls and verifies them, then converts
   them to a content-addressed ext4 disk `templates/<digest>.img`. Conversion
   runs **inside a short-lived builder VM** booted from the base template (it has
   `mkfs.ext4` and tar). This keeps GPL filesystem tools off the host and needs
   no host packages; result is cached by digest.
+  *As built (M2 slice 2):* the host flattens the layers into one tar in Rust
+  (`sbx-image`: OCI whiteouts, `..` refused, entries under a symlink dropped,
+  owner names cleared so ids are numeric), injects `sbx-init`, and attaches the
+  tar read-only to a builder VM booted from `builder.img` with its root
+  read-only. The builder runs `mkfs.ext4`, `sbx-init mount`, busybox `tar -x`,
+  `e2fsck`. Disk key = sha256(disk format, image digest, sbx-init digest).
+  Wolfi's public `e2fsprogs` has no libarchive, so `mkfs.ext4 -d <tarball>`
+  (which would avoid the mount) is not available.
 - **Per-sandbox root** = copy-on-write clone of the template disk (APFS
   `clonefile` on macOS, reflink on Linux): instant and near-free.
 - **State disk** (`/var/lib/docker`, `$HOME`) persists for the sandbox's life so

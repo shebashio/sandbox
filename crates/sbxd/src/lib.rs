@@ -5,8 +5,10 @@
 
 pub mod api;
 pub mod daemon;
+pub mod guest;
 pub mod paths;
 pub mod store;
+pub mod templates;
 
 use std::path::Path;
 use std::sync::Arc;

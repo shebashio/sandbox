@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 hyper-util.workspace = true
@@ -20,6 +21,7 @@ tower.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 sbx-driver.workspace = true
 sbx-proto.workspace = true
 sbxd = { path = "../sbxd" }

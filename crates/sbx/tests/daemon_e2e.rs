@@ -12,6 +12,41 @@ use sbx_proto::v1::{
 use tokio::sync::oneshot;
 use tonic::Code;
 
+/// Templates for tests: `base` is one prebuilt disk file; nothing is pulled.
+#[derive(Debug)]
+struct OneDisk(std::path::PathBuf);
+
+#[async_trait::async_trait]
+impl sbxd::templates::Templates for OneDisk {
+    fn validate(&self, template: &str) -> sbxd::daemon::Result<()> {
+        if template == "base" {
+            Ok(())
+        } else {
+            Err(sbxd::daemon::Error::Invalid(format!(
+                "unknown template {template:?}"
+            )))
+        }
+    }
+
+    async fn disk(&self, _template: &str) -> sbxd::daemon::Result<sbxd::templates::TemplateDisk> {
+        Ok(sbxd::templates::TemplateDisk {
+            path: self.0.clone(),
+            image: "sha256:test".into(),
+        })
+    }
+}
+
+fn daemon(paths: &sbxd::paths::Paths) -> sbxd::daemon::Daemon {
+    let disk = paths.guest.join("base.img");
+    std::fs::write(&disk, b"disk").unwrap();
+    sbxd::daemon::Daemon::new(
+        paths.clone(),
+        Arc::new(sbx_driver::fake::FakeDriver::new()),
+        Arc::new(OneDisk(disk)),
+    )
+    .unwrap()
+}
+
 struct Harness {
     client: sbx::Client,
     workspace: tempfile::TempDir,
@@ -25,11 +60,11 @@ async fn harness() -> Harness {
     let paths = sbxd::paths::Paths::new(home.path().join("h"), Some(home.path().join("guest")));
     paths.ensure().unwrap();
     std::fs::create_dir_all(&paths.guest).unwrap();
-    std::fs::write(paths.kernel(), b"kernel").unwrap();
-    std::fs::write(paths.base_root_disk(), b"disk").unwrap();
+    for asset in [paths.kernel(), paths.builder_disk(), paths.guest_init()] {
+        std::fs::write(asset, b"asset").unwrap();
+    }
 
-    let driver = Arc::new(sbx_driver::fake::FakeDriver::new());
-    let daemon = Arc::new(sbxd::daemon::Daemon::new(paths.clone(), driver).unwrap());
+    let daemon = Arc::new(daemon(&paths));
     daemon.restore().await.unwrap();
     let listener = sbxd::bind_socket(&paths.socket).await.unwrap();
     let (tx, rx) = oneshot::channel::<()>();
@@ -213,12 +248,9 @@ async fn state_survives_daemon_restart() {
     paths.ensure().unwrap();
     std::fs::create_dir_all(&paths.guest).unwrap();
     std::fs::write(paths.kernel(), b"k").unwrap();
-    std::fs::write(paths.base_root_disk(), b"d").unwrap();
 
     let id = {
-        let d =
-            sbxd::daemon::Daemon::new(paths.clone(), Arc::new(sbx_driver::fake::FakeDriver::new()))
-                .unwrap();
+        let d = daemon(&paths);
         let v = d
             .create(sbxd::daemon::CreateSpec {
                 workspace: ws.path().to_string_lossy().into_owned(),
@@ -229,9 +261,9 @@ async fn state_survives_daemon_restart() {
         assert!(paths.sandbox_dir(&v.record.id).join("root.img").is_file());
         v.record.id
     };
-    let d =
-        sbxd::daemon::Daemon::new(paths, Arc::new(sbx_driver::fake::FakeDriver::new())).unwrap();
+    let d = daemon(&paths);
     d.restore().await.unwrap();
+    assert_eq!(d.get(&id).await.unwrap().record.image, "sha256:test");
     let v = d.get(&id).await.unwrap();
     assert_eq!(v.status, sbx_driver::VmStatus::Stopped);
 }

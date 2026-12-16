@@ -1,24 +1,29 @@
 #!/usr/bin/env bash
-# Boots a real microVM through sbxd and checks exec, exit codes, stop and rm.
+# Boots a real microVM through sbxd and checks template conversion, exec, exit
+# codes, stop and rm. The first run pulls the `base` image and builds its disk
+# in a builder VM, so it needs network access to cgr.dev.
 # Uses a throwaway SBX_HOME so it never touches your sandboxes.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 bin="${root}/target/${PROFILE:-debug}"
 guest="${root}/target/guest"
-[[ -f "${guest}/Image" && -f "${guest}/root.img" ]] || { echo "run 'make guest' first" >&2; exit 1; }
+for f in Image builder.img sbx-init; do
+  [[ -f "${guest}/${f}" ]] || { echo "missing ${guest}/${f}; run 'make guest' first" >&2; exit 1; }
+done
 
 home="$(mktemp -d)"
 work="$(mktemp -d)"
+work2="$(mktemp -d)"
 log="${home}/sbxd.log"
 export SBX_HOME="${home}/h"
 cleanup() {
   [[ -n "${pid:-}" ]] && kill "${pid}" 2>/dev/null && wait "${pid}" 2>/dev/null || true
-  rm -rf "${home}" "${work}"
+  rm -rf "${home}" "${work}" "${work2}"
 }
 trap cleanup EXIT
 
-fail() { echo "FAIL: $*" >&2; echo "--- sbxd log"; cat "${log}" >&2 || true; find "${SBX_HOME}" -name console.log -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; >&2; exit 1; }
+fail() { echo "FAIL: $*" >&2; echo "--- sbxd log"; cat "${log}" >&2 || true; find "${SBX_HOME}" -name '*console.log' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; >&2; exit 1; }
 
 "${bin}/sbxd" --guest-dir "${guest}" --log-pretty >"${log}" 2>&1 &
 pid=$!
@@ -30,13 +35,29 @@ sbx() { "${bin}/sbx" "$@"; }
 echo "==> doctor"
 sbx doctor || fail "doctor"
 
-echo "==> run (boots the VM)"
+echo "==> run (pulls base, builds its disk, boots the VM)"
 start=$(date +%s)
 out="$(sbx run base "${work}" -- uname -sm < /dev/null)" || fail "run"
 echo "    ${out} (in $(( $(date +%s) - start ))s)"
 [[ "${out}" == "Linux aarch64" ]] || fail "unexpected uname: ${out}"
 
 name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
+
+echo "==> template"
+disks=("${SBX_HOME}"/templates/*.img)
+[[ ${#disks[@]} == 1 && -f "${disks[0]}" ]] || fail "want one template disk, got: ${disks[*]}"
+[[ -z "$(ls -A "${SBX_HOME}/templates/builds")" ]] || fail "builder left files behind"
+[[ "$(sbx exec -T "${name}" -- sh -c '. /etc/os-release && echo $ID' < /dev/null)" == "wolfi" ]] || fail "root is not the wolfi image"
+[[ "$(sbx exec -T "${name}" -- cat /proc/1/comm < /dev/null)" == "sbx-init" ]] || fail "PID 1 is not sbx-init"
+start=$(date +%s)
+sbx run base "${work2}" -- true < /dev/null || fail "second run"
+took=$(( $(date +%s) - start ))
+echo "    second sandbox from the cached disk in ${took}s"
+(( took < 10 )) || fail "second sandbox took ${took}s; template cache not used?"
+disks=("${SBX_HOME}"/templates/*.img)
+[[ ${#disks[@]} == 1 ]] || fail "template disk was rebuilt"
+second="$(sbx ls | awk -v n="${name}" 'NR>1 && $1 != n {print $1; exit}')"
+sbx rm --force "${second}" >/dev/null || fail "rm second"
 
 echo "==> exec"
 [[ "$(sbx exec -T "${name}" -- sh -c 'echo $((6*7))' < /dev/null)" == "42" ]] || fail "exec output"

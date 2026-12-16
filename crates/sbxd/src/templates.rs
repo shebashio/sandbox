@@ -1,0 +1,331 @@
+//! Template disks. A template is an OCI image; its disk is made once per
+//! (image, sbx-init, disk format) and cloned for every sandbox.
+//!
+//! Conversion: `sbx-image` pulls the layers and flattens them into one tar on
+//! the host (pure Rust, nothing unpacked here), with `sbx-init` injected. A
+//! short-lived builder VM then formats an empty disk with `mkfs.ext4` and
+//! extracts the tar onto it, so GPL filesystem tools stay in the guest and the
+//! host needs no packages. The builder sees the tar read-only and its own root
+//! read-only; its only writable disk is the one being made.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sbx_driver::{Disk, Driver, VmSpec};
+use sbx_image::{Inject, Limits, Store};
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+use crate::daemon::{Error, Result};
+use crate::guest;
+use crate::paths::Paths;
+
+/// Built-in template names and the images they stand for, pinned by digest.
+pub const BUILTIN: &[(&str, &str)] = &[(
+    "base",
+    "cgr.dev/chainguard/wolfi-base@sha256:cfff18f50a493b2187d38f35387a4ba2c906ecbc9fc80c3434fdb526837ed063",
+)];
+
+/// Bumped whenever the disk layout below changes, so old disks are rebuilt.
+const DISK_FORMAT: &str = "ext4-8g-v1";
+/// Template root disks are sparse; this is their apparent size.
+const DISK_BYTES: u64 = 8 << 30;
+const BUILDER_CPUS: u32 = 2;
+const BUILDER_MEMORY_MIB: u64 = 1024;
+const BUILDER_BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+const CONVERT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Runs in the builder: /dev/vdb is the flattened tar, /dev/vdc the new disk.
+/// The tar never writes through a symlink (`sbx_image::flatten` drops such
+/// entries), and anything else it could reach is inside a disposable VM.
+const CONVERT_SCRIPT: &str = "set -eu
+mkfs.ext4 -q -F -L sbx-root -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdc
+mkdir -p /run/target
+/.sbx/sbx-init mount ext4 /dev/vdc /run/target
+tar -xpf /dev/vdb -C /run/target
+/.sbx/sbx-init umount /run/target
+e2fsck -fn /dev/vdc >/dev/null
+sync";
+
+/// A template's bootable root disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateDisk {
+    /// Disk to clone for a new sandbox.
+    pub path: PathBuf,
+    /// What the template resolved to: an image manifest digest, or a
+    /// description for templates that are not OCI images.
+    pub image: String,
+}
+
+/// Where template disks come from.
+#[async_trait::async_trait]
+pub trait Templates: Send + Sync + fmt::Debug {
+    /// Checks a template name or reference without fetching anything.
+    fn validate(&self, template: &str) -> Result<()>;
+    /// Returns the template's disk, making it first if needed.
+    async fn disk(&self, template: &str) -> Result<TemplateDisk>;
+}
+
+/// Templates from OCI registries, converted in a builder VM.
+pub struct OciTemplates {
+    paths: Paths,
+    driver: Arc<dyn Driver>,
+    store: Store,
+    /// One build at a time per disk key.
+    builds: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl fmt::Debug for OciTemplates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OciTemplates")
+            .field("dir", &self.paths.templates)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The image reference a template name or reference stands for.
+pub fn resolve(template: &str) -> Result<String> {
+    if let Some((_, reference)) = BUILTIN.iter().find(|(name, _)| *name == template) {
+        return Ok((*reference).to_owned());
+    }
+    if !template.contains('/') {
+        let names: Vec<&str> = BUILTIN.iter().map(|(n, _)| *n).collect();
+        return Err(Error::Invalid(format!(
+            "unknown template {template:?}: use one of {} or an image reference such as \
+             registry.example/team/image@sha256:…",
+            names.join(", ")
+        )));
+    }
+    sbx_image::parse_reference(template)
+        .map(|r| r.whole)
+        .map_err(|e| Error::Invalid(e.to_string()))
+}
+
+impl OciTemplates {
+    pub fn new(paths: Paths, driver: Arc<dyn Driver>) -> Self {
+        let store = Store::new(&paths.images);
+        Self {
+            paths,
+            driver,
+            store,
+            builds: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn build_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut builds = self.builds.lock().unwrap_or_else(|p| p.into_inner());
+        builds.entry(key.to_owned()).or_default().clone()
+    }
+
+    /// Disk key: the image digest, the sbx-init build and the disk format.
+    fn key(&self, digest: &str, init_sha256: &str) -> String {
+        let mut h = Sha256::new();
+        for part in [DISK_FORMAT, digest, init_sha256] {
+            h.update(part.as_bytes());
+            h.update(b"\n");
+        }
+        hex::encode(h.finalize())
+    }
+
+    fn init_binary(&self) -> Result<(Vec<u8>, String)> {
+        let path = self.paths.guest_init();
+        let data = std::fs::read(&path).map_err(|e| {
+            Error::Precondition(format!(
+                "cannot read {} ({e}); run `make guest-install`",
+                path.display()
+            ))
+        })?;
+        let digest = hex::encode(Sha256::digest(&data));
+        Ok((data, digest))
+    }
+
+    async fn build(
+        &self,
+        image: &sbx_image::Image,
+        init: &[u8],
+        key: &str,
+        dest: &Path,
+    ) -> Result<()> {
+        let builds = &self.paths.builds;
+        std::fs::create_dir_all(builds).map_err(|e| io(e, builds))?;
+        let tar = builds.join(format!("{key}.tar"));
+        let disk = builds.join(format!("{key}.img"));
+        let console = builds.join(format!("{key}.console.log"));
+
+        // Flatten on a blocking thread: it reads and writes whole images.
+        let layers = image.layers.clone();
+        let init = init.to_vec();
+        let tar_path = tar.clone();
+        let stats = tokio::task::spawn_blocking(move || -> Result<sbx_image::Stats> {
+            let file = std::fs::File::create(&tar_path).map_err(|e| io(e, &tar_path))?;
+            let stats = sbx_image::flatten(
+                &layers,
+                &[Inject {
+                    path: sbx_proto::GUEST_INIT,
+                    mode: 0o755,
+                    data: &init,
+                }],
+                std::io::BufWriter::new(&file),
+            )
+            .map_err(|e| Error::Invalid(format!("cannot flatten image: {e}")))?;
+            // Block devices are read in whole sectors; pad to 1 MiB.
+            let len = file.metadata().map_err(|e| io(e, &tar_path))?.len();
+            file.set_len(len.div_ceil(1 << 20) * (1 << 20))
+                .map_err(|e| io(e, &tar_path))?;
+            Ok(stats)
+        })
+        .await
+        .map_err(|e| Error::Unavailable(format!("flatten task failed: {e}")))??;
+        if stats.bytes > DISK_BYTES / 2 {
+            return Err(Error::Invalid(format!(
+                "image holds {} bytes; template disks are {DISK_BYTES} bytes",
+                stats.bytes
+            )));
+        }
+
+        let file = std::fs::File::create(&disk).map_err(|e| io(e, &disk))?;
+        file.set_len(DISK_BYTES).map_err(|e| io(e, &disk))?;
+        drop(file);
+
+        let id = format!("build-{}", &key[..12]);
+        let spec = VmSpec {
+            id: id.clone(),
+            cpus: BUILDER_CPUS,
+            memory_mib: BUILDER_MEMORY_MIB,
+            kernel: self.paths.kernel(),
+            cmdline: crate::daemon::cmdline(&id, "sbx-builder", false),
+            disks: vec![
+                Disk::read_only(self.paths.builder_disk()),
+                Disk::read_only(tar.clone()),
+                Disk::read_write(disk.clone()),
+            ],
+            console_log: console.clone(),
+        };
+        info!(event = "template.build", key = %key, image = %image.manifest_digest, entries = stats.entries, bytes = stats.bytes, skipped = stats.skipped);
+        self.driver.create(&spec).await?;
+        let result = async {
+            self.driver.start(&id).await?;
+            guest::wait_ready(&self.driver, &id, BUILDER_BOOT_TIMEOUT).await?;
+            let out = guest::run(
+                &self.driver,
+                &id,
+                &["/bin/sh", "-c", CONVERT_SCRIPT],
+                CONVERT_TIMEOUT,
+            )
+            .await?;
+            if out.code != 0 {
+                return Err(Error::Unavailable(format!(
+                    "builder VM failed to make the disk (exit {}): {}",
+                    out.code,
+                    out.output.trim()
+                )));
+            }
+            guest::power_off(&self.driver, &id, Duration::from_secs(10)).await?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = self.driver.stop(&id, sbx_driver::StopMode::Force).await;
+        }
+        let _ = self.driver.delete(&id).await;
+        let _ = std::fs::remove_file(&tar);
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&disk);
+            warn!(key = %key, console = %console.display(), "template build failed");
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(&console);
+        std::fs::rename(&disk, dest).map_err(|e| io(e, dest))?;
+        info!(event = "template.ready", key = %key, disk = %dest.display());
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Templates for OciTemplates {
+    fn validate(&self, template: &str) -> Result<()> {
+        resolve(template).map(|_| ())
+    }
+
+    async fn disk(&self, template: &str) -> Result<TemplateDisk> {
+        let reference = resolve(template)?;
+        for asset in [self.paths.kernel(), self.paths.builder_disk()] {
+            if !asset.is_file() {
+                return Err(Error::Precondition(format!(
+                    "guest image not installed ({} is missing); run `make guest-install`",
+                    asset.display()
+                )));
+            }
+        }
+        let (init, init_sha256) = self.init_binary()?;
+        std::fs::create_dir_all(&self.paths.templates).map_err(|e| io(e, &self.paths.templates))?;
+
+        // A reference pinned by digest names its content, so a disk made from
+        // it before can be used without asking the registry.
+        let pinned = sbx_image::parse_reference(&reference)
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .digest;
+        if let Some(digest) = &pinned {
+            let dest = self
+                .paths
+                .templates
+                .join(format!("{}.img", self.key(digest, &init_sha256)));
+            if dest.is_file() {
+                return Ok(TemplateDisk {
+                    path: dest,
+                    image: digest.clone(),
+                });
+            }
+        }
+
+        let image = self
+            .store
+            .pull(&reference, Limits::default())
+            .await
+            .map_err(|e| Error::Unavailable(format!("cannot pull {reference}: {e}")))?;
+        let digest = pinned.unwrap_or_else(|| image.manifest_digest.clone());
+        let key = self.key(&digest, &init_sha256);
+        let dest = self.paths.templates.join(format!("{key}.img"));
+
+        let lock = self.build_lock(&key);
+        let _guard = lock.lock().await;
+        if !dest.is_file() {
+            self.build(&image, &init, &key, &dest).await?;
+        }
+        Ok(TemplateDisk {
+            path: dest,
+            image: image.manifest_digest,
+        })
+    }
+}
+
+fn io(source: std::io::Error, path: &Path) -> Error {
+    Error::Io {
+        context: path.display().to_string(),
+        source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn names_and_references_resolve() {
+        assert!(
+            resolve("base")
+                .unwrap()
+                .starts_with("cgr.dev/chainguard/wolfi-base@sha256:")
+        );
+        assert_eq!(
+            resolve("ghcr.io/acme/agent:1.2").unwrap(),
+            "ghcr.io/acme/agent:1.2"
+        );
+        assert!(matches!(resolve("nope"), Err(Error::Invalid(_))));
+        assert!(matches!(resolve("ghcr.io/Bad Ref"), Err(Error::Invalid(_))));
+    }
+}
