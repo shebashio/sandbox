@@ -12,3 +12,13 @@
   Austin overrides it for this project.
   Rule: one digin issue per milestone/task, status kept in step with real
   phase, `Refs: <digin key>` in commit footers.
+
+## 2026-12-16 — Pushing to a merged branch
+
+- **Commits pushed after a squash-merge are lost silently.** #16 merged
+  while two more commits were on their way; `delete_branch_on_merge`
+  removed the branch, the push re-created it, and editing the merged PR's
+  body hid the gap until the release tag was about to be cut.
+  Rule: before every push to a PR branch, check `gh pr view --json state`;
+  if it is not OPEN, branch from the new `main` and open a new PR. Before
+  tagging, confirm the change the tag depends on is on `origin/main`.
