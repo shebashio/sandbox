@@ -27,7 +27,7 @@
 ## Get going
 
 ```bash
-brew install shebashio/tap/sbx        # or the signed .pkg from Releases
+brew install shebashio/tap/sbx        # Apple Silicon, macOS 14+
 sbx daemon install                    # start sbxd now and at every login
 sbx secret set anthropic              # stored in your keychain, never in the VM
 cd ~/code/myapp && sbx run claude .   # Claude Code, approval prompts off, safely boxed
@@ -36,7 +36,8 @@ cd ~/code/myapp && sbx run claude .   # Claude Code, approval prompts off, safel
 That's it. The first run pulls and verifies the template, builds its disk and
 installs Claude Code. After that, `sbx run` is back in seconds.
 
-> **No release yet?** Until `v0.1.0` is published, build from source:
+> **v0.1.0 is a prerelease:** signed ad hoc and shipped through Homebrew only.
+> A Developer ID signed, notarized `.pkg` follows. Or build from source:
 > [docs/development.md](docs/development.md#build-and-run-from-source-macos-apple-silicon).
 
 ## Why
