@@ -3,8 +3,9 @@
 //! Each sandbox is a Linux microVM booted directly from a kernel image with
 //! one virtio block root disk, a virtio console written to a log file, a
 //! virtio-vsock device for the host<->guest control channel, entropy and a
-//! memory balloon. **No network device is attached** in this milestone; the
-//! gateway (M4) adds one wired only to the userspace gateway.
+//! memory balloon. A spec with `network` also gets one virtio-net device on
+//! a file-handle attachment: a datagram socket whose host end the daemon's
+//! userspace gateway reads. The VM is never bridged or NATed by the host.
 //!
 //! Threading: Virtualization.framework requires every call on a
 //! `VZVirtualMachine` to happen on the serial dispatch queue it was created
@@ -30,10 +31,11 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
-    VZDiskImageStorageDeviceAttachment, VZFileHandleSerialPortAttachment,
-    VZGenericPlatformConfiguration, VZLinuxBootLoader, VZSharedDirectory, VZSingleDirectoryShare,
-    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
-    VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
+    VZDiskImageStorageDeviceAttachment, VZFileHandleNetworkDeviceAttachment,
+    VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration, VZLinuxBootLoader,
+    VZSharedDirectory, VZSingleDirectoryShare, VZVirtioBlockDeviceConfiguration,
+    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
+    VZVirtioFileSystemDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
     VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
     VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtualMachine,
     VZVirtualMachineConfiguration, VZVirtualMachineState,
@@ -70,6 +72,8 @@ type Vm = Retained<VZVirtualMachine>;
 struct Entry {
     spec: VmSpec,
     vm: Option<QueueBound<Vm>>,
+    /// Host end of the current boot's network socket, until taken.
+    network: Option<OwnedFd>,
 }
 
 /// The `vz` driver. See the crate docs.
@@ -104,10 +108,15 @@ fn path_str(p: &std::path::Path) -> Result<&str> {
         .ok_or_else(|| backend(format!("path is not UTF-8: {}", p.display())))
 }
 
-/// Builds and validates a VM configuration from a spec.
+/// Builds and validates a VM configuration from a spec. `network` is the VM
+/// end of the frame socket pair, given when `spec.network` is set; the
+/// configuration's file handle takes ownership of it.
 ///
 /// Must run on the driver queue (it is only called from queue closures).
-fn build_config(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>> {
+fn build_config(
+    spec: &VmSpec,
+    network: Option<OwnedFd>,
+) -> Result<Retained<VZVirtualMachineConfiguration>> {
     let kernel = NSURL::fileURLWithPath(&NSString::from_str(path_str(&spec.kernel)?));
     if spec.disks.is_empty() {
         return Err(backend("a VM needs at least a root disk"));
@@ -140,10 +149,13 @@ fn build_config(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>
         .open(&spec.console_log)?;
     let console_fd = console.into_raw_fd();
 
+    let network_fd = network.map(IntoRawFd::into_raw_fd);
+
     // SAFETY: plain object construction and property setters on objects
     // created here and not shared with any other thread; the configuration
-    // is copied by VZVirtualMachine's initializer. The console fd is owned
-    // and handed to NSFileHandle with closeOnDealloc, which closes it once.
+    // is copied by VZVirtualMachine's initializer. The console and network
+    // fds are owned and each handed to an NSFileHandle with closeOnDealloc,
+    // which closes it once.
     unsafe {
         let boot = VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &kernel);
         boot.setCommandLine(&NSString::from_str(&spec.cmdline));
@@ -220,6 +232,22 @@ fn build_config(spec: &VmSpec) -> Result<Retained<VZVirtualMachineConfiguration>
         cfg.setMemoryBalloonDevices(&NSArray::from_retained_slice(&[Retained::into_super(
             VZVirtioTraditionalMemoryBalloonDeviceConfiguration::new(),
         )]));
+
+        if let Some(fd) = network_fd {
+            let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(
+                NSFileHandle::alloc(),
+                fd,
+                true,
+            );
+            let attachment = VZFileHandleNetworkDeviceAttachment::initWithFileHandle(
+                VZFileHandleNetworkDeviceAttachment::alloc(),
+                &handle,
+            );
+            // The MAC defaults to a random locally administered address.
+            let nic = VZVirtioNetworkDeviceConfiguration::new();
+            nic.setAttachment(Some(&Retained::into_super(attachment)));
+            cfg.setNetworkDevices(&NSArray::from_retained_slice(&[Retained::into_super(nic)]));
+        }
 
         cfg.validateWithError()
             .map_err(|e| backend(format!("invalid VM configuration: {}", ns_error_text(&e))))?;
@@ -315,6 +343,7 @@ impl Driver for VzDriver {
             vsock: true,
             save_state: false,
             shared_dirs: true,
+            network: true,
         }
     }
 
@@ -353,6 +382,7 @@ impl Driver for VzDriver {
             Entry {
                 spec: spec.clone(),
                 vm: None,
+                network: None,
             },
         );
         Ok(())
@@ -384,11 +414,17 @@ impl Driver for VzDriver {
             }
         }
 
+        let (host_net, vm_net) = if spec.network {
+            let (host, vm) = sbx_driver::frame_socketpair()?;
+            (Some(host), Some(vm))
+        } else {
+            (None, None)
+        };
         let (tx, rx) = oneshot::channel::<Result<QueueBound<Vm>>>();
         let queue = self.queue.clone();
         self.queue.exec_async(move || {
             let reply = once(tx);
-            let cfg = match build_config(&spec) {
+            let cfg = match build_config(&spec, vm_net) {
                 Ok(c) => c,
                 Err(e) => return reply(Err(e)),
             };
@@ -417,6 +453,7 @@ impl Driver for VzDriver {
             let e = vms
                 .get_mut(id)
                 .ok_or_else(|| DriverError::NotFound(id.to_owned()))?;
+            e.network = host_net;
             e.vm.replace(vm)
         };
         if let Some(r) = replaced {
@@ -547,6 +584,16 @@ impl Driver for VzDriver {
         std_stream.set_nonblocking(true)?;
         let stream = tokio::net::UnixStream::from_std(std_stream)?;
         Ok(Box::new(stream))
+    }
+
+    async fn take_network(&self, id: &str) -> Result<OwnedFd> {
+        let mut vms = self.lock();
+        let e = vms
+            .get_mut(id)
+            .ok_or_else(|| DriverError::NotFound(id.to_owned()))?;
+        e.network
+            .take()
+            .ok_or_else(|| sbx_driver::no_network(id, e.spec.network))
     }
 }
 

@@ -9,6 +9,7 @@ members = [
   "crates/sbx-init",
   "crates/sbx-image",
   "crates/sbx-policy",
+  "crates/sbx-gateway",
 ]
 
 [workspace.package]
@@ -32,13 +33,14 @@ futures = "0.3.34"
 hex = "0.4.3"
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 libc = "0.2.191"
-nix = { version = "0.32.0", features = ["fs", "ioctl", "mount", "process", "reboot", "signal", "term", "hostname", "time", "user"] }
+nix = { version = "0.32.0", features = ["fs", "ioctl", "mount", "process", "reboot", "signal", "socket", "term", "hostname", "time", "user"] }
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-virtualization = "0.3.2"
 prost = "0.14.6"
 protox = "0.10.0"
 tar = { version = "0.4.47", default-features = false }
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-tcp-pause-synack", "socket-udp"] }
 sigstore = { version = "0.15.1", default-features = false, features = ["cosign", "rustls-tls", "sigstore-trust-root"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -59,6 +61,7 @@ sbx-proto = { path = "crates/sbx-proto" }
 sbx-driver = { path = "crates/sbx-driver" }
 sbx-image = { path = "crates/sbx-image" }
 sbx-policy = { path = "crates/sbx-policy" }
+sbx-gateway = { path = "crates/sbx-gateway" }
 driver-vz = { path = "crates/driver-vz" }
 
 [workspace.lints.rust]

@@ -249,7 +249,7 @@ fn read(path: &str) -> Result<String, String> {
 
 /// Writes `contents` to `path` through a temporary file and a rename, so a
 /// crash never leaves a truncated account database. Owner root.
-fn replace(path: &str, contents: &str, mode: u32) -> Result<(), String> {
+pub(crate) fn replace(path: &str, contents: &str, mode: u32) -> Result<(), String> {
     if fs::read_to_string(path).is_ok_and(|old| old == contents) {
         return Ok(());
     }

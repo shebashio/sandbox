@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boots a real microVM through sbxd and checks template verification and conversion, exec, exit
-# codes, the egress policy commands, workspace mounts and the agent user, --clone and fetching from it with
+# codes, the egress policy commands and the gateway that enforces them, workspace mounts and the agent user, --clone and fetching from it with
 # git-remote-sbx, stop and rm. The first run pulls the `base` image and builds its disk
 # in a builder VM, so it needs network access to ghcr.io and Sigstore's TUF CDN.
 # Uses a throwaway SBX_HOME so it never touches your sandboxes.
@@ -22,6 +22,7 @@ repo="$(mktemp -d)"
 log="${home}/sbxd.log"
 export SBX_HOME="${home}/h"
 cleanup() {
+  [[ -n "${http_pid:-}" ]] && kill "${http_pid}" 2>/dev/null || true
   [[ -n "${pid:-}" ]] && kill "${pid}" 2>/dev/null && wait "${pid}" 2>/dev/null || true
   rm -rf "${home}" "${work}" "${work2}" "${extra_ro}" "${extra_rw}" "${repo}"
 }
@@ -90,8 +91,40 @@ set +e; sbx exec -T "${name}" -- sh -c 'exit 3' < /dev/null; code=$?; set -e
 [[ "$(sbx exec -T "${name}" -- cat /proc/sys/kernel/hostname < /dev/null)" == "${name}" ]] || fail "hostname"
 skew=$(( $(sbx exec -T "${name}" -- date +%s < /dev/null) - $(date +%s) ))
 (( skew > -5 && skew < 5 )) || fail "guest clock is ${skew}s off the host"
+
+echo "==> network"
 nics="$(sbx exec -T "${name}" -- sh -c 'ls /sys/class/net | grep -vx lo || true' < /dev/null)"
-[[ -z "${nics}" ]] || fail "guest has network interfaces: ${nics}"
+[[ "${nics}" == eth0 ]] || fail "guest network interfaces: ${nics:-none}, want eth0"
+[[ "$(sbx exec -T "${name}" -- grep '^nameserver' /etc/resolv.conf < /dev/null)" == "nameserver 10.0.2.2" ]] \
+  || fail "resolv.conf does not name the gateway"
+# curl's exit codes: 6 could not resolve, 7 connection refused.
+gcurl() { set +e; sbx exec -T "${name}" -- curl -sS -m 10 -o /dev/null -w '%{http_code}' "$@" < /dev/null 2>/dev/null; echo " $?"; set -e; }
+[[ "$(gcurl https://api.github.com/zen)" == "200 0" ]] || fail "allowed HTTPS (balanced: api.github.com) failed"
+[[ "$(gcurl https://example.com/)" == *" 6" ]] || fail "a denied name resolved"
+sbx policy allow network example.com:443 >/dev/null || fail "policy allow example.com:443"
+[[ "$(gcurl https://example.com/)" == "200 0" ]] || fail "a newly allowed name is not reachable"
+[[ "$(gcurl http://example.com/)" == *" 7" ]] || fail "an allowed name on a denied port was not refused"
+sbx policy rm network --resource example.com:443 >/dev/null || fail "policy rm example.com:443"
+sbx policy reset --force >/dev/null && sbx policy init allow-all >/dev/null || fail "switch to allow-all"
+[[ "$(gcurl https://example.com/)" == "200 0" ]] || fail "allow-all does not allow example.com"
+for raw in http://169.254.169.254/ http://192.168.1.1/ http://10.0.2.2:22/ http://127.0.0.1/; do
+  [[ "$(gcurl "${raw}")" == *" 7" ]] || fail "${raw} reachable under allow-all"
+done
+if sbx exec -T -u root "${name}" -- sh -c 'command -v ping' < /dev/null >/dev/null; then
+  sbx exec -T -u root "${name}" -- ping -c 1 -W 2 1.1.1.1 < /dev/null >/dev/null 2>&1 && fail "ping got through"
+fi
+# The host, through host.docker.internal, only with a localhost:PORT rule.
+port=$(( 20000 + RANDOM % 20000 ))
+python3 -m http.server "${port}" --bind 127.0.0.1 --directory "${work}" >/dev/null 2>&1 &
+http_pid=$!
+sleep 1
+[[ "$(gcurl "http://host.docker.internal:${port}/")" == *" 7" ]] || fail "host port reachable without a localhost rule"
+sbx policy allow network "localhost:${port}" >/dev/null || fail "policy allow localhost:${port}"
+[[ "$(gcurl "http://host.docker.internal:${port}/")" == "200 0" ]] || fail "host port not reachable with a localhost rule"
+kill "${http_pid}" 2>/dev/null || true
+wait "${http_pid}" 2>/dev/null || true
+http_pid=
+sbx policy reset --force >/dev/null && sbx policy init balanced >/dev/null || fail "back to balanced"
 
 echo "==> workspaces"
 # Host paths as the guest sees them: canonical, so /var -> /private/var on macOS.

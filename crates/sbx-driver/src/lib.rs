@@ -9,6 +9,8 @@
 pub mod fake;
 
 use std::fmt::Debug;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -37,6 +39,10 @@ pub struct VmSpec {
     pub shares: Vec<Share>,
     /// File the guest console is written to.
     pub console_log: PathBuf,
+    /// Attach one virtio-net device whose other end is a datagram socket the
+    /// host takes with [`Driver::take_network`]. Nothing else is wired to it:
+    /// with no gateway reading it, the guest has no network at all.
+    pub network: bool,
 }
 
 /// A host directory the guest can mount (virtio-fs) under `tag`.
@@ -135,6 +141,30 @@ pub struct Caps {
     pub vsock: bool,
     pub save_state: bool,
     pub shared_dirs: bool,
+    /// Can attach a network device wired to the host ([`VmSpec::network`]).
+    pub network: bool,
+}
+
+/// Largest Ethernet frame on a VM's network socket: a 1500-byte MTU plus the
+/// 14-byte header (no FCS, no VLAN tag).
+pub const MAX_FRAME: usize = 1514;
+
+/// Send buffer of each end of [`frame_socketpair`]. Virtualization.framework
+/// wants the receive buffer at least twice this, and suggests four times.
+const FRAME_SNDBUF: usize = 1024 * 1024;
+const FRAME_RCVBUF: usize = 4 * FRAME_SNDBUF;
+
+/// A connected pair of datagram sockets that carry one Ethernet frame per
+/// message: `(host, vm)`. The VM end goes to the hypervisor's network device,
+/// the host end to the gateway. Both are close-on-exec.
+pub fn frame_socketpair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    use nix::sys::socket::{setsockopt, sockopt};
+    let (host, vm) = UnixDatagram::pair()?;
+    for s in [&host, &vm] {
+        setsockopt(s, sockopt::SndBuf, &FRAME_SNDBUF).map_err(std::io::Error::from)?;
+        setsockopt(s, sockopt::RcvBuf, &FRAME_RCVBUF).map_err(std::io::Error::from)?;
+    }
+    Ok((host.into(), vm.into()))
 }
 
 /// One host readiness check (e.g. "virtualization supported").
@@ -189,4 +219,42 @@ pub trait Driver: Send + Sync + Debug {
     async fn delete(&self, id: &str) -> Result<()>;
     /// Opens a stream to `port` inside the running guest.
     async fn connect(&self, id: &str, port: u32) -> Result<BoxConn>;
+    /// The host end of a running VM's network device (see
+    /// [`VmSpec::network`] and [`frame_socketpair`]). Each boot makes a new
+    /// pair, and its host end is handed out once: a second call before the
+    /// next start is [`DriverError::InvalidState`].
+    async fn take_network(&self, id: &str) -> Result<OwnedFd>;
+}
+
+/// The error for [`Driver::take_network`] when there is nothing to take.
+pub fn no_network(id: &str, network: bool) -> DriverError {
+    if network {
+        DriverError::InvalidState {
+            id: id.to_owned(),
+            state: "running with its network already taken".into(),
+            action: "take_network",
+            needed: "just started",
+        }
+    } else {
+        DriverError::Invalid(format!("VM {id} was created without a network device"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    #[test]
+    fn frame_socketpair_carries_whole_frames() {
+        let (host, vm) = super::frame_socketpair().unwrap();
+        let host = std::os::unix::net::UnixDatagram::from(host);
+        let vm = std::os::unix::net::UnixDatagram::from(vm);
+        let frame = vec![0xab; super::MAX_FRAME];
+        vm.send(&frame).unwrap();
+        vm.send(b"short").unwrap();
+        let mut buf = [0u8; 4096];
+        assert_eq!(host.recv(&mut buf).unwrap(), super::MAX_FRAME);
+        assert_eq!(host.recv(&mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], b"short");
+    }
 }

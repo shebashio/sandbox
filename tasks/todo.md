@@ -87,14 +87,14 @@ Slice 1 — policy (no networking yet)
 - [x] `sbx run` with no policy: prompt for a preset on a terminal, otherwise refuse with the `sbx policy init` hint (Docker: "networks remain blocked until their egress policy is installed")
 
 Slice 2 — gateway (guest gets a network)
-- [ ] Kernel: `CONFIG_NETDEVICES`, `CONFIG_VIRTIO_NET`, `CONFIG_IP_PNP`; guest address static via kernel `ip=` (no DHCP); sbx-init writes a read-only `/etc/resolv.conf`
-- [ ] `VmSpec.network`; driver-vz: `VZVirtioNetworkDeviceConfiguration` + `VZFileHandleNetworkDeviceAttachment` on one end of a `SOCK_DGRAM` socketpair (one frame per datagram); fake driver: in-memory pipe
-- [ ] `sbx-gateway` crate in sbxd: `smoltcp` interface on the frame pipe (ARP, IPv4; IPv6/UDP/ICMP dropped), per-flow TCP sockets created on SYN, relayed to host sockets with tokio
-- [ ] DNS on the gateway (`hickory-proto` parsing): A answers only for names an allow rule matches, as **fake IPs** from 198.18.0.0/15 mapped to the name per sandbox; NXDOMAIN otherwise; AAAA empty. A flow to a fake IP is checked by its name and the gateway resolves it on the host at connect time, so policy is exact per name (no shared-IP leak, as Docker has) and DNS rebinding cannot reach hard-denied addresses (checked on the resolved IP)
+- [x] Kernel: `CONFIG_NETDEVICES`, `CONFIG_VIRTIO_NET`, `CONFIG_IP_PNP`; guest address static via kernel `ip=` (no DHCP); sbx-init writes a root-owned `/etc/resolv.conf` from `sbx.dns=`
+- [x] `VmSpec.network`, `Driver::take_network`; driver-vz: `VZVirtioNetworkDeviceConfiguration` + `VZFileHandleNetworkDeviceAttachment` on one end of a `SOCK_DGRAM` socketpair (one frame per datagram), a new pair per boot; fake driver: a real socketpair, guest end for tests
+- [x] `sbx-gateway` crate in sbxd: `smoltcp` interface on the frame pipe (ARP, IPv4; IPv6/UDP/ICMP/fragments dropped by a filter first), per-flow TCP sockets created on SYN with the SYN-ACK held until upstream connects, relayed to host sockets with tokio
+- [x] DNS on the gateway (own minimal codec instead of `hickory-proto`: one question, A only): A answers only for names an allow rule matches, as **fake IPs** from 198.18.0.0/15 mapped to the name per sandbox; NXDOMAIN otherwise; AAAA empty. A flow to a fake IP is checked by its name and the gateway resolves it on the host at connect time, so policy is exact per name (no shared-IP leak, as Docker has) and DNS rebinding cannot reach hard-denied addresses (checked on the resolved IP)
 - [ ] cargo-fuzz targets (nightly, outside the workspace) for the frame, DNS and SNI parsers and `sbx-policy` resources
-- [ ] TLS ClientHello SNI peeked (parser fuzzed): an SNI that differs from the flow's name must be allowed too (no domain fronting past the policy); raw-IP flows need an IP/CIDR rule
-- [ ] `host.docker.internal` → host loopback only for ports a `localhost:PORT` rule allows
-- [ ] Smoke: allowed HTTPS works, denied host is NXDOMAIN, allowed name on denied port refused, metadata IP and RFC1918 refused under `allow-all`, `ping` fails
+- [x] TLS ClientHello SNI peeked (randomized no-panic tests; fuzzing above): an SNI that differs from the flow's name must be allowed too (no domain fronting past the policy); raw-IP flows need an IP/CIDR rule
+- [x] `host.docker.internal` → host loopback only for ports a `localhost:PORT` rule allows
+- [x] Smoke: allowed HTTPS works, denied host is NXDOMAIN, allowed name on denied port refused, metadata IP and RFC1918 refused under `allow-all`, `ping` fails
 
 Slice 3 — audit and log
 - [ ] Per-connection event (sandbox, host, SNI, port, rule, verdict, reason, bytes up/down, duration), structured log + in-memory aggregate

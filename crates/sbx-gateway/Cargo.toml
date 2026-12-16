@@ -1,0 +1,19 @@
+[package]
+name = "sbx-gateway"
+description = "SHE BASH Sandbox egress gateway: a userspace TCP/IP stack on a VM's only network device, enforcing the egress policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+libc.workspace = true
+sbx-policy.workspace = true
+smoltcp.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

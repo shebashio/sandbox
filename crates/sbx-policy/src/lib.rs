@@ -9,6 +9,12 @@
 //!   or cloud metadata.
 //! - No policy at all means no network: [`Policy::check`] denies everything
 //!   until a preset is chosen.
+//! - A name is checked twice: as the sandbox asked for it ([`Policy::check`]),
+//!   then each address the host resolves it to ([`Policy::check_resolved`]),
+//!   so DNS rebinding cannot turn an allowed name into a private address.
+//! - The host itself is reachable only on ports an allow rule names exactly
+//!   as `localhost:PORT` ([`Policy::check_host_loopback`]); `**` never covers
+//!   it.
 //!
 //! This crate does no I/O. sbxd stores a [`Policy`] and asks it about each
 //! connection and each DNS name.
@@ -26,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 pub use net::{Cidr, hard_deny};
 pub use presets::Preset;
-pub use resource::{Destination, Resource};
+pub use resource::{Destination, HostPattern, Resource, Target};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
@@ -250,6 +256,74 @@ impl Policy {
         Verdict::deny("no matching allow rule (default deny)")
     }
 
+    /// Whether a connection already allowed by name may use `ip`, one address
+    /// the name resolved to on the host: not if the address is hard-denied, or
+    /// an address (CIDR) deny rule covers it on `port`. Address allow rules
+    /// are not needed here; the name's own rule allowed the connection.
+    pub fn check_resolved(
+        &self,
+        ip: std::net::IpAddr,
+        port: u16,
+        sandbox: Option<&str>,
+    ) -> Verdict {
+        if !self.is_initialised() {
+            return Verdict::deny("no egress policy (run `sbx policy init`)");
+        }
+        if let Some(why) = hard_deny(ip) {
+            return Verdict::deny(format!("always blocked: resolved to {why}"));
+        }
+        let dest = Destination::Ip(ip);
+        let deny = self.rules_for(sandbox).find(|r| {
+            r.decision == Decision::Deny
+                && matches!(r.resource.target, Target::Net(_))
+                && r.resource.matches(&dest, Some(port))
+        });
+        match deny {
+            Some(r) => Verdict {
+                allowed: false,
+                rule: Some(r.clone()),
+                reason: format!("resolved to {ip}, denied by rule"),
+            },
+            None => Verdict {
+                allowed: true,
+                rule: None,
+                reason: "resolved address allowed".into(),
+            },
+        }
+    }
+
+    /// Whether the sandbox may reach the host's own `port` (through
+    /// `host.docker.internal`): only with an allow rule written exactly
+    /// `localhost:PORT`, and no deny rule for it. Wildcards, `**` and
+    /// port-less rules never open the host.
+    pub fn check_host_loopback(&self, port: u16, sandbox: Option<&str>) -> Verdict {
+        if !self.is_initialised() {
+            return Verdict::deny("no egress policy (run `sbx policy init`)");
+        }
+        let exact = |r: &&Rule, d: Decision| {
+            r.decision == d
+                && r.resource.port == Some(port)
+                && r.resource.target == Target::Host(HostPattern::Exact("localhost".into()))
+        };
+        if let Some(r) = self.rules_for(sandbox).find(|r| exact(r, Decision::Deny)) {
+            return Verdict {
+                allowed: false,
+                rule: Some(r.clone()),
+                reason: "denied by rule".into(),
+            };
+        }
+        match self.rules_for(sandbox).find(|r| exact(r, Decision::Allow)) {
+            Some(r) => Verdict {
+                allowed: true,
+                rule: Some(r.clone()),
+                reason: "allowed by rule".into(),
+            },
+            None => Verdict::deny(format!(
+                "the host is reachable only with an allow rule for localhost:{port}"
+            )),
+        }
+    }
+
     /// Whether the sandbox's DNS should answer for `host` at all: some allow
     /// rule covers it on some port, and no deny rule covers it on every port.
     /// Everything else is NXDOMAIN.
@@ -441,6 +515,65 @@ mod tests {
             .unwrap();
         assert!(p.resolves("ok.example.com", None));
         assert!(!p.resolves("not a name", None));
+    }
+
+    #[test]
+    fn resolved_addresses_are_checked_again() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let mut p = Policy::init(Preset::AllowAll);
+        // A public answer is fine; a rebinding answer is not, even under
+        // allow-all; nor one an address deny rule covers.
+        assert!(p.check_resolved(ip("140.82.112.3"), 443, None).allowed);
+        for bad in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.1.2.3",
+            "::1",
+            "::ffff:192.168.1.1",
+        ] {
+            let v = p.check_resolved(ip(bad), 443, None);
+            assert!(!v.allowed, "{bad}");
+            assert!(
+                v.reason.starts_with("always blocked"),
+                "{bad}: {}",
+                v.reason
+            );
+        }
+        p.add(Decision::Deny, res("203.0.113.0/24:443"), None)
+            .unwrap();
+        let v = p.check_resolved(ip("203.0.113.9"), 443, None);
+        assert!(!v.allowed);
+        assert_eq!(v.rule.unwrap().resource, res("203.0.113.0/24:443"));
+        assert!(p.check_resolved(ip("203.0.113.9"), 80, None).allowed);
+        // A deny on a name says nothing about addresses.
+        p.add(Decision::Deny, res("bad.example"), None).unwrap();
+        assert!(p.check_resolved(ip("140.82.112.3"), 443, None).allowed);
+        assert!(
+            !Policy::default()
+                .check_resolved(ip("140.82.112.3"), 443, None)
+                .allowed
+        );
+    }
+
+    #[test]
+    fn the_host_needs_an_exact_localhost_rule() {
+        let mut p = Policy::init(Preset::AllowAll);
+        assert!(
+            !p.check_host_loopback(8080, None).allowed,
+            "** must not open the host"
+        );
+        p.add(Decision::Allow, res("localhost"), None).unwrap();
+        assert!(!p.check_host_loopback(8080, None).allowed, "port-less rule");
+        p.add(Decision::Allow, res("*.localhost:8080"), None)
+            .unwrap();
+        assert!(!p.check_host_loopback(8080, None).allowed, "wildcard");
+        p.add(Decision::Allow, res("localhost:8080"), Some("sb1".into()))
+            .unwrap();
+        assert!(p.check_host_loopback(8080, Some("sb1")).allowed);
+        assert!(!p.check_host_loopback(8080, Some("sb2")).allowed);
+        assert!(!p.check_host_loopback(8081, Some("sb1")).allowed);
+        p.add(Decision::Deny, res("localhost:8080"), None).unwrap();
+        assert!(!p.check_host_loopback(8080, Some("sb1")).allowed);
     }
 
     #[test]

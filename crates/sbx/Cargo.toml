@@ -25,6 +25,7 @@ tower.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 sbx-driver.workspace = true
+sbx-gateway.workspace = true
 sbx-proto.workspace = true
 sbxd = { path = "../sbxd" }
 tempfile.workspace = true

@@ -5,8 +5,16 @@
 //! in-memory pipe whose other end is served by [`FakeGuest`], a `Guest`
 //! implementation that never runs host commands: `Exec` reports the argv it
 //! was given, echoes stdin back, and exits 0.
+//!
+//! A VM made with [`VmSpec::network`] gets a real [`frame_socketpair`] at each
+//! start. The host end is [`Driver::take_network`]'s, as on a real backend;
+//! tests take the other end with [`FakeDriver::take_guest_network`] and play
+//! the guest's network stack on it.
+//!
+//! [`frame_socketpair`]: crate::frame_socketpair
 
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -28,10 +36,18 @@ use crate::{BoxConn, Caps, Driver, DriverError, HostCheck, Result, StopMode, VmS
 pub struct FakeDriver {
     vms: Arc<Mutex<Vms>>,
     prepared: Arc<Mutex<Prepared>>,
+    nets: Mutex<HashMap<String, Net>>,
 }
 
 type Vms = HashMap<String, (VmSpec, VmStatus)>;
 type Prepared = HashMap<String, PrepareWorkspacesRequest>;
+
+/// One boot's frame socket pair; each end is taken once.
+#[derive(Debug)]
+struct Net {
+    host: Option<OwnedFd>,
+    guest: Option<OwnedFd>,
+}
 
 impl FakeDriver {
     pub fn new() -> Self {
@@ -42,6 +58,13 @@ impl FakeDriver {
     pub fn prepared(&self, id: &str) -> Option<PrepareWorkspacesRequest> {
         let p = self.prepared.lock().unwrap_or_else(|p| p.into_inner());
         p.get(id).cloned()
+    }
+
+    /// The guest end of a running VM's network device, for a test to play
+    /// the guest on. Taken once per boot.
+    pub fn take_guest_network(&self, id: &str) -> Option<OwnedFd> {
+        let mut nets = self.nets.lock().unwrap_or_else(|p| p.into_inner());
+        nets.get_mut(id).and_then(|n| n.guest.take())
     }
 
     /// The spec a VM was created with, for tests to inspect.
@@ -77,6 +100,7 @@ impl Driver for FakeDriver {
             vsock: true,
             save_state: false,
             shared_dirs: true,
+            network: true,
         }
     }
 
@@ -99,26 +123,43 @@ impl Driver for FakeDriver {
     }
 
     async fn start(&self, id: &str) -> Result<()> {
-        self.with_vm(id, |s| match s {
+        let network = self.spec(id).is_some_and(|s| s.network);
+        let booted = self.with_vm(id, |s| match s {
             VmStatus::Stopped | VmStatus::Error(_) => {
                 *s = VmStatus::Running;
-                Ok(())
+                Ok(true)
             }
-            VmStatus::Running => Ok(()),
+            VmStatus::Running => Ok(false),
             other => Err(DriverError::InvalidState {
                 id: id.to_owned(),
                 state: state_name(other),
                 action: "start",
                 needed: "stopped",
             }),
-        })
+        })?;
+        if booted && network {
+            let (host, guest) = crate::frame_socketpair()?;
+            let mut nets = self.nets.lock().unwrap_or_else(|p| p.into_inner());
+            nets.insert(
+                id.to_owned(),
+                Net {
+                    host: Some(host),
+                    guest: Some(guest),
+                },
+            );
+        }
+        Ok(())
     }
 
     async fn stop(&self, id: &str, _mode: StopMode) -> Result<()> {
         self.with_vm(id, |s| {
             *s = VmStatus::Stopped;
             Ok(())
-        })
+        })?;
+        // Powering off unplugs the NIC: the gateway sees its socket close.
+        let mut nets = self.nets.lock().unwrap_or_else(|p| p.into_inner());
+        nets.remove(id);
+        Ok(())
     }
 
     async fn status(&self, id: &str) -> Result<VmStatus> {
@@ -126,6 +167,10 @@ impl Driver for FakeDriver {
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
+        self.nets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
         let mut vms = self.vms.lock().unwrap_or_else(|p| p.into_inner());
         vms.remove(id)
             .map(|_| ())
@@ -164,6 +209,17 @@ impl Driver for FakeDriver {
             }
         });
         Ok(Box::new(client))
+    }
+
+    async fn take_network(&self, id: &str) -> Result<OwnedFd> {
+        let network = self
+            .spec(id)
+            .ok_or_else(|| DriverError::NotFound(id.to_owned()))?
+            .network;
+        let mut nets = self.nets.lock().unwrap_or_else(|p| p.into_inner());
+        nets.get_mut(id)
+            .and_then(|n| n.host.take())
+            .ok_or_else(|| crate::no_network(id, network))
     }
 }
 
@@ -289,7 +345,40 @@ mod tests {
             disks: vec![crate::Disk::read_write("/r")],
             shares: Vec::new(),
             console_log: "/c".into(),
+            network: false,
         }
+    }
+
+    #[tokio::test]
+    async fn network_pair_per_boot() {
+        use std::os::unix::net::UnixDatagram;
+        let d = FakeDriver::new();
+        d.create(&spec("off")).await.unwrap();
+        d.start("off").await.unwrap();
+        assert!(matches!(
+            d.take_network("off").await,
+            Err(DriverError::Invalid(_))
+        ));
+
+        let mut on = spec("on");
+        on.network = true;
+        d.create(&on).await.unwrap();
+        d.start("on").await.unwrap();
+        let host = UnixDatagram::from(d.take_network("on").await.unwrap());
+        let guest = UnixDatagram::from(d.take_guest_network("on").unwrap());
+        assert!(matches!(
+            d.take_network("on").await,
+            Err(DriverError::InvalidState { .. })
+        ));
+        guest.send(b"frame").unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(host.recv(&mut buf).unwrap(), 5);
+
+        // Stopping closes the VM side; a new boot brings a new pair.
+        drop(guest);
+        d.stop("on", StopMode::Force).await.unwrap();
+        d.start("on").await.unwrap();
+        assert!(d.take_network("on").await.is_ok());
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sbx_driver::{Disk, Driver, DriverError, StopMode, VmSpec, VmStatus};
+use sbx_gateway::{Gateway, HostNetwork, Upstream};
 use sbx_proto::v1::guest_client::GuestClient;
 use sha2::{Digest, Sha256};
 use tonic::transport::Channel;
@@ -84,8 +85,11 @@ pub struct Daemon {
     pub driver: Arc<dyn Driver>,
     pub templates: Arc<dyn Templates>,
     /// Egress policy for every sandbox.
-    pub policy: PolicyStore,
+    pub policy: Arc<PolicyStore>,
     store: Store,
+    /// The egress gateway of each running sandbox, its only network.
+    gateways: Mutex<HashMap<String, Gateway>>,
+    upstream: Arc<dyn Upstream>,
     /// Serialises lifecycle operations per sandbox id.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -177,15 +181,43 @@ impl Daemon {
         templates: Arc<dyn Templates>,
     ) -> Result<Self> {
         let store = Store::load(&paths.state_file)?;
-        let policy = PolicyStore::load(&paths.policy_file)?;
+        let policy = Arc::new(PolicyStore::load(&paths.policy_file)?);
         Ok(Self {
             paths,
             driver,
             templates,
             policy,
             store,
+            gateways: Mutex::new(HashMap::new()),
+            upstream: Arc::new(HostNetwork),
             locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn gateways(&self) -> std::sync::MutexGuard<'_, HashMap<String, Gateway>> {
+        self.gateways.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Connects a just-started VM's network device to a new gateway,
+    /// replacing (and so stopping) any left from an earlier boot.
+    async fn attach_gateway(&self, id: &str) -> Result<()> {
+        let frames = self.driver.take_network(id).await?;
+        let gateway = Gateway::spawn(
+            frames,
+            sbx_gateway::Config {
+                sandbox: id.to_owned(),
+                policy: self.policy.clone(),
+                upstream: self.upstream.clone(),
+            },
+        )
+        .map_err(io_err("starting the network gateway"))?;
+        self.gateways().insert(id.to_owned(), gateway);
+        Ok(())
+    }
+
+    /// Stops a sandbox's gateway, and with it every connection it relays.
+    fn detach_gateway(&self, id: &str) {
+        self.gateways().remove(id);
     }
 
     /// Registers every stored sandbox with the driver. VMs do not outlive
@@ -210,6 +242,8 @@ impl Daemon {
     fn vm_spec(&self, rec: &Record) -> VmSpec {
         let dir = self.paths.sandbox_dir(&rec.id);
         let mut cmdline = cmdline(&rec.id, &rec.name, true);
+        cmdline.push(' ');
+        cmdline.push_str(&sbx_gateway::guest_cmdline());
         let mut disks = vec![Disk::read_write(dir.join(ROOT_DISK))];
         // Sandboxes made before state disks existed have none.
         let state = dir.join(STATE_DISK);
@@ -226,6 +260,7 @@ impl Daemon {
             disks,
             shares: workspaces::shares(rec),
             console_log: dir.join("console.log"),
+            network: true,
         }
     }
 
@@ -406,6 +441,7 @@ impl Daemon {
         self.driver.start(&rec.id).await?;
         info!(event = "sandbox.start", sandbox = %rec.id);
         let ready = async {
+            self.attach_gateway(&rec.id).await?;
             guest::wait_ready(&self.driver, &rec.id, BOOT_TIMEOUT).await?;
             guest::prepare_workspaces(
                 &self.driver,
@@ -420,6 +456,7 @@ impl Daemon {
         };
         if let Err(e) = ready.await {
             let _ = self.driver.stop(&rec.id, StopMode::Force).await;
+            self.detach_gateway(&rec.id);
             return Err(Error::Unavailable(format!(
                 "{e}; guest console log: {}",
                 console.display()
@@ -446,6 +483,7 @@ impl Daemon {
         } else {
             guest::power_off(&self.driver, id, SHUTDOWN_TIMEOUT).await?
         };
+        self.detach_gateway(id);
         if mode != "already" {
             info!(event = "sandbox.stop", sandbox = %id, mode);
         }
@@ -471,6 +509,7 @@ impl Daemon {
             Ok(()) | Err(DriverError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
         }
+        self.detach_gateway(&rec.id);
         let dir = self.paths.sandbox_dir(&rec.id);
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(io_err(format!("removing {}", dir.display())))?;
