@@ -157,3 +157,11 @@ Open, not blocking M2:
 - Org Chainguard registry (`cgr.dev/shebash.io`) needs a pull token; the build uses public `cgr.dev/chainguard/wolfi-base` pinned by digest.
 - Base template has no `mount` binary, so a guest-root remount of a `:ro` share can't be smoke-tested; the VZ share is created read-only regardless.
 - `sbx` is also the name of Docker's sandbox CLI; revisit before public release.
+
+### M7 (2026-12-16)
+Verified on Apple Silicon, macOS 27.2: `make lint test deny` green (193 tests), `make smoke` and `make smoke-agent` PASS, `make pkg` builds, and the packaged (release, ad hoc signed) binaries boot a VM from an unpacked prefix with the audit chain intact.
+
+- Fast resume: stop → start 283 ms with tmpfs intact when the session is unlocked. With the screen locked, Virtualization cannot use its Secure Enclave key for the saved state (SEP error -25308, reported as "permission denied"), so start cold-boots; both smokes check that fallback when locked. The resume of a running Docker container (agent smoke) was verified only through that fallback overnight; rerun `make smoke-agent` unlocked to see the container survive.
+- Audit log: chain, rotation, torn-tail recovery and tamper detection unit-tested; vm-smoke checks `sbx audit verify`, the expected event kinds, owner-only mode, and that a stored secret's value is absent.
+- launchd agent: plist generated and linted (`plutil`) in tests; not loaded on this Mac.
+- Release workflow: actionlint clean; not run (no tag pushed). Signing and notarization need Developer ID certificates and notary credentials as repository secrets; the tap needs a `shebashio/homebrew-tap` repository.

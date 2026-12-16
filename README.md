@@ -6,7 +6,7 @@ disk, no path back to the host. CLI `sbx`, daemon `sbxd`. Rust throughout.
 Design: [docs/design.md](docs/design.md) · Plan: [tasks/todo.md](tasks/todo.md) ·
 Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 
-> Status: **M0–M6 done, M7 in progress** — daemon, API, CLI, fake driver, a
+> Status: **M0–M7 done** (release signing awaits Developer ID secrets) — daemon, API, CLI, fake driver, a
 > real Virtualization.framework microVM on Apple Silicon with exec/shell over
 > vsock, templates pulled from OCI registries and turned into disks in a
 > builder VM after their cosign signature is verified, a per-sandbox state
