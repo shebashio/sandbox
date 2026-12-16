@@ -106,10 +106,10 @@ sbx policy allow network example.com:443 >/dev/null || fail "policy allow exampl
 [[ "$(gcurl https://example.com/)" == "200 0" ]] || fail "a newly allowed name is not reachable"
 [[ "$(gcurl http://example.com/)" == *" 7" ]] || fail "an allowed name on a denied port was not refused"
 sbx policy rm network --resource example.com:443 >/dev/null || fail "policy rm example.com:443"
-log="$(sbx policy log "${name}")"
-[[ "$(sed -n '/^BLOCKED/,/^ALLOWED/p' <<<"${log}")" == *"example.com (lookup)"* ]] || fail "policy log: denied lookup not under BLOCKED: ${log}"
-[[ "$(sed -n '/^BLOCKED/,/^ALLOWED/p' <<<"${log}")" == *"example.com:80 "* ]] || fail "policy log: denied port not under BLOCKED: ${log}"
-[[ "$(sed -n '/^ALLOWED/,$p' <<<"${log}")" == *"api.github.com:443"* ]] || fail "policy log: allowed HTTPS not under ALLOWED: ${log}"
+plog="$(sbx policy log "${name}")"
+[[ "$(sed -n '/^BLOCKED/,/^ALLOWED/p' <<<"${plog}")" == *"example.com (lookup)"* ]] || fail "policy log: denied lookup not under BLOCKED: ${plog}"
+[[ "$(sed -n '/^BLOCKED/,/^ALLOWED/p' <<<"${plog}")" == *"example.com:80 "* ]] || fail "policy log: denied port not under BLOCKED: ${plog}"
+[[ "$(sed -n '/^ALLOWED/,$p' <<<"${plog}")" == *"api.github.com:443"* ]] || fail "policy log: allowed HTTPS not under ALLOWED: ${plog}"
 sbx policy log --json | python3 -c '
 import json, sys
 log = json.load(sys.stdin)
