@@ -53,6 +53,10 @@ use sbx_policy::Policy;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
+
 pub use dns::FAKE_POOL;
 pub use events::{ConnEvent, EventSink, NoEvents, RuleRef};
 pub use upstream::{Conn, HostNetwork, Upstream};

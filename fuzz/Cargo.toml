@@ -1,0 +1,53 @@
+[package]
+name = "sbx-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "LicenseRef-SHEBASH-Proprietary"
+description = "cargo-fuzz targets for the gateway's parsers and the egress policy (nightly only)"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+sbx-gateway = { path = "../crates/sbx-gateway", features = ["fuzzing"] }
+sbx-policy = { path = "../crates/sbx-policy" }
+
+# Not part of the main workspace: it builds only on nightly.
+[workspace]
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sni"
+path = "fuzz_targets/sni.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_resource"
+path = "fuzz_targets/policy_resource.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_check"
+path = "fuzz_targets/policy_check.rs"
+test = false
+doc = false
+bench = false

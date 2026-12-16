@@ -11,6 +11,8 @@ members = [
   "crates/sbx-policy",
   "crates/sbx-gateway",
 ]
+# Coverage-guided fuzzing needs nightly; its own crate and lockfile (see fuzz/).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

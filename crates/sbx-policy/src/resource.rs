@@ -87,7 +87,9 @@ impl fmt::Display for Destination {
 }
 
 /// Lowercase, trailing dot removed, every label `[a-z0-9_-]{1,63}` not
-/// starting or ending with `-`.
+/// starting or ending with `-`, and the last label not all digits: no host
+/// name has a numeric top-level label (RFC 3696 §2), and accepting one would
+/// let `1.2.3.4.` be a host while `1.2.3.4` is an address.
 pub fn normalise_host(s: &str) -> Result<String, PolicyError> {
     let h = s.strip_suffix('.').unwrap_or(s).to_ascii_lowercase();
     if h.is_empty() || h.len() > MAX_HOST {
@@ -106,6 +108,14 @@ pub fn normalise_host(s: &str) -> Result<String, PolicyError> {
                 "{s:?} is not a host name (label {label:?})"
             )));
         }
+    }
+    if h.rsplit('.')
+        .next()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(PolicyError::Invalid(format!(
+            "{s:?} is not a host name (it ends in a number); write an IP address as a.b.c.d or a CIDR"
+        )));
     }
     Ok(h)
 }
@@ -281,6 +291,9 @@ mod tests {
             ("[2001:db8::1]:22", "[2001:db8::1]:22"),
             ("2001:db8::/32", "2001:db8::/32"),
             ("[2001:db8::1]", "2001:db8::1/128"),
+            ("1password.com", "1password.com"),
+            ("123.example.com", "123.example.com"),
+            ("example.c0m", "example.c0m"),
         ] {
             assert_eq!(r(input).to_string(), canon, "{input}");
             assert_eq!(r(canon), r(input), "{canon}");
@@ -308,6 +321,14 @@ mod tests {
             "[::1]x",
             "example.com:+1",
             "example.com:080",
+            // A name that ends in a number would print as an IP address
+            // (or as nothing like one) and re-parse as something else.
+            "66.7.66.7.",
+            "1.2.3.4.",
+            "1.2.3",
+            "*.0",
+            "**.10:443",
+            "example.123",
         ] {
             assert!(
                 bad.parse::<Resource>().is_err(),

@@ -4,3 +4,9 @@
 *.img
 *.log
 .DS_Store
+
+# cargo-fuzz (fuzz/ is its own crate)
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage

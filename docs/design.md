@@ -340,8 +340,14 @@ sandbox, started by sbxd after the VM boots and stopped with it.
   follows is).
 
 Parsers (frame, DNS, SNI) have randomized and mutated-input no-panic tests on
-stable Rust; coverage-guided `cargo-fuzz` targets need a nightly toolchain and
-are still to do. `crates/sbx-gateway/tests/gateway.rs` plays the guest with a
+stable Rust. Coverage-guided `cargo-fuzz` targets (`fuzz/`, outside the
+workspace, nightly only) cover the frame classifier, the SNI peek, the DNS
+resolver under a policy, and `sbx-policy`'s resource parser and `check`. Each
+asserts invariants, not only absence of panics; the gateway exposes its
+internals to them through a hidden `fuzzing` feature. The first runs found
+that a host name ending in a number (`66.7.66.7.`) parsed as a host pattern
+but printed as an IP address; names whose last label is all digits are now
+refused (RFC 3696 §2). CI fuzzes each target for 30 seconds. `crates/sbx-gateway/tests/gateway.rs` plays the guest with a
 second smoltcp stack over a real socket pair.
 
 **Audit (slice 3, as built)**: sbxd's `ConnLog` is the sink. It folds events
