@@ -1,0 +1,316 @@
+# User guide
+
+Everything `sbx` does, by task. New here? The [README](../README.md) has the two-minute version.
+
+## Install (macOS 14+, Apple Silicon)
+
+From a release: the signed, notarized `sbx-<version>-darwin-arm64.pkg`
+installs `sbx`, `sbxd` and `git-remote-sbx` into `/usr/local/bin` and the guest into
+`/usr/local/share/sbx/guest`; or, from the Homebrew tap, `brew install
+shebashio/tap/sbx`. Then start the daemon at login and check the machine:
+
+```bash
+sbx daemon install    # launchd agent ~/Library/LaunchAgents/io.shebash.sbxd.plist; logs in ~/Library/Logs/sbx/
+sbx daemon status
+sbx doctor
+```
+
+`sbx daemon install --print` shows the agent's plist without installing it;
+`sbx daemon uninstall` stops and removes it (`brew services start sbx` is the
+Homebrew equivalent). The agent runs only in your logged-in GUI session,
+where sbxd can use your keychain and resume saved VMs. To remove the `.pkg`:
+`sbx daemon uninstall`, then `sudo rm /usr/local/bin/sbx /usr/local/bin/sbxd /usr/local/bin/git-remote-sbx`,
+`sudo rm -r /usr/local/share/sbx` and `sudo pkgutil --forget io.shebash.sbx`.
+Your sandboxes stay in `~/Library/Application Support/sbx` until you delete it.
+
+## Everyday commands
+
+```bash
+sbx run base ~/code/myproject                 # create or resume, boot, open a shell
+sbx ls
+sbx exec myproject-base -- uname -a
+sbx exec -u root myproject-base -- id
+sbx shell myproject-base
+sbx stop myproject-base                       # saves the VM; sbx start resumes it
+sbx rm myproject-base                         # deletes its disks; --force if running
+# extra workspaces: PATH[:TARGET][:ro]
+sbx run base ~/code/myproject ~/code/lib:ro ~/data:/opt/data
+```
+
+`sbx run` in the same folder resumes the same sandbox (its id is a hash of the
+workspace path and template). Its name is `<folder>-<template>` unless you
+pass `--name`.
+
+## Workspaces
+
+The primary workspace (first path, default `.`) is shared into the VM with
+virtio-fs at the **same absolute path**, read-write and live both ways, and is
+the default working directory. Extra paths are `PATH[:TARGET][:ro]`. Commands
+run as `agent` (passwordless sudo, home `/home/agent` on the state disk) with
+your uid/gid, so files it writes are yours; `-u root` runs as root, `-w DIR`
+picks the working directory. Extra mounts are fixed when the sandbox is created:
+`sbx rm` it to change them. See [design §6](design.md#6-workspace).
+
+`--clone` gives the agent its own copy instead of your live folder (git
+repositories only, as in Docker Sandboxes). Your repository is shared
+read-only at `/run/sandbox/source`, cloned once onto the sandbox's state disk
+and mounted at the same path; uncommitted files stay on the host. `sbx run`
+adds a remote `sandbox-<name>` to your repository, and `git fetch
+sandbox-<name>` brings the agent's commits back through `git-remote-sbx`, which
+is installed next to `sbx` (from source: put `target/debug` on your `PATH`). Fetch only: pushing into a
+sandbox is refused. `sbx rm` removes the remote.
+
+```bash
+sbx run --clone base ~/code/myproject
+git -C ~/code/myproject fetch sandbox-myproject-base
+```
+
+## Agents
+
+`claude`, `codex` and `gemini` are the `agent` image (built from
+`templates/agent`: Wolfi with Docker 29, Node.js 26, Python 3.13, git, gh,
+ripgrep) plus the vendor's CLI, as in Docker Sandboxes:
+
+```bash
+sbx secret set anthropic       # once; the key stays on the host
+sbx run claude .               # Claude Code, approval prompts off
+sbx run claude . -- --continue # arguments after -- go to the agent
+sbx run codex ~/src/api        # Codex CLI (secret: openai)
+sbx run gemini .               # Gemini CLI (secret: google)
+```
+
+The CLIs are not in the image. The first `sbx run` in a sandbox installs the
+vendor's npm package (`@anthropic-ai/claude-code`, `@openai/codex`,
+`@google/gemini-cli`) into `~/.local` on the state disk, so it is there after
+`sbx stop`/`start` and can update itself; we redistribute nothing proprietary.
+They run with their own approval prompts off
+(`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`,
+`--yolo`): the microVM, the egress policy and host-side credentials are the
+boundary. `sbx exec` and `sbx shell` on the same sandbox run commands as
+usual. The agent templates follow the image's `latest` tag (signature-checked,
+digest recorded on the sandbox); `base` is pinned by digest.
+
+**Docker in the sandbox.** sbx-init starts `dockerd` at boot in templates
+that have it, restarts it if it dies, and stops it cleanly (containers get
+5 s) before the VM powers off. Its socket is `/var/run/docker.sock`, owned by
+the agent's group, so `docker`, `docker compose` and `docker buildx` work
+without sudo; images and volumes live in `/var/lib/docker` on the state disk.
+Containers' traffic leaves through the sandbox's gateway like everything
+else, so the egress policy applies to them and to image pulls (the balanced
+preset allows Docker Hub, ghcr.io, cgr.dev, quay.io and public.ecr.aws). The
+host's Docker is never reachable. Engine log: `sbx exec -u root <sbx> -- cat
+/var/log/dockerd.log`.
+
+To try an unpublished build of a template, serve it from a local registry
+and point a name at it (`scripts/agent-smoke.sh` does exactly this):
+
+```bash
+sbxd --allow-unverified-templates --insecure-registry localhost:5000 \
+     --template claude=localhost:5000/sandbox/agent:dev
+```
+
+`--template NAME=REF` also redirects a built-in name to a mirror (its trust
+rule still applies); `--insecure-registry` uses plain HTTP for that
+registry only.
+
+## Templates
+
+A template is an OCI image: `base` (our own, built from `templates/base`, pinned by digest)
+or any reference, e.g. `sbx run ghcr.io/acme/agent@sha256:… .`. The first use
+of an image:
+
+```mermaid
+flowchart TD
+  P[trust rule covers the repository?] -->|no| X[refused]
+  P -->|yes| R[resolve tag to one digest]
+  R --> V[cosign: valid Fulcio cert + Rekor bundle, signed over that digest, by the rule's identity]
+  V -->|no| X
+  V -->|yes| A[sbx-image: pull that digest's linux/arm64 manifest + layers]
+  A --> B[verify each blob's sha256 and size]
+  B --> C[flatten layers on the host in Rust: whiteouts, no '..', nothing written through a symlink]
+  C --> D[inject /.sbx/sbx-init; write one tar]
+  D --> E[builder VM: root read-only, tar read-only, empty 8 GiB sparse disk]
+  E --> F[mkfs.ext4, extract tar, e2fsck]
+  F --> G[templates/&lt;key&gt;.img, key = image digest + sbx-init digest + disk format]
+```
+
+## Trust policy
+
+Templates must be signed (Sigstore keyless / cosign) by an identity the trust
+policy names for their repository. Built in: `cgr.dev/chainguard/` signed by
+Chainguard's release workflow, and `ghcr.io/shebashio/sandbox/` (our official
+templates) signed by this repo's `templates.yml` workflow on `main`. Add your
+own in `$SBX_HOME/trust.json`:
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "repository": "ghcr.io/acme/",
+      "issuer": "https://token.actions.githubusercontent.com",
+      "identity": "https://github.com/acme/agent-images/.github/workflows/release.yml@refs/heads/main"
+    }
+  ]
+}
+```
+
+`repository` is exact (`ghcr.io/acme/agent`) or a prefix ending in `/`;
+`identity` is the certificate subject (a workflow URI, or an email for
+interactive signers). Any rule covering a repository is sufficient. sbxd reads
+the file at start and refuses to start if it is malformed. Images no rule
+covers are refused before any network request; `sbxd
+--allow-unverified-templates` admits them unverified for local testing (logged
+as `template.unverified`). Images a rule covers are always verified, flag or
+not. Verification happens when a disk is built: a disk already built from a
+digest is reused without re-checking, so delete `templates/` after removing
+trust in a signer.
+
+## State disk
+
+Each sandbox also gets a **state disk** (64 GiB sparse ext4, cloned from one
+empty disk the builder makes once). `sbx-init` mounts it at `/.sbx/state` and
+bind-mounts `/root`, `/home` and `/var/lib/docker` from it, seeding `/root`
+and `/home` from the image the first time. All survive `sbx stop` / `sbx start`; `sbx rm` deletes
+them with the sandbox.
+
+Image contents are never unpacked onto the host, and `mkfs.ext4` (GPL) runs
+only inside the guest. A reference pinned by digest whose disk is already built
+needs no network. Tags are resolved on every create; the resolved manifest
+digest is recorded on the sandbox (`image`).
+
+## Stop and fast resume
+
+`sbx stop` saves the running VM (memory and devices) next to its disks and
+`sbx start` resumes it where it was, in well under a second: processes,
+`/tmp` and running containers carry on. The saved state is about the size of
+the guest memory in use, owner-only, encrypted by Virtualization.framework
+with a key held in this Mac's Secure Enclave, and used once. sbxd boots from
+the disks instead when the VM changed since the save (new sbxd, kernel or
+resources), when the restore fails, or when the screen is locked (the
+Secure Enclave key is usable only while you are logged in and unlocked).
+Before saving, the guest flushes its disks, so nothing on disk depends on the
+saved state. `sbx stop --force` pulls the plug and saves nothing. After a
+resume, connections that went through the gateway are reset.
+
+## Egress policy
+
+Sandboxes are deny-by-default on the network, as in Docker Sandboxes. Pick a
+preset once (`sbx run` asks on a terminal):
+
+```bash
+sbx policy init balanced     # or allow-all, deny-all
+sbx policy allow network api.example.com,**.example.org:443
+sbx policy deny network --sandbox myproject-base github.com:22
+sbx policy check network example.com   # exit 1 when denied
+sbx policy ls
+```
+
+Deny beats allow. Private networks, the host, link-local and cloud metadata
+are blocked under every preset. The `balanced` list is in
+`crates/sbx-policy/src/presets.rs`. Changes apply to the next DNS lookup and
+connection in every running sandbox.
+
+Inside a sandbox, only TCP gets out, and only where the policy says:
+
+- A name no rule allows does not resolve (NXDOMAIN); an allowed name on a port
+  no rule allows is refused (connection reset). Literal IP addresses need an
+  IP or CIDR rule.
+- TLS connections that ask the server for a different name (SNI) than the one
+  connected to are cut unless that name is allowed too.
+- UDP (other than DNS to the gateway), ICMP and IPv6 do not leave the VM, so
+  `ping` and QUIC fail.
+- The host is `host.docker.internal`, reachable only on ports you allow as
+  `localhost:PORT`: `sbx policy allow network localhost:3000`.
+
+What sandboxes tried to reach, blocked first, one row per host, rule and
+reason:
+
+```bash
+sbx policy log                 # every sandbox; --limit N per section (default 50)
+sbx policy log myproject-base --json
+sbx policy log -f              # each decision as it happens (--json: one object per line)
+```
+
+The log is kept in sbxd's memory (up to 4096 rows, least recently seen
+dropped first) and starts empty when sbxd restarts; sbxd's own log has every
+event as `gateway.conn` and `gateway.lookup`. A sandbox's rows go when it is
+removed.
+
+## Published ports
+
+A server in a sandbox is reachable from the host only on ports you publish,
+as in Docker Sandboxes. The service must listen on `0.0.0.0` in the guest.
+
+```bash
+sbx run -p 8080:3000 base .         # at create; ignored when re-attaching
+sbx port publish myproject-base 3000   # the OS picks the host port
+sbx port ls myproject-base             # PORT / STATE; --json
+sbx port unpublish myproject-base 3000 # every host port for sandbox port 3000
+```
+
+Published ports listen on 127.0.0.1 unless you name another address
+(`0.0.0.0:8080:3000` exposes it to your network). They are kept across
+`sbx stop`/`start` (an OS-picked port changes) and released by `sbx rm`.
+TCP over IPv4 only.
+
+See [design §7](design.md#7-network-and-egress-policy).
+
+## Secrets
+
+API keys stay on the host, as in Docker Sandboxes. Store one per service,
+for every sandbox or for one:
+
+```bash
+sbx secret set anthropic                 # prompts, input hidden
+gh auth token | sbx secret set -f github # from a pipe; -f replaces
+sbx secret set openai --sandbox myproject-base
+sbx secret ls                            # SCOPE / SERVICE / ENV; --json
+sbx secret rm github
+```
+
+Services: `anthropic`, `cursor`, `droid`, `github`, `google`, `groq`,
+`mistral`, `nebius`, `openai`, `openrouter`, `xai` (hosts and env vars in
+`crates/sbxd/src/secrets.rs`; `sbx secret ls --json` lists them). Values go to
+the login keychain (service `dev.shebash.sbx`); `SBX_SECRET_STORE=file` keeps
+them in `$SBX_HOME/secrets.json` (0600) instead, which is the only store on
+Linux. A sandbox-scoped secret wins over a global one and goes with `sbx rm`.
+
+Inside the sandbox the agent sees only a placeholder in the variable it
+expects (`ANTHROPIC_API_KEY`, `GH_TOKEN`, …) and a per-sandbox CA in its
+trust store. HTTPS to that service's hosts, and only those, is terminated by
+sbxd's gateway with a certificate from that CA; the placeholder is replaced
+by the stored value in the service's auth header (Bearer, Basic or its own
+header) and the request is re-encrypted to the real host, verified against
+the macOS trust settings. Everything else is relayed untouched. A
+placeholder in the URL or in another header is refused with a 403, so it
+cannot be bounced into a query string or a header the service echoes.
+`sbx policy log` shows which secrets each connection used (names only), and
+`set`/`rm` apply to the next request in running sandboxes.
+
+The CA's key is `$SBX_HOME/sandboxes/<id>/ca.key` (0600) and never leaves the
+host. Not covered yet: secrets for services outside the list, responses that
+echo the real value back, and HTTP/2 to intercepted hosts (ALPN offers
+HTTP/1.1 only, which every listed API accepts).
+
+## Audit log
+
+sbxd appends every security-relevant event to `$SBX_HOME/audit/audit.jsonl`:
+sandbox lifecycle and `exec` (program, user), secret and policy changes,
+template verification, published ports, and every connection, lookup and
+credential injection the gateway allowed or refused. Each line carries the
+SHA-256 of the line before it, so editing, removing or reordering lines is
+detected:
+
+```bash
+sbx audit verify          # audit log intact: 1234 events (seq 1-1234) in 1 file
+sbx audit verify --json
+```
+
+To keep a copy off the machine (which also catches lines cut off the end),
+export the events as OpenTelemetry logs:
+
+```bash
+sbxd --otlp-endpoint http://collector.example:4318/v1/logs
+# or the standard variables: OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS
+```
