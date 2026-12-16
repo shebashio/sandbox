@@ -661,6 +661,157 @@ async fn each_boot_gets_a_gateway() {
     h.shutdown().await;
 }
 
+/// A guest's DNS query for `name`, as one Ethernet frame to the gateway.
+fn dns_query_frame(name: &str, id: u16) -> Vec<u8> {
+    use sbx_gateway::{GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
+    let fold = |mut sum: u32| {
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    };
+    let words = |b: &[u8]| {
+        b.chunks(2)
+            .map(|c| u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])))
+            .sum::<u32>()
+    };
+    let mut dns = id.to_be_bytes().to_vec();
+    dns.extend([1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        dns.push(u8::try_from(label.len()).unwrap());
+        dns.extend(label.as_bytes());
+    }
+    dns.extend([0, 0, 1, 0, 1]);
+    let udp_len = u16::try_from(8 + dns.len()).unwrap();
+    let mut udp = [
+        40000u16.to_be_bytes(),
+        53u16.to_be_bytes(),
+        udp_len.to_be_bytes(),
+        [0, 0],
+    ]
+    .concat();
+    udp.extend(&dns);
+    let pseudo = words(&GUEST_IP.octets()) + words(&GATEWAY_IP.octets()) + 17 + u32::from(udp_len);
+    let csum = fold(pseudo + words(&udp));
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+    let mut ip = vec![0x45, 0];
+    ip.extend((20 + udp_len).to_be_bytes());
+    ip.extend([0, 0, 0x40, 0, 64, 17, 0, 0]);
+    ip.extend(GUEST_IP.octets());
+    ip.extend(GATEWAY_IP.octets());
+    let csum = fold(words(&ip));
+    ip[10..12].copy_from_slice(&csum.to_be_bytes());
+    let mut frame = GATEWAY_MAC.to_vec();
+    frame.extend([0x02, 0, 0, 0, 0, 0x15, 0x08, 0x00]);
+    frame.extend(ip);
+    frame.extend(udp);
+    frame
+}
+
+#[tokio::test]
+async fn policy_log_records_what_the_gateway_decides() {
+    use sbx_proto::v1::{InitPolicyRequest, LogRequest};
+    let mut h = harness().await;
+    let req = h.create_req();
+    let s = h.client.sandboxes.create(req).await.unwrap().into_inner();
+    h.client
+        .sandboxes
+        .start(StartRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap();
+    let fd = h.driver.take_guest_network(&s.id).unwrap();
+    let std = std::os::unix::net::UnixDatagram::from(fd);
+    std.set_nonblocking(true).unwrap();
+    let guest = tokio::net::UnixDatagram::from_std(std).unwrap();
+    let p = &mut h.client.policies;
+    p.init(InitPolicyRequest {
+        preset: "balanced".into(),
+    })
+    .await
+    .unwrap();
+    let log_req = |sandbox: &str| LogRequest {
+        sandbox: sandbox.into(),
+        limit: 0,
+    };
+    assert!(
+        p.log(log_req(""))
+            .await
+            .unwrap()
+            .into_inner()
+            .entries
+            .is_empty()
+    );
+
+    // A lookup the policy refuses shows up, with why.
+    guest
+        .send(&dns_query_frame("blocked.example", 1))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let entries = loop {
+        let entries = p.log(log_req(&s.name)).await.unwrap().into_inner().entries;
+        if !entries.is_empty() || tokio::time::Instant::now() > deadline {
+            break entries;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let e = &entries[0];
+    assert_eq!(
+        (e.host.as_str(), e.port, e.allowed),
+        ("blocked.example", 0, false)
+    );
+    assert_eq!(
+        (e.sandbox_id.as_str(), e.sandbox_name.as_str()),
+        (s.id.as_str(), s.name.as_str())
+    );
+    assert!(e.reason.contains("default deny"), "{}", e.reason);
+    assert_eq!(e.count, 1);
+    let table = sbx::policy::log_table(&entries, e.last_seen_ms);
+    assert!(table.starts_with("BLOCKED\nSANDBOX"), "{table}");
+    assert!(table.contains("blocked.example (lookup)"), "{table}");
+
+    // Followers see each decision as it happens.
+    let mut live = p.follow_log(log_req(&s.name)).await.unwrap().into_inner();
+    guest
+        .send(&dns_query_frame("blocked.example", 2))
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), live.message())
+        .await
+        .expect("no live event")
+        .unwrap()
+        .unwrap();
+    assert_eq!((next.host.as_str(), next.count), ("blocked.example", 1));
+    let entries = p.log(log_req("")).await.unwrap().into_inner().entries;
+    assert_eq!(entries[0].count, 2, "repeats fold into one entry");
+
+    let err = p.log(log_req("no-such-sandbox")).await.unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+
+    // Removing the sandbox forgets what it did.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let p = &mut h.client.policies;
+    assert!(
+        p.log(log_req(""))
+            .await
+            .unwrap()
+            .into_inner()
+            .entries
+            .is_empty()
+    );
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn rejects_bad_mounts() {
     let mut h = harness().await;

@@ -329,17 +329,33 @@ sandbox, started by sbxd after the VM boots and stopped with it.
   half-closes are carried both ways. At most 1024 connections per sandbox.
 - **Live policy**: the gateway reads a snapshot of sbxd's policy for each DNS
   query and each new connection; open connections are not cut by a change.
-- **Logs**: `gateway.blocked` (info: sandbox, destination, port, reason,
-  rule) for every refused connection, `gateway.upstream_failed`,
-  `gateway.allowed` and DNS answers at debug.
+- **Events**: the gateway reports one `ConnEvent` (sandbox, time, host,
+  port or none for a lookup, SNI, verdict, rule, reason, bytes up/down,
+  duration) through an `EventSink` for every refused lookup, every refused
+  connection (by the policy, by the resolved address, or by its SNI), every
+  allowed connection upstream refused (verdict allowed, reason
+  `upstream failed: …`), and every relayed connection when it ends, with its
+  byte counts. Each is also logged at info as `gateway.lookup` or
+  `gateway.conn`. Allowed lookups are not events (the connection that
+  follows is).
 
 Parsers (frame, DNS, SNI) have randomized and mutated-input no-panic tests on
 stable Rust; coverage-guided `cargo-fuzz` targets need a nightly toolchain and
 are still to do. `crates/sbx-gateway/tests/gateway.rs` plays the guest with a
 second smoltcp stack over a real socket pair.
 
-**Audit (slice 3)**: one event per connection (sandbox, host, SNI, port,
-rule, verdict, reason, bytes, duration) and `sbx policy log`.
+**Audit (slice 3, as built)**: sbxd's `ConnLog` is the sink. It folds events
+into one entry per (sandbox, verdict, host, port, rule, reason) with a count,
+first and last seen, the last SNI, and summed bytes and duration; at most
+4096 entries, the least recently seen dropped first. Memory only: it starts
+empty when sbxd restarts, which the hash-chained audit log of M7 replaces.
+A removed sandbox's entries go with it. API `Policies.Log` returns the blocked
+then the allowed entries, most recent first, `limit` each;
+`Policies.FollowLog` streams each event as it is recorded (a follower more
+than 1024 events behind skips ahead). CLI: `sbx policy log [SANDBOX]
+[--limit N] [--json] [-f]`, Docker's BLOCKED/ALLOWED sections and SANDBOX,
+HOST, RULE, REASON, LAST SEEN, COUNT columns; a lookup shows as
+`host (lookup)`. `-f` is ours.
 **Inbound (slice 4)**: `-p` / `sbx port publish`, bound to 127.0.0.1 by
 default.
 

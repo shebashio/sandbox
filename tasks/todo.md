@@ -97,8 +97,9 @@ Slice 2 — gateway (guest gets a network)
 - [x] Smoke: allowed HTTPS works, denied host is NXDOMAIN, allowed name on denied port refused, metadata IP and RFC1918 refused under `allow-all`, `ping` fails
 
 Slice 3 — audit and log
-- [ ] Per-connection event (sandbox, host, SNI, port, rule, verdict, reason, bytes up/down, duration), structured log + in-memory aggregate
-- [ ] `sbx policy log [SANDBOX] [--limit N] [--json]` with Docker's BLOCKED/ALLOWED sections and columns (SANDBOX, HOST, RULE, REASON, LAST SEEN, COUNT); `-f` follows live (ours)
+- [x] Per-connection event (sandbox, host, SNI, port, rule, verdict, reason, bytes up/down, duration) from the gateway for refused lookups, refused connections (policy, resolved address, SNI), upstream failures and finished connections; logged as `gateway.conn` / `gateway.lookup`; sbxd `ConnLog` aggregate per (sandbox, verdict, host, port, rule, reason), 4096 entries, memory only (until M7's audit log), dropped with the sandbox
+- [x] `sbx policy log [SANDBOX] [--limit N] [--json]` with Docker's BLOCKED/ALLOWED sections and columns (SANDBOX, HOST, RULE, REASON, LAST SEEN, COUNT); `-f` follows live (ours), ended on daemon shutdown; API `Policies.Log` / `FollowLog`
+- [x] Tests: gateway events end to end, ConnLog unit, CLI rendering, daemon e2e from a guest DNS frame to the API; smoke checks the table and `--json`
 
 Slice 4 — inbound ports
 - [ ] `sbx run -p [[HOST_IP:]HOST_PORT:]SANDBOX_PORT` (create-time), `sbx port publish|ls|unpublish`; default bind 127.0.0.1; ephemeral host port when omitted; overlapping bindings refused; mappings kept across stop

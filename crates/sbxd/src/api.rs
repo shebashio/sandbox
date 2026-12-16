@@ -17,10 +17,13 @@ use tracing::info;
 
 use sbx_proto::v1::{
     AddRulesRequest, AddRulesResponse, CheckPolicyRequest, CheckPolicyResponse, GetPolicyRequest,
-    InitPolicyRequest, Policy as PolicyMsg, PolicyRule, RemoveRulesRequest, RemoveRulesResponse,
-    ResetPolicyRequest, policies_server::Policies, remove_rules_request,
+    InitPolicyRequest, LogEntry, LogRequest, LogResponse, Policy as PolicyMsg, PolicyRule,
+    RemoveRulesRequest, RemoveRulesResponse, ResetPolicyRequest, policies_server::Policies,
+    remove_rules_request,
 };
+use tokio::sync::broadcast;
 
+use crate::connlog::Entry;
 use crate::daemon::{CreateSpec, Daemon, Error, View};
 
 impl From<Error> for Status {
@@ -289,6 +292,26 @@ impl Api {
         }
     }
 
+    fn log_entry(&self, e: Entry) -> LogEntry {
+        LogEntry {
+            sandbox_name: self.d.name_of(&e.sandbox).unwrap_or_default(),
+            sandbox_id: e.sandbox,
+            allowed: e.allowed,
+            host: e.host,
+            port: e.port.map_or(0, u32::from),
+            sni: e.sni.unwrap_or_default(),
+            rule_id: e.rule_id.unwrap_or_default(),
+            rule: e.rule.unwrap_or_default(),
+            reason: e.reason,
+            count: e.count,
+            first_seen_ms: unix_ms(e.first_seen),
+            last_seen_ms: unix_ms(e.last_seen),
+            bytes_up: e.bytes_up,
+            bytes_down: e.bytes_down,
+            duration_ms: u64::try_from(e.duration.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
     /// The sandbox id a request's `sandbox` names; empty means every sandbox.
     fn scope(&self, query: &str) -> Result<Option<String>, Status> {
         if query.is_empty() {
@@ -298,6 +321,14 @@ impl Api {
     }
 }
 
+fn unix_ms(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+type LogStream = Pin<Box<dyn Stream<Item = Result<LogEntry, Status>> + Send>>;
+
 fn parse_resource(s: &str) -> Result<sbx_policy::Resource, Status> {
     s.parse()
         .map_err(|e: sbx_policy::PolicyError| Status::invalid_argument(e.to_string()))
@@ -305,6 +336,46 @@ fn parse_resource(s: &str) -> Result<sbx_policy::Resource, Status> {
 
 #[tonic::async_trait]
 impl Policies for Api {
+    type FollowLogStream = LogStream;
+
+    async fn log(&self, req: Request<LogRequest>) -> Result<Response<LogResponse>, Status> {
+        let req = req.into_inner();
+        let scope = self.scope(&req.sandbox)?;
+        let limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
+        let entries = self
+            .d
+            .connlog
+            .query(scope.as_deref(), limit)
+            .into_iter()
+            .map(|e| self.log_entry(e))
+            .collect();
+        Ok(Response::new(LogResponse { entries }))
+    }
+
+    async fn follow_log(
+        &self,
+        req: Request<LogRequest>,
+    ) -> Result<Response<Self::FollowLogStream>, Status> {
+        let scope = self.scope(&req.into_inner().sandbox)?;
+        let rx = self.d.connlog.subscribe();
+        let api = self.clone();
+        let events = stream::unfold(rx, |mut rx| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => return Some((ev, rx)),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        info!(event = "policy.log.lagged", skipped = n);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        });
+        let entries = events
+            .filter(move |ev| future::ready(scope.as_deref().is_none_or(|s| ev.sandbox == s)))
+            .map(move |ev| Ok(api.log_entry(Entry::of(&ev))));
+        Ok(Response::new(Box::pin(entries)))
+    }
+
     async fn get(&self, req: Request<GetPolicyRequest>) -> Result<Response<PolicyMsg>, Status> {
         let scope = self.scope(&req.into_inner().sandbox)?;
         let p = self.d.policy.get();

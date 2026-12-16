@@ -18,6 +18,11 @@ service Policies {
   rpc RemoveRules(RemoveRulesRequest) returns (RemoveRulesResponse);
   // What the policy says about one destination.
   rpc Check(CheckPolicyRequest) returns (CheckPolicyResponse);
+  // What the gateways decided since the daemon started: one entry per
+  // sandbox, verdict, host, port, rule and reason, the blocked first.
+  rpc Log(LogRequest) returns (LogResponse);
+  // Each decision as it is made, one entry per event (count 1).
+  rpc FollowLog(LogRequest) returns (stream LogEntry);
 }
 
 enum Decision {
@@ -92,4 +97,39 @@ message CheckPolicyResponse {
   string reason = 3;
   string destination = 4;
   uint32 port = 5;
+}
+
+message LogRequest {
+  // One sandbox (name or id); empty for every sandbox.
+  string sandbox = 1;
+  // At most this many blocked and this many allowed entries; 0 for all.
+  // Ignored when following.
+  uint32 limit = 2;
+}
+
+message LogEntry {
+  string sandbox_id = 1;
+  string sandbox_name = 2;
+  bool allowed = 3;
+  // The name the guest looked up or connected to, or the IP it dialled.
+  string host = 4;
+  // 0 for a DNS lookup.
+  uint32 port = 5;
+  // The TLS server name the guest last asked for, if it sent one.
+  string sni = 6;
+  // The rule that decided it; empty when none did.
+  string rule_id = 7;
+  string rule = 8;
+  string reason = 9;
+  uint64 count = 10;
+  int64 first_seen_ms = 11;
+  int64 last_seen_ms = 12;
+  uint64 bytes_up = 13;
+  uint64 bytes_down = 14;
+  // Every connection's time open, added up.
+  uint64 duration_ms = 15;
+}
+
+message LogResponse {
+  repeated LogEntry entries = 1;
 }
