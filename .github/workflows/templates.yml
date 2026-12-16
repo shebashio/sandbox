@@ -27,6 +27,13 @@ on:
 permissions:
   contents: read
 
+# An explicit `bash` runs every step with -eo pipefail. Without it a step is
+# `bash -e`, and `verify | tee` exits with tee's status, so a failed gate
+# would pass.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: templates-${{ github.ref }}
   cancel-in-progress: false
