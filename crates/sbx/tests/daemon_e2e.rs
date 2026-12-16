@@ -10,7 +10,8 @@ use sbx_driver::fake::FakeDriver;
 
 use sbx_proto::v1::{
     CreateRequest, ExecInput, ExecStart, GetRequest, InfoRequest, ListRequest, Mount,
-    RemoveRequest, StartRequest, State, StopRequest, exec_input::Input, exec_output::Output,
+    RemoveRequest, SandboxStatsRequest, StartRequest, State, StopRequest, exec_input::Input,
+    exec_output::Output,
 };
 use tokio::sync::oneshot;
 use tonic::Code;
@@ -223,6 +224,30 @@ async fn lifecycle_and_exec() {
 }
 
 /// Runs `start` to completion; returns its stdout and exit code.
+#[tokio::test]
+async fn stats_come_only_from_running_guests() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+
+    let stopped = c.stats(SandboxStatsRequest {}).await.unwrap().into_inner();
+    assert!(stopped.sandboxes.is_empty(), "{stopped:?}");
+
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    let running = c.stats(SandboxStatsRequest {}).await.unwrap().into_inner();
+    assert_eq!(running.sandboxes.len(), 1);
+    assert_eq!(running.sandboxes[0].sandbox_id, s.id);
+    let g = running.sandboxes[0].stats.unwrap();
+    assert_eq!(g.mem_total_bytes, 1 << 30);
+    assert_eq!(g.cpu_total_ticks, 1000);
+    h.shutdown().await;
+}
+
 async fn exec_once(
     c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
     start: ExecStart,

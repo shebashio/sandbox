@@ -142,6 +142,8 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | Do this | With |
 |---|---|
 | Start or reattach | `sbx run claude .` |
+| Dashboard: every sandbox, live CPU/memory, network log | `sbx` |
+| Reattach to an agent by name | `sbx attach myapp-claude` |
 | See what's running | `sbx ls` |
 | Run a command inside | `sbx exec myapp-claude -- npm test` |
 | Open a shell | `sbx shell myapp-claude` |

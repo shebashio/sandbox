@@ -23,6 +23,9 @@ use crate::store::{Record, Store, StoreError};
 use crate::templates::Templates;
 use crate::{guest, workspaces};
 
+/// How long [`Daemon::stats`] waits for each guest.
+const STATS_TIMEOUT: Duration = Duration::from_millis(500);
+
 pub const DEFAULT_CPUS: u32 = 2;
 pub const DEFAULT_MEMORY_MIB: u64 = 2048;
 const MAX_CPUS: u32 = 64;
@@ -1055,6 +1058,43 @@ impl Daemon {
     /// A gRPC client for the guest channel of a running sandbox.
     pub async fn guest(&self, id: &str) -> Result<GuestClient<Channel>> {
         guest::client(&self.driver, id).await
+    }
+
+    /// Live CPU and memory counters of every running sandbox whose guest
+    /// answers within [`STATS_TIMEOUT`]. A guest that is too old to report
+    /// them, or does not answer, is left out rather than failing the rest.
+    pub async fn stats(&self) -> Vec<(String, sbx_proto::v1::GuestStats)> {
+        let mut running = Vec::new();
+        for rec in self.store.list() {
+            if matches!(self.driver.status(&rec.id).await, Ok(VmStatus::Running)) {
+                running.push(rec.id);
+            }
+        }
+        let asks = running.into_iter().map(|id| async move {
+            let ask = async {
+                let mut g = self.guest(&id).await.map_err(|e| e.to_string())?;
+                g.stats(sbx_proto::v1::StatsRequest {})
+                    .await
+                    .map(tonic::Response::into_inner)
+                    .map_err(|s| s.message().to_owned())
+            };
+            match tokio::time::timeout(STATS_TIMEOUT, ask).await {
+                Ok(Ok(stats)) => Some((id, stats)),
+                Ok(Err(error)) => {
+                    debug!(sandbox = %id, %error, "no stats from guest");
+                    None
+                }
+                Err(_) => {
+                    debug!(sandbox = %id, "stats timed out");
+                    None
+                }
+            }
+        });
+        futures::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Resolves a reference and checks the sandbox is running, for exec.

@@ -22,8 +22,9 @@ struct Cli {
     /// Daemon state directory (default: $SBX_HOME or the platform data dir + /sbx).
     #[arg(long, global = true)]
     home: Option<PathBuf>,
+    /// Without a command, opens the dashboard (`sbx tui`) in a terminal.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -66,6 +67,15 @@ enum Cmd {
         /// arguments for the agent (`sbx run claude . -- --continue`).
         #[arg(last = true)]
         command: Vec<String>,
+    },
+    /// Live dashboard of every sandbox and the network log.
+    Tui,
+    /// Attach to a sandbox's agent session, starting the sandbox if needed.
+    Attach {
+        sandbox: String,
+        /// Arguments for the agent (`sbx attach NAME -- --continue`).
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// List sandboxes.
     Ls,
@@ -233,7 +243,16 @@ fn unlink_clone(s: &Sandbox) {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
-    match cli.cmd {
+    let cmd = match cli.cmd {
+        Some(cmd) => cmd,
+        None if auto_tty() => Cmd::Tui,
+        None => {
+            use clap::CommandFactory;
+            Cli::command().print_help()?;
+            return Ok(2);
+        }
+    };
+    match cmd {
         Cmd::Audit { cmd } => {
             return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
         }
@@ -241,11 +260,34 @@ async fn run(cli: Cli) -> Result<i32> {
         _ => {}
     }
     let socket = socket_for(cli.home.as_deref())?;
-    if let Cmd::Doctor = cli.cmd {
+    if let Cmd::Doctor = cmd {
         return doctor(&socket).await;
     }
     let mut c = connect(&socket).await?;
-    match cli.cmd {
+    match cmd {
+        Cmd::Tui => {
+            if !auto_tty() {
+                anyhow::bail!("the dashboard needs a terminal; use `sbx ls` in scripts");
+            }
+            sbx::tui::run(c, cli.home).await
+        }
+        Cmd::Attach { sandbox, args } => {
+            let s = c
+                .sandboxes
+                .get(GetRequest { sandbox })
+                .await
+                .map_err(status_error)?
+                .into_inner();
+            let s = ensure_running(&mut c, s).await?;
+            let session = exec::Session {
+                argv: args,
+                tty: auto_tty(),
+                user: String::new(),
+                cwd: String::new(),
+                agent: true,
+            };
+            Ok(exec::run(&mut c.sandboxes, &s.id, session).await?.code)
+        }
         Cmd::Run {
             template,
             paths,

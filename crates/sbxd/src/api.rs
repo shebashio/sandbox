@@ -9,8 +9,8 @@ use sbx_driver::VmStatus;
 use sbx_proto::v1::{
     Check, CreateRequest, ExecInput, ExecOutput, GetRequest, InfoRequest, InfoResponse,
     ListRequest, ListResponse, PortsRequest, PortsResponse, PublishedPort, RemoveRequest,
-    RemoveResponse, Sandbox, StartRequest, State, StopRequest, exec_input,
-    sandboxes_server::Sandboxes, system_server::System,
+    RemoveResponse, Sandbox, SandboxStats, SandboxStatsRequest, SandboxStatsResponse, StartRequest,
+    State, StopRequest, exec_input, sandboxes_server::Sandboxes, system_server::System,
 };
 use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
@@ -189,6 +189,23 @@ impl Sandboxes for Api {
         req: Request<GetRequest>,
     ) -> Result<Response<PortsResponse>, Status> {
         Ok(ports_response(self.d.ports(&req.into_inner().sandbox)?))
+    }
+
+    async fn stats(
+        &self,
+        _req: Request<SandboxStatsRequest>,
+    ) -> Result<Response<SandboxStatsResponse>, Status> {
+        let sandboxes = self
+            .d
+            .stats()
+            .await
+            .into_iter()
+            .map(|(sandbox_id, stats)| SandboxStats {
+                sandbox_id,
+                stats: Some(stats),
+            })
+            .collect();
+        Ok(Response::new(SandboxStatsResponse { sandboxes }))
     }
 
     async fn get(&self, req: Request<GetRequest>) -> Result<Response<Sandbox>, Status> {

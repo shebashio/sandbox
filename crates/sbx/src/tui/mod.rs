@@ -1,0 +1,384 @@
+//! `sbx tui`, or `sbx` alone in a terminal: a live dashboard of every
+//! sandbox, with the network log beside it.
+//!
+//! Background tasks poll the daemon (sandboxes and their usage, every
+//! second) and follow the policy log; they post to one channel the event
+//! loop reads next to the keyboard. Daemon calls a key asks for run as
+//! tasks too, so a slow stop never freezes the screen. Attaching, a shell
+//! and creating hand the whole terminal to a child `sbx` (`attach`,
+//! `shell`, `run`), exactly as if typed, and take it back when it exits.
+
+mod app;
+mod ui;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossterm::event::{Event, EventStream};
+use futures::StreamExt;
+use ratatui::DefaultTerminal;
+use sbx_proto::v1::{
+    AddRulesRequest, Decision, GetRequest, GuestStats, ListRequest, LogEntry, LogRequest,
+    RemoveRequest, Sandbox, SandboxStatsRequest, StartRequest, State, StopRequest,
+};
+use tokio::sync::{Notify, mpsc};
+
+use crate::Client;
+use app::{Action, App};
+
+const REFRESH: Duration = Duration::from_secs(1);
+const LOG_RETRY: Duration = Duration::from_secs(2);
+/// Redraws this often anyway, so ages tick and toasts expire.
+const REDRAW: Duration = Duration::from_millis(500);
+
+enum Msg {
+    Snapshot(Vec<Sandbox>, Vec<(String, GuestStats)>),
+    Offline(String),
+    Log(LogEntry),
+    Done {
+        id: Option<String>,
+        result: Result<String, String>,
+    },
+}
+
+/// Runs the dashboard until the user quits. Sandboxes keep running.
+pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
+    // In the terminal's cooked moments (a child's prompt), Ctrl-C signals
+    // the whole foreground group: the child should get it, not the
+    // dashboard. In raw mode it arrives as a key instead.
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    tokio::spawn(async move { while sigint.recv().await.is_some() {} });
+
+    let (tx, mut rx) = mpsc::channel::<Msg>(256);
+    let refresh = Arc::new(Notify::new());
+    let poller = tokio::spawn(poll(client.clone(), tx.clone(), refresh.clone()));
+    let follower = tokio::spawn(follow(client.clone(), tx.clone()));
+
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut app = App::new(cwd);
+    let mut terminal = ratatui::try_init().context("cannot take over the terminal")?;
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        &client,
+        home.as_deref(),
+        &tx,
+        &mut rx,
+        &refresh,
+    )
+    .await;
+    ratatui::try_restore().ok();
+    poller.abort();
+    follower.abort();
+    result
+}
+
+async fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    client: &Client,
+    home: Option<&Path>,
+    tx: &mpsc::Sender<Msg>,
+    rx: &mut mpsc::Receiver<Msg>,
+    refresh: &Arc<Notify>,
+) -> Result<i32> {
+    // One stream for the dashboard's whole life. Dropping one leaves a
+    // wake-up pending in crossterm's shared reader, which makes the next
+    // read (or cursor query) give up at once. While a child has the
+    // terminal nothing polls this stream, so nothing here reads its keys.
+    let mut events = EventStream::new();
+    let mut redraw = tokio::time::interval(REDRAW);
+    loop {
+        app.columns = ui::columns(terminal.size()?.width);
+        terminal.draw(|f| ui::draw(f, app, Instant::now()))?;
+        tokio::select! {
+            ev = events.next() => match ev {
+                Some(Ok(Event::Key(k))) => {
+                    let action = app.on_key(k, Instant::now());
+                    match action {
+                        Action::None => {}
+                        Action::Quit => return Ok(0),
+                        Action::Attach(id) => {
+                            hand_over(terminal, app, home, &["attach".into(), id]).await?;
+                            refresh.notify_one();
+                        }
+                        Action::Shell(id) => {
+                            if let Err(e) = started(terminal, app, client, &id).await {
+                                app.fail(e, Instant::now());
+                                continue;
+                            }
+                            hand_over(terminal, app, home, &["shell".into(), id]).await?;
+                            refresh.notify_one();
+                        }
+                        Action::Create(args) => {
+                            hand_over(terminal, app, home, &args).await?;
+                            refresh.notify_one();
+                        }
+                        other => {
+                            tokio::spawn(perform(client.clone(), other, tx.clone()));
+                        }
+                    }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e).context("reading the terminal"),
+                None => return Ok(0),
+            },
+            Some(m) = rx.recv() => match m {
+                Msg::Snapshot(list, stats) => {
+                    app.set_sandboxes(list);
+                    app.set_stats(stats);
+                }
+                Msg::Offline(why) => app.offline = Some(why),
+                Msg::Log(e) => app.push_log(e),
+                Msg::Done { id, result } => {
+                    if let Some(id) = id {
+                        app.busy.remove(&id);
+                    }
+                    match result {
+                        Ok(text) => app.notify(text, Instant::now()),
+                        Err(text) => app.fail(text, Instant::now()),
+                    }
+                    refresh.notify_one();
+                }
+            },
+            _ = redraw.tick() => {}
+        }
+    }
+}
+
+/// Starts `id` if it is not running, saying so on screen while it boots.
+async fn started(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    client: &Client,
+    id: &str,
+) -> Result<(), String> {
+    let mut c = client.sandboxes.clone();
+    let s = c
+        .get(GetRequest { sandbox: id.into() })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner();
+    if s.state == i32::from(State::Running) {
+        return Ok(());
+    }
+    app.busy.insert(s.id.clone(), "starting");
+    app.notify(format!("Starting {}…", s.name), Instant::now());
+    terminal
+        .draw(|f| ui::draw(f, app, Instant::now()))
+        .map_err(|e| e.to_string())?;
+    let r = c
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await;
+    app.busy.remove(&s.id);
+    r.map(drop).map_err(|e| e.message().to_owned())
+}
+
+/// Gives the terminal to `sbx <args>` until it exits, then takes it back.
+async fn hand_over(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    home: Option<&Path>,
+    args: &[String],
+) -> Result<()> {
+    ratatui::try_restore()?;
+    let status = async {
+        let exe = std::env::current_exe().context("cannot find the sbx executable")?;
+        let mut cmd = tokio::process::Command::new(exe);
+        if let Some(h) = home {
+            cmd.arg("--home").arg(h);
+        }
+        cmd.args(args).status().await.context("cannot run sbx")
+    }
+    .await;
+    // A fresh full-screen terminal redraws everything on its next frame.
+    // (`Terminal::clear` would ask the terminal where its cursor is, and
+    // that answer can arrive late after a child has had the terminal.)
+    crossterm::terminal::enable_raw_mode()?;
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::EnterAlternateScreen,
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+    )?;
+    *terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => app.fail(
+            format!(
+                "sbx {} exited with {}",
+                args.first().map_or("", String::as_str),
+                s.code()
+                    .map_or_else(|| "a signal".to_owned(), |c| c.to_string())
+            ),
+            Instant::now(),
+        ),
+        Err(e) => app.fail(format!("{e:#}"), Instant::now()),
+    }
+    Ok(())
+}
+
+/// Carries out a daemon call a key asked for, and reports how it went.
+async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
+    let (id, result) = match action {
+        Action::Start(id) => {
+            let r = client
+                .sandboxes
+                .clone()
+                .start(StartRequest {
+                    sandbox: id.clone(),
+                })
+                .await;
+            (
+                Some(id),
+                r.map(|s| format!("{} running", s.into_inner().name)),
+            )
+        }
+        Action::Stop(id) => {
+            let r = client
+                .sandboxes
+                .clone()
+                .stop(StopRequest {
+                    sandbox: id.clone(),
+                    force: false,
+                })
+                .await;
+            (
+                Some(id),
+                r.map(|s| format!("{} stopped", s.into_inner().name)),
+            )
+        }
+        Action::Remove(id) => {
+            let result = remove(&client, &id).await;
+            let _ = tx
+                .send(Msg::Done {
+                    id: Some(id),
+                    result,
+                })
+                .await;
+            return;
+        }
+        Action::Allow(host) => (None, add_rule(&client, Decision::Allow, &host).await),
+        Action::Deny(host) => (None, add_rule(&client, Decision::Deny, &host).await),
+        Action::None | Action::Quit | Action::Attach(_) | Action::Shell(_) | Action::Create(_) => {
+            return;
+        }
+    };
+    let result = result.map_err(|s| s.message().to_owned());
+    let _ = tx.send(Msg::Done { id, result }).await;
+}
+
+async fn remove(client: &Client, id: &str) -> Result<String, String> {
+    let mut c = client.sandboxes.clone();
+    let s = c
+        .get(GetRequest { sandbox: id.into() })
+        .await
+        .map_err(|e| e.message().to_owned())?
+        .into_inner();
+    c.remove(RemoveRequest {
+        sandbox: s.id.clone(),
+        force: true,
+    })
+    .await
+    .map_err(|e| e.message().to_owned())?;
+    if s.git_clone {
+        let remote = sbx_proto::workspace::remote_name(&s.name);
+        if let Err(e) = crate::git::remove_remote(Path::new(&s.workspace), &s.name) {
+            return Err(format!(
+                "removed {}, but not git remote {remote}: {e:#}",
+                s.name
+            ));
+        }
+    }
+    Ok(format!("Removed {}", s.name))
+}
+
+async fn add_rule(
+    client: &Client,
+    decision: Decision,
+    host: &str,
+) -> Result<String, tonic::Status> {
+    client
+        .policies
+        .clone()
+        .add_rules(AddRulesRequest {
+            decision: decision.into(),
+            resources: vec![host.to_owned()],
+            sandbox: String::new(),
+        })
+        .await?;
+    let verb = if decision == Decision::Allow {
+        "Allowed"
+    } else {
+        "Blocked"
+    };
+    Ok(format!("{verb} {host} for every sandbox"))
+}
+
+/// Posts the sandbox list and their usage every [`REFRESH`], or at once
+/// when `now` is notified.
+async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
+    let mut sandboxes = client.sandboxes.clone();
+    loop {
+        let msg = match sandboxes.list(ListRequest {}).await {
+            Ok(list) => {
+                // An older daemon has no Stats: show no usage, not an error.
+                let stats = sandboxes
+                    .stats(SandboxStatsRequest {})
+                    .await
+                    .map(|r| {
+                        r.into_inner()
+                            .sandboxes
+                            .into_iter()
+                            .filter_map(|s| Some((s.sandbox_id, s.stats?)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Msg::Snapshot(list.into_inner().sandboxes, stats)
+            }
+            Err(e) => Msg::Offline(e.message().to_owned()),
+        };
+        if tx.send(msg).await.is_err() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(REFRESH) => {}
+            () = now.notified() => {}
+        }
+    }
+}
+
+/// Posts the recent network log, then every update to it as it happens;
+/// reconnects if the daemon goes away.
+async fn follow(client: Client, tx: mpsc::Sender<Msg>) {
+    let mut policies = client.policies;
+    loop {
+        if let Ok(log) = policies
+            .log(LogRequest {
+                sandbox: String::new(),
+                limit: 200,
+            })
+            .await
+        {
+            for e in log.into_inner().entries {
+                if tx.send(Msg::Log(e)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        if let Ok(live) = policies.follow_log(LogRequest::default()).await {
+            let mut live = live.into_inner();
+            while let Ok(Some(e)) = live.message().await {
+                if tx.send(Msg::Log(e)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(LOG_RETRY).await;
+    }
+}

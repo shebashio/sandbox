@@ -39,7 +39,34 @@ sbx run base ~/code/myproject ~/code/lib:ro ~/data:/opt/data
 
 `sbx run` in the same folder resumes the same sandbox (its id is a hash of the
 workspace path and template). Its name is `<folder>-<template>` unless you
-pass `--name`.
+pass `--name`. `sbx attach NAME` reattaches to a sandbox's agent from anywhere,
+starting it first if it is stopped.
+
+## Dashboard
+
+`sbx` with no command, in a terminal, opens a live dashboard. So does `sbx tui`.
+Each sandbox is a card showing its state, live CPU and memory, workspace,
+published ports and age. A second panel shows the network log as it happens.
+
+| Key | Sandboxes panel | Network panel |
+|---|---|---|
+| `←↑↓→` / `hjkl` | select a sandbox | select a connection |
+| `enter` | attach to its agent (starts it if needed) | |
+| `x` | open a shell (starts it if needed) | |
+| `s` | start or stop it | |
+| `c` | create a sandbox (agent, workspace, name, clone), then attach | |
+| `r` | remove it, after a yes (stops it first) | |
+| `a` / `b` | | allow / block that host for every sandbox |
+| `tab` | switch panel | switch panel |
+| `?` | every key | every key |
+| `q`, `ctrl-c` | quit after a yes; sandboxes keep running | |
+
+When you attach, open a shell or create a sandbox, the dashboard hands the
+terminal over. You get exactly what `sbx attach`, `sbx shell` or `sbx run`
+would give you. When that session ends, the dashboard comes back.
+
+CPU and memory come from the guest. Sandboxes made before this guest version
+show `—` until their template is rebuilt.
 
 ## Workspaces
 

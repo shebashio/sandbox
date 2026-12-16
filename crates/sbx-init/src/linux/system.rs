@@ -153,6 +153,20 @@ pub fn uptime_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Live CPU and memory counters, `None` when `/proc` cannot be read.
+pub fn stats() -> Option<sbx_proto::v1::GuestStats> {
+    let (cpu_busy_ticks, cpu_total_ticks) =
+        crate::procfs::cpu_ticks(&fs::read_to_string("/proc/stat").ok()?)?;
+    let (mem_total_bytes, mem_available_bytes) =
+        crate::procfs::memory_bytes(&fs::read_to_string("/proc/meminfo").ok()?)?;
+    Some(sbx_proto::v1::GuestStats {
+        cpu_busy_ticks,
+        cpu_total_ticks,
+        mem_total_bytes,
+        mem_available_bytes,
+    })
+}
+
 /// Sets the wall clock to `unix_nanos`. Refuses times before 2020: a
 /// host clock that far off is a bug, not a time to adopt.
 pub fn set_clock(unix_nanos: i64) -> Result<(), String> {

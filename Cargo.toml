@@ -30,7 +30,7 @@ oci-client = { version = "0.18.0", default-features = false, features = ["rustls
 async-trait = "0.1.92"
 block2 = "0.6.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-crossterm = "0.29.0"
+crossterm = { version = "0.29.0", features = ["event-stream"] }
 dispatch2 = "0.3.1"
 futures = "0.3.34"
 hex = "0.4.3"
@@ -54,6 +54,8 @@ objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-virtualization = "0.3.2"
 prost = "0.14.6"
+# Vetted with Sonatype on 2026-12-16: MIT, policy-compliant. Uses crossterm 0.29.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 protox = "0.10.0"
 tar = { version = "0.4.47", default-features = false }
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-tcp-pause-synack", "socket-udp"] }

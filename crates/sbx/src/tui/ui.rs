@@ -1,0 +1,694 @@
+//! Drawing the dashboard. SHE BASH palette: black ground, greys for
+//! structure, and green spent on one thing at a time: what is selected
+//! or running.
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState, Wrap,
+};
+use sbx_proto::v1::{Sandbox, State};
+
+use super::app::{App, CreateForm, Field, Modal, Panel, TEMPLATES, Usage, target};
+
+const GREEN: Color = Color::Rgb(0x73, 0xef, 0x4b);
+const DARK_GREY: Color = Color::Rgb(0x35, 0x35, 0x34);
+const GREY: Color = Color::Rgb(0xd1, 0xd1, 0xd1);
+const MUTED: Color = Color::Rgb(0x8a, 0x8a, 0x88);
+const RED: Color = Color::Rgb(0xff, 0x5f, 0x56);
+
+const CARD_WIDTH: u16 = 40;
+const CARD_HEIGHT: u16 = 9;
+const BAR: usize = 14;
+
+/// Cards that fit side by side in `width` columns.
+pub fn columns(width: u16) -> usize {
+    usize::from((width / CARD_WIDTH).max(1))
+}
+
+pub fn draw(f: &mut Frame, app: &App, now: Instant) {
+    let area = f.area();
+    f.render_widget(
+        Block::new().style(Style::new().bg(Color::Black).fg(GREY)),
+        area,
+    );
+    let [top, body, toast, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    header(f, app, top);
+    match app.panel {
+        Panel::Sandboxes => sandboxes(f, app, body),
+        Panel::Network => network(f, app, body),
+    }
+    if let Some(t) = app.toast(now) {
+        let style = if t.error {
+            Style::new().fg(RED).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::White)
+        };
+        let mark = if t.error { "✗ " } else { "› " };
+        f.render_widget(
+            Paragraph::new(format!(" {mark}{}", t.text)).style(style),
+            toast,
+        );
+    } else if let Some(why) = &app.offline {
+        f.render_widget(
+            Paragraph::new(format!(" ✗ daemon: {why}")).style(Style::new().fg(RED)),
+            toast,
+        );
+    }
+    keys(f, app, footer);
+    match &app.modal {
+        Modal::None => {}
+        Modal::Help => help(f, area),
+        Modal::ConfirmQuit => confirm(
+            f,
+            area,
+            "Quit?",
+            "Sandboxes keep running.  y to quit, any other key to stay.",
+        ),
+        Modal::ConfirmRemove { name, .. } => confirm(
+            f,
+            area,
+            "Remove sandbox",
+            &format!("Remove {name} and its disks? It is stopped first if it runs.  y / n"),
+        ),
+        Modal::Create(form) => create(f, area, form),
+    }
+}
+
+fn header(f: &mut Frame, app: &App, area: Rect) {
+    let tab = |label: &'static str, on: bool| {
+        if on {
+            Span::styled(
+                format!(" {label} "),
+                Style::new()
+                    .fg(Color::Black)
+                    .bg(GREEN)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(format!(" {label} "), Style::new().fg(MUTED))
+        }
+    };
+    let running = app
+        .sandboxes
+        .iter()
+        .filter(|s| s.state == i32::from(State::Running))
+        .count();
+    let left = Line::from(vec![
+        Span::styled(
+            " SHE BASH Sandbox  ",
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ),
+        tab("Sandboxes", app.panel == Panel::Sandboxes),
+        Span::raw(" "),
+        tab("Network", app.panel == Panel::Network),
+    ]);
+    let right = Line::from(format!(
+        "{running} running · {} total ",
+        app.sandboxes.len()
+    ))
+    .alignment(Alignment::Right)
+    .style(Style::new().fg(MUTED));
+    f.render_widget(Paragraph::new(left), area);
+    f.render_widget(Paragraph::new(right), area);
+}
+
+fn sandboxes(f: &mut Frame, app: &App, area: Rect) {
+    if app.sandboxes.is_empty() {
+        let text = vec![
+            Line::from(""),
+            Line::from("No sandboxes yet.").style(Style::new().fg(Color::White)),
+            Line::from(""),
+            Line::from("Press c to create one, or run `sbx run claude .` in a project."),
+        ];
+        f.render_widget(
+            Paragraph::new(text)
+                .alignment(Alignment::Center)
+                .style(Style::new().fg(MUTED)),
+            area,
+        );
+        return;
+    }
+    let cols = columns(area.width);
+    let visible_rows = usize::from((area.height / CARD_HEIGHT).max(1));
+    let selected_row = app.selected / cols;
+    let first_row = selected_row.saturating_sub(visible_rows - 1);
+    let rows = Layout::vertical(vec![Constraint::Length(CARD_HEIGHT); visible_rows]).split(area);
+    for (r, row_area) in rows.iter().enumerate() {
+        let cells = Layout::horizontal(vec![Constraint::Length(CARD_WIDTH); cols]).split(*row_area);
+        for (c, cell) in cells.iter().enumerate() {
+            let i = (first_row + r) * cols + c;
+            if let Some(s) = app.sandboxes.get(i) {
+                card(f, app, s, i == app.selected, *cell);
+            }
+        }
+    }
+}
+
+fn card(f: &mut Frame, app: &App, s: &Sandbox, selected: bool, area: Rect) {
+    let state = State::try_from(s.state).unwrap_or(State::Unspecified);
+    let running = state == State::Running;
+    let border = if selected {
+        Style::new().fg(GREEN)
+    } else {
+        Style::new().fg(DARK_GREY)
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title(Span::styled(
+            format!(" {} ", s.name),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ));
+    let inner_width = usize::from(area.width.saturating_sub(4));
+
+    let label = app
+        .busy
+        .get(&s.id)
+        .copied()
+        .unwrap_or_else(|| state_label(state));
+    let dot = Span::styled("● ", Style::new().fg(if running { GREEN } else { MUTED }));
+    let mut status = vec![
+        dot,
+        Span::styled(label.to_owned(), Style::new().fg(Color::White)),
+        Span::styled(
+            format!("   {} · {} vCPU", s.template, s.cpus),
+            Style::new().fg(MUTED),
+        ),
+    ];
+    if state == State::Error && !s.error.is_empty() {
+        status = vec![Span::styled(format!("✗ {}", s.error), Style::new().fg(RED))];
+    }
+    let usage = app.usage.get(&s.id).filter(|_| running);
+    let lines = vec![
+        Line::from(status),
+        cpu_line(usage),
+        mem_line(usage, s.memory_mib),
+        Line::from(""),
+        Line::from(shorten(&home_relative(&s.workspace), inner_width)).style(Style::new().fg(GREY)),
+        Line::from(ports(s)).style(Style::new().fg(MUTED)),
+        Line::from(format!(
+            "created {} ago",
+            age(s.created_at_unix, now_unix())
+        ))
+        .style(Style::new().fg(MUTED)),
+    ];
+    f.render_widget(
+        Paragraph::new(lines).block(block.padding(ratatui::widgets::Padding::horizontal(1))),
+        area,
+    );
+}
+
+fn cpu_line(u: Option<&Usage>) -> Line<'static> {
+    match u.and_then(|u| u.cpu_pct) {
+        Some(pct) => meter("CPU ", pct / 100.0, format!("{pct:>3.0}%")),
+        None => Line::from(Span::styled("CPU  —", Style::new().fg(MUTED))),
+    }
+}
+
+fn mem_line(u: Option<&Usage>, limit_mib: u64) -> Line<'static> {
+    match u {
+        Some(u) if u.mem_total > 0 => {
+            #[allow(clippy::cast_precision_loss)]
+            let share = u.mem_used as f64 / u.mem_total as f64;
+            meter(
+                "MEM ",
+                share,
+                format!("{} / {}", bytes(u.mem_used), bytes(u.mem_total)),
+            )
+        }
+        _ => Line::from(Span::styled(
+            format!("MEM  —  of {}", bytes(limit_mib.saturating_mul(1 << 20))),
+            Style::new().fg(MUTED),
+        )),
+    }
+}
+
+fn meter(label: &'static str, share: f64, value: String) -> Line<'static> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let filled = ((share.clamp(0.0, 1.0) * BAR as f64).round() as usize).min(BAR);
+    Line::from(vec![
+        Span::styled(label, Style::new().fg(MUTED)),
+        Span::styled("▮".repeat(filled), Style::new().fg(Color::White)),
+        Span::styled("▯".repeat(BAR - filled), Style::new().fg(DARK_GREY)),
+        Span::styled(format!(" {value}"), Style::new().fg(Color::White)),
+    ])
+}
+
+fn network(f: &mut Frame, app: &App, area: Rect) {
+    let rows = app.log_rows();
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from("No network activity yet."),
+                Line::from(""),
+                Line::from(
+                    "Connections that sandboxes make, allowed or blocked, show up here live.",
+                ),
+            ])
+            .alignment(Alignment::Center)
+            .style(Style::new().fg(MUTED)),
+            area,
+        );
+        return;
+    }
+    let now_ms = now_unix().saturating_mul(1000);
+    let table_rows = rows.iter().map(|e| {
+        let verdict = if e.allowed {
+            Span::styled("ALLOW", Style::new().fg(GREY))
+        } else {
+            Span::styled("BLOCK", Style::new().fg(RED).add_modifier(Modifier::BOLD))
+        };
+        let dest = if e.port == 0 {
+            format!("{} (dns)", target(e))
+        } else {
+            format!("{}:{}", target(e), e.port)
+        };
+        Row::new(vec![
+            Line::from(age(e.last_seen_ms / 1000, now_ms / 1000)),
+            Line::from(e.sandbox_name.clone()),
+            Line::from(verdict),
+            Line::from(dest),
+            Line::from(e.count.to_string()),
+            Line::from(if e.rule.is_empty() {
+                e.reason.clone()
+            } else {
+                e.rule.clone()
+            }),
+        ])
+    });
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Length(6),
+            Constraint::Length(24),
+            Constraint::Length(6),
+            Constraint::Min(30),
+            Constraint::Length(6),
+            Constraint::Min(20),
+        ],
+    )
+    .header(
+        Row::new(["SEEN", "SANDBOX", "", "DESTINATION", "HITS", "RULE"])
+            .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
+    )
+    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
+    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
+    .block(
+        Block::new()
+            .borders(Borders::TOP)
+            .border_style(Style::new().fg(DARK_GREY)),
+    );
+    let mut state = TableState::new().with_selected(Some(app.log_selected));
+    f.render_stateful_widget(table, area, &mut state);
+}
+
+fn keys(f: &mut Frame, app: &App, area: Rect) {
+    let pairs: &[(&str, &str)] = match (&app.modal, app.panel) {
+        (Modal::Create(_), _) => &[
+            ("tab", "next"),
+            ("←→", "change"),
+            ("enter", "create & attach"),
+            ("esc", "cancel"),
+        ],
+        (_, Panel::Sandboxes) => &[
+            ("enter", "attach"),
+            ("x", "shell"),
+            ("s", "start/stop"),
+            ("c", "create"),
+            ("r", "remove"),
+            ("tab", "network"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        (_, Panel::Network) => &[
+            ("↑↓", "select"),
+            ("a", "allow host"),
+            ("b", "block host"),
+            ("tab", "sandboxes"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+    };
+    let mut spans = vec![Span::raw(" ")];
+    for (k, what) in pairs {
+        spans.push(Span::styled(
+            *k,
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" {what}   "), Style::new().fg(MUTED)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn popup(f: &mut Frame, area: Rect, width: u16, height: u16, title: &str) -> Rect {
+    let w = width.min(area.width.saturating_sub(2));
+    let h = height.min(area.height.saturating_sub(2));
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(GREEN))
+        .style(Style::new().fg(GREY))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .padding(ratatui::widgets::Padding::uniform(1));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    inner
+}
+
+fn confirm(f: &mut Frame, area: Rect, title: &str, text: &str) {
+    let inner = popup(f, area, 56, 7, title);
+    f.render_widget(
+        Paragraph::new(text.to_owned()).wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
+fn help(f: &mut Frame, area: Rect) {
+    let rows: &[(&str, &str)] = &[
+        ("Sandboxes", ""),
+        ("  ←↑↓→ / hjkl", "select a sandbox"),
+        ("  enter", "attach to its agent (starts it if needed)"),
+        ("  x", "open a shell in it"),
+        ("  s", "start or stop it"),
+        ("  c", "create a sandbox and attach"),
+        ("  r", "remove it"),
+        ("Network", ""),
+        ("  ↑↓ / jk", "select a connection"),
+        ("  a / b", "allow or block its host for every sandbox"),
+        ("Anywhere", ""),
+        ("  tab", "switch between Sandboxes and Network"),
+        ("  ?", "this help"),
+        ("  q, ctrl-c", "quit (sandboxes keep running)"),
+    ];
+    let inner = popup(
+        f,
+        area,
+        64,
+        u16::try_from(rows.len()).unwrap_or(20) + 4,
+        "Keys",
+    );
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|(k, v)| {
+            if v.is_empty() {
+                Line::from(Span::styled(
+                    *k,
+                    Style::new().fg(MUTED).add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("{k:<16}"), Style::new().fg(Color::White)),
+                    Span::raw(*v),
+                ])
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn create(f: &mut Frame, area: Rect, form: &CreateForm) {
+    let inner = popup(f, area, 64, 12, "New sandbox");
+    let field = |which: Field, label: &str, value: Line<'static>| {
+        let on = form.field == which;
+        let marker = if on {
+            Span::styled("› ", Style::new().fg(GREEN))
+        } else {
+            Span::raw("  ")
+        };
+        let mut spans = vec![
+            marker,
+            Span::styled(
+                format!("{label:<11}"),
+                Style::new().fg(if on { Color::White } else { MUTED }),
+            ),
+        ];
+        spans.extend(value.spans);
+        Line::from(spans)
+    };
+    let templates: Vec<Span> = TEMPLATES
+        .iter()
+        .enumerate()
+        .flat_map(|(i, t)| {
+            let style = if i == form.template {
+                Style::new().fg(Color::Black).bg(Color::White)
+            } else {
+                Style::new().fg(MUTED)
+            };
+            [Span::styled(format!(" {t} "), style), Span::raw(" ")]
+        })
+        .collect();
+    let cursor = |on: bool| if on { "▏" } else { "" };
+    let lines = vec![
+        field(Field::Template, "Agent", Line::from(templates)),
+        Line::from(""),
+        field(
+            Field::Workspace,
+            "Workspace",
+            Line::from(format!(
+                "{}{}",
+                form.workspace,
+                cursor(form.field == Field::Workspace)
+            )),
+        ),
+        field(
+            Field::Name,
+            "Name",
+            Line::from(if form.name.is_empty() && form.field != Field::Name {
+                Span::styled("(folder-agent)", Style::new().fg(MUTED))
+            } else {
+                Span::raw(format!(
+                    "{}{}",
+                    form.name,
+                    cursor(form.field == Field::Name)
+                ))
+            }),
+        ),
+        field(
+            Field::Clone,
+            "Clone repo",
+            Line::from(if form.clone {
+                "[x] clone instead of mounting"
+            } else {
+                "[ ] clone instead of mounting"
+            }),
+        ),
+        Line::from(""),
+        Line::from(Span::styled(
+            "enter creates it and attaches; detach to come back here",
+            Style::new().fg(MUTED),
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn state_label(s: State) -> &'static str {
+    match s {
+        State::Unspecified => "unknown",
+        State::Created => "created",
+        State::Starting => "starting",
+        State::Running => "running",
+        State::Stopping => "stopping",
+        State::Stopped => "stopped",
+        State::Error => "error",
+    }
+}
+
+fn ports(s: &Sandbox) -> String {
+    if s.ports.is_empty() {
+        return "no published ports".into();
+    }
+    let list: Vec<String> = s.ports.iter().map(crate::ports::display).collect();
+    format!("ports {}", list.join(", "))
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// `then` to `now`, both Unix seconds, as "5s", "3m", "2h", "4d".
+pub fn age(then: i64, now: i64) -> String {
+    let s = now.saturating_sub(then).max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86_400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
+}
+
+/// Binary units, one decimal from a GiB up: "512M", "1.5G".
+pub fn bytes(n: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if n >= GIB {
+        #[allow(clippy::cast_precision_loss)]
+        let g = n as f64 / GIB as f64;
+        format!("{g:.1}G")
+    } else {
+        format!("{}M", n / MIB)
+    }
+}
+
+fn home_relative(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() => match path.strip_prefix(home.as_str()) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+            _ => path.to_owned(),
+        },
+        _ => path.to_owned(),
+    }
+}
+
+/// Keeps the end of `s` (the interesting part of a path) within `width`.
+pub fn shorten(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n <= width || width < 2 {
+        return s.to_owned();
+    }
+    let tail: String = s.chars().skip(n - (width - 1)).collect();
+    format!("…{tail}")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use sbx_proto::v1::{GuestStats, LogEntry};
+
+    fn render(app: &App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, app, Instant::now())).unwrap();
+        let buf = t.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn sandbox(id: &str, name: &str, state: State) -> Sandbox {
+        Sandbox {
+            id: id.into(),
+            name: name.into(),
+            state: state.into(),
+            template: "claude".into(),
+            cpus: 2,
+            memory_mib: 2048,
+            workspace: "/src/app".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn empty_dashboard_says_how_to_start() {
+        let app = App::new("/".into());
+        let out = render(&app, 100, 20);
+        assert!(out.contains("No sandboxes yet."), "{out}");
+        assert!(out.contains("0 running · 0 total"), "{out}");
+    }
+
+    #[test]
+    fn cards_show_state_usage_and_a_dash_without_stats() {
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![
+            sandbox("1", "app-claude", State::Running),
+            sandbox("2", "old-codex", State::Stopped),
+        ]);
+        let g = |busy, total| GuestStats {
+            cpu_busy_ticks: busy,
+            cpu_total_ticks: total,
+            mem_total_bytes: 2 << 30,
+            mem_available_bytes: 1 << 30,
+        };
+        app.set_stats(vec![("1".into(), g(0, 100))]);
+        app.set_stats(vec![("1".into(), g(50, 200))]);
+        let out = render(&app, 100, 24);
+        assert!(out.contains("app-claude"), "{out}");
+        assert!(out.contains("running"), "{out}");
+        assert!(out.contains(" 50%"), "{out}");
+        assert!(out.contains("1.0G / 2.0G"), "{out}");
+        assert!(out.contains("old-codex"), "{out}");
+        assert!(out.contains("stopped"), "{out}");
+        assert!(out.contains("CPU  —"), "{out}");
+        assert!(out.contains("1 running · 2 total"), "{out}");
+    }
+
+    #[test]
+    fn network_panel_lists_blocked_hosts() {
+        let mut app = App::new("/".into());
+        app.panel = Panel::Network;
+        app.push_log(LogEntry {
+            sandbox_name: "app-claude".into(),
+            host: "evil.test".into(),
+            port: 443,
+            allowed: false,
+            count: 3,
+            reason: "no rule allows it".into(),
+            ..Default::default()
+        });
+        let out = render(&app, 120, 12);
+        assert!(out.contains("BLOCK"), "{out}");
+        assert!(out.contains("evil.test:443"), "{out}");
+        assert!(out.contains("no rule allows it"), "{out}");
+    }
+
+    #[test]
+    fn modals_draw_over_a_tiny_terminal_without_panicking() {
+        let mut app = App::new("/work".into());
+        for m in [
+            Modal::Help,
+            Modal::ConfirmQuit,
+            Modal::Create(CreateForm::new("/work".into())),
+        ] {
+            app.modal = m;
+            render(&app, 20, 5);
+            render(&app, 120, 40);
+        }
+    }
+
+    #[test]
+    fn formatting() {
+        assert_eq!(age(100, 105), "5s");
+        assert_eq!(age(0, 7200), "2h");
+        assert_eq!(age(10, 0), "0s");
+        assert_eq!(bytes(512 << 20), "512M");
+        assert_eq!(bytes(3 << 29), "1.5G");
+        assert_eq!(shorten("/a/very/long/path", 8), "…ng/path");
+        assert_eq!(shorten("/short", 8), "/short");
+    }
+}

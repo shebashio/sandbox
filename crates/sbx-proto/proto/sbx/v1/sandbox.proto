@@ -3,6 +3,7 @@ syntax = "proto3";
 package sbx.v1;
 
 import "sbx/v1/exec.proto";
+import "sbx/v1/guest.proto";
 
 // Host API: served by sbxd on a local unix socket, and later by the hosted
 // control plane over HTTPS. The CLI speaks only this API.
@@ -22,6 +23,10 @@ service Sandboxes {
   // Stop publishing every port the specs match; returns those removed.
   rpc UnpublishPorts(PortsRequest) returns (PortsResponse);
   rpc ListPorts(GetRequest) returns (PortsResponse);
+  // Live CPU and memory counters of every running sandbox whose guest
+  // answers in time. Sandboxes that are stopped, or whose guest is too old
+  // to report them, are left out.
+  rpc Stats(SandboxStatsRequest) returns (SandboxStatsResponse);
 }
 
 service System {
@@ -122,6 +127,17 @@ message GetRequest {
 }
 
 message ListRequest {}
+
+message SandboxStatsRequest {}
+
+message SandboxStatsResponse {
+  repeated SandboxStats sandboxes = 1;
+}
+
+message SandboxStats {
+  string sandbox_id = 1;
+  GuestStats stats = 2;
+}
 
 message ListResponse {
   repeated Sandbox sandboxes = 1;
