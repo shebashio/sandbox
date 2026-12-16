@@ -13,17 +13,20 @@ block2.workspace = true
 dispatch2.workspace = true
 libc.workspace = true
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["NSArray", "NSError", "NSFileHandle", "NSString", "NSURL", "NSObject", "block2"] }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSData", "NSError", "NSFileHandle", "NSString", "NSURL", "NSObject", "block2"] }
 objc2-virtualization = { workspace = true, features = [
   "block2",
   "dispatch2",
   "objc2-core-foundation",
   "VZBootLoader",
   "VZLinuxBootLoader",
+  "VZMACAddress",
+  "VZMACAddress",
   "VZVirtualMachine",
   "VZVirtualMachineConfiguration",
   "VZPlatformConfiguration",
   "VZGenericPlatformConfiguration",
+  "VZGenericMachineIdentifier",
   "VZStorageDeviceAttachment",
   "VZDiskImageStorageDeviceAttachment",
   "VZStorageDeviceConfiguration",

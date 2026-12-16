@@ -70,6 +70,10 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(FakeDriver::new()).await
+}
+
+async fn harness_with(driver: FakeDriver) -> Harness {
     let home = tempfile::tempdir().unwrap();
     let paths = sbxd::paths::Paths::new(home.path().join("h"), Some(home.path().join("guest")));
     paths.ensure().unwrap();
@@ -78,7 +82,7 @@ async fn harness() -> Harness {
         std::fs::write(asset, b"asset").unwrap();
     }
 
-    let driver = Arc::new(FakeDriver::new());
+    let driver = Arc::new(driver);
     let daemon = Arc::new(daemon_with(&paths, driver.clone()));
     daemon.restore().await.unwrap();
     let listener = sbxd::bind_socket(&paths.socket).await.unwrap();
@@ -1403,4 +1407,61 @@ async fn run_starts_the_agent_of_an_agent_template_only() {
         .unwrap();
         assert!(out.ends_with("]: pwd\n"), "{out}");
     }
+}
+
+#[tokio::test]
+async fn stop_saves_the_vm_and_start_resumes_it_once() {
+    let mut h = harness_with(FakeDriver::new().with_save_state()).await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    let dir = h.paths.sandbox_dir(&s.id);
+    let start = |id: &str| StartRequest {
+        sandbox: id.to_owned(),
+    };
+    let stop = |id: &str, force: bool| StopRequest {
+        sandbox: id.to_owned(),
+        force,
+    };
+
+    // The first start boots and prepares the guest.
+    c.start(start(&s.id)).await.unwrap();
+    assert!(h.driver.prepared(&s.id).is_some());
+
+    // A plain stop saves the VM, private to the user.
+    c.stop(stop(&s.id, false)).await.unwrap();
+    let state = dir.join("vm.state");
+    assert!(state.is_file(), "no saved state");
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Start resumes from it (no second workspace setup) and uses it up.
+    let before = h.driver.prepared(&s.id);
+    h.driver.forget_prepared(&s.id);
+    let v = c.start(start(&s.id)).await.unwrap().into_inner();
+    assert_eq!(v.state, i32::from(State::Running));
+    assert!(
+        h.driver.prepared(&s.id).is_none(),
+        "resume re-prepared the guest"
+    );
+    assert!(before.is_some());
+    assert!(!state.exists() && !dir.join("vm.state.spec").exists());
+
+    // A saved state that does not match the VM is not restored: it boots.
+    c.stop(stop(&s.id, false)).await.unwrap();
+    std::fs::write(dir.join("vm.state.spec"), "something else").unwrap();
+    c.start(start(&s.id)).await.unwrap();
+    assert!(
+        h.driver.prepared(&s.id).is_some(),
+        "a stale state was restored"
+    );
+    assert!(!state.exists());
+
+    // --force pulls the plug and saves nothing.
+    c.stop(stop(&s.id, true)).await.unwrap();
+    assert!(!state.exists());
+    h.shutdown().await;
 }

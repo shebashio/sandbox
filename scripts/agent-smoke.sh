@@ -3,7 +3,8 @@
 # engine and the agent launcher: `sbx run claude` installs Claude Code from npm
 # on first use and runs it, dockerd starts at boot with its socket for the
 # agent user, containers pull through the egress gateway and obey the policy,
-# and images, the installed CLI and a clean engine shutdown survive stop/start;
+# a running container survives stop/start (the VM is saved and resumed), and
+# images and the installed CLI survive a cold boot;
 # `sbx run codex` and `sbx run gemini` install and run theirs.
 #
 # The image is built here from templates/agent's lockfile (scripts/template.sh
@@ -33,6 +34,8 @@ cleanup() {
 trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; echo "--- sbxd log"; cat "${log}" >&2 || true; find "${SBX_HOME}" -name '*console.log' -exec sh -c 'echo "--- $1"; tail -50 "$1"' _ {} \; >&2; exit 1; }
+# Virtualization restores a saved VM only while the user's session is unlocked.
+session_locked() { [[ "$(ioreg -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]; }
 
 echo "==> build and scan the agent image"
 "${root}/scripts/template.sh" scan agent >/dev/null || fail "template.sh scan agent"
@@ -87,11 +90,22 @@ dx docker compose version >/dev/null || fail "docker compose"
 dx docker buildx version >/dev/null || fail "docker buildx"
 
 echo "==> stop / start"
+# A plain stop saves the VM, so start resumes it with dockerd and its
+# containers still running.
+dx docker run -d --name keep busybox sleep 3600 >/dev/null || fail "starting a container"
 sbx stop "${name}" >/dev/null && sbx start "${name}" >/dev/null || fail "restart"
-sbx exec -T -u root "${name}" -- grep -q "Daemon shutdown complete" /var/log/dockerd.log < /dev/null \
-  || fail "dockerd was not shut down cleanly"
+if session_locked; then
+  echo "    screen locked: the start cold-booted, so the container stopped"
+  for _ in $(seq 60); do dx docker info >/dev/null 2>&1 && break; sleep 1; done
+  [[ "$(dx docker inspect -f '{{.State.Running}}' keep)" == false ]] || fail "container state after the cold-boot fallback"
+else
+  [[ "$(dx docker inspect -f '{{.State.Running}}' keep)" == true ]] || fail "the container did not survive a resume"
+fi
+# A forced stop boots next time: dockerd starts again, images are on disk.
+sbx stop --force "${name}" >/dev/null && sbx start "${name}" >/dev/null || fail "restart after --force"
 for _ in $(seq 60); do dx docker info >/dev/null 2>&1 && break; sleep 1; done
-[[ -n "$(dx docker image ls -q hello-world)" ]] || fail "images did not survive stop/start"
+[[ -n "$(dx docker image ls -q hello-world)" ]] || fail "images did not survive a cold boot"
+[[ "$(dx docker inspect -f '{{.State.Running}}' keep)" == false ]] || fail "container state after a cold boot"
 sbx run claude "${work}" -- --version < /dev/null 2>"${home}/run.err" >/dev/null || fail "second run"
 ! grep -q "installing" "${home}/run.err" || fail "Claude Code was installed again"
 

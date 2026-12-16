@@ -42,8 +42,15 @@ const CA_KEY: &str = "ca.key";
 pub const GUEST_CA_FILE: &str = "/etc/sbx/ca.pem";
 const GUEST_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
+/// A stopped sandbox's saved VM (memory and devices, for fast resume), and
+/// the fingerprint of the VM spec it was saved with.
+const VM_STATE: &str = "vm.state";
+/// The VM's platform identity (see `VmSpec::machine_id`).
+const MACHINE_ID: &str = "machine-id";
+const VM_STATE_SPEC: &str = "vm.state.spec";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -569,6 +576,7 @@ impl Daemon {
             shares: workspaces::shares(rec),
             console_log: dir.join("console.log"),
             network: true,
+            machine_id: Some(dir.join(MACHINE_ID)),
         }
     }
 
@@ -754,18 +762,27 @@ impl Daemon {
         let console = self.vm_spec(&rec).console_log;
         // Fresh console log per boot, private to the user.
         std::fs::write(&console, b"").map_err(io_err("resetting the console log"))?;
-        self.driver.start(&rec.id).await?;
-        info!(event = "sandbox.start", sandbox = %rec.id);
+        let started = std::time::Instant::now();
+        let resumed = self.resume(&rec).await;
+        if !resumed {
+            self.driver.start(&rec.id).await?;
+        }
+        let mode = if resumed { "resume" } else { "boot" };
         let ready = async {
             self.attach_gateway(&rec).await?;
+            // Also sets the guest clock, which stood still while saved.
             guest::wait_ready(&self.driver, &rec.id, BOOT_TIMEOUT).await?;
-            let mut req = workspaces::guest_request(
-                &rec,
-                nix::unistd::getuid().as_raw(),
-                nix::unistd::getgid().as_raw(),
-            );
-            req.ca_pem = self.sandbox_ca(&rec.id)?.cert;
-            guest::prepare_workspaces(&self.driver, &rec.id, req).await
+            // A resumed guest still has its users, mounts and CA.
+            if !resumed {
+                let mut req = workspaces::guest_request(
+                    &rec,
+                    nix::unistd::getuid().as_raw(),
+                    nix::unistd::getgid().as_raw(),
+                );
+                req.ca_pem = self.sandbox_ca(&rec.id)?.cert;
+                guest::prepare_workspaces(&self.driver, &rec.id, req).await?;
+            }
+            Ok::<_, Error>(())
         };
         if let Err(e) = ready.await {
             let _ = self.driver.stop(&rec.id, StopMode::Force).await;
@@ -775,7 +792,67 @@ impl Daemon {
                 console.display()
             )));
         }
+        info!(event = "sandbox.start", sandbox = %rec.id, mode, ms = started.elapsed().as_millis() as u64);
         Ok(self.view(rec).await)
+    }
+
+    /// Resumes a sandbox from the VM state its last stop saved, if there is
+    /// one for its current spec. The state is used once: it is deleted
+    /// whether or not the resume works, and a sandbox that cannot resume
+    /// boots instead.
+    async fn resume(&self, rec: &Record) -> bool {
+        let dir = self.paths.sandbox_dir(&rec.id);
+        let (state, spec_file) = (dir.join(VM_STATE), dir.join(VM_STATE_SPEC));
+        if !self.driver.capabilities().save_state || !state.exists() {
+            return false;
+        }
+        let saved_for = std::fs::read_to_string(&spec_file).unwrap_or_default();
+        let result = match vm_fingerprint(&self.vm_spec(rec)) {
+            Ok(fp) if fp == saved_for.trim() => self
+                .driver
+                .restore(&rec.id, &state)
+                .await
+                .map_err(|e| e.to_string()),
+            Ok(_) => Err("the sandbox's VM changed since it was saved".to_owned()),
+            Err(e) => Err(e.to_string()),
+        };
+        discard_saved(&dir);
+        match result {
+            Ok(()) => true,
+            Err(why) => {
+                info!(event = "sandbox.resume_skipped", sandbox = %rec.id, reason = %why, "booting instead");
+                false
+            }
+        }
+    }
+
+    /// Saves a running sandbox's VM for a fast resume and stops it.
+    async fn save(&self, id: &str) -> Result<()> {
+        let rec = self
+            .store
+            .get(id)
+            .ok_or_else(|| Error::NotFound(id.to_owned()))?;
+        let dir = self.paths.sandbox_dir(id);
+        let fp = vm_fingerprint(&self.vm_spec(&rec))?;
+        let state = dir.join(VM_STATE);
+        discard_saved(&dir);
+        // The disks must stand on their own: a saved state may never be
+        // resumed (a forced stop later, a changed VM, a failed restore).
+        guest::sync_disks(&self.driver, id, SYNC_TIMEOUT).await?;
+        if let Err(e) = self.driver.save(id, &state).await {
+            discard_saved(&dir);
+            return Err(e.into());
+        }
+        // Guest memory: the user's only. (The framework also encrypts it
+        // with a key tied to this Mac.)
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| write_private(&dir.join(VM_STATE_SPEC), fp.as_bytes()))
+            .map_err(|e| {
+                discard_saved(&dir);
+                io_err("recording the saved VM")(e)
+            })?;
+        Ok(())
     }
 
     pub async fn stop(&self, query: &str, force: bool) -> Result<View> {
@@ -786,6 +863,8 @@ impl Daemon {
         Ok(self.view(rec).await)
     }
 
+    /// Stops a sandbox: with `force`, pulls the plug; otherwise saves its VM
+    /// for a fast resume where the driver can, else shuts the guest down.
     async fn stop_locked(&self, id: &str, force: bool) -> Result<()> {
         let mode = if force {
             if self.driver.status(id).await? == VmStatus::Stopped {
@@ -793,6 +872,16 @@ impl Daemon {
             }
             self.driver.stop(id, StopMode::Force).await?;
             "force"
+        } else if self.driver.capabilities().save_state
+            && self.driver.status(id).await? == VmStatus::Running
+        {
+            match self.save(id).await {
+                Ok(()) => "saved",
+                Err(e) => {
+                    warn!(event = "sandbox.save_failed", sandbox = %id, error = %e, "shutting down instead");
+                    guest::power_off(&self.driver, id, SHUTDOWN_TIMEOUT).await?
+                }
+            }
         } else {
             guest::power_off(&self.driver, id, SHUTDOWN_TIMEOUT).await?
         };
@@ -981,6 +1070,45 @@ impl Daemon {
             ))),
         }
     }
+}
+
+/// Identifies everything a saved VM depends on: the spec (CPUs, memory,
+/// disks, shares, command line), the kernel file, and this sbxd. A saved
+/// state is only restored into an identical VM.
+fn vm_fingerprint(spec: &VmSpec) -> Result<String> {
+    let kernel = std::fs::metadata(&spec.kernel).map_err(io_err("reading the guest kernel"))?;
+    let modified = kernel
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let mut h = Sha256::new();
+    h.update(format!(
+        "sbxd {}\n{spec:?}\nkernel {} {modified}\n",
+        env!("CARGO_PKG_VERSION"),
+        kernel.len()
+    ));
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Deletes a saved VM, if any.
+fn discard_saved(dir: &Path) {
+    for f in [VM_STATE, VM_STATE_SPEC] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+}
+
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(data)?;
+    f.sync_all()
 }
 
 fn parse_ports(specs: &[String]) -> Result<Vec<Port>> {

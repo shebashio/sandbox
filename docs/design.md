@@ -125,6 +125,23 @@ dirs, vsock ports, one network device. The network device is **never** bridged,
 NAT'd by the OS, or given a host-routable address: it is a raw frame pipe whose
 only other end is our gateway (§7).
 
+**As built (M7): fast resume.** The trait has `save(id, path)` and
+`restore(id, path)` (default: unsupported) and `Caps.save_state`. `sbx stop`
+asks the guest to `sync` (the `SyncDisks` RPC, so the disks stand on their
+own), then the VZ driver pauses the VM, `saveMachineStateToURL`s it to
+`sandboxes/<id>/vm.state` (`0600`) and stops it; sbxd records a fingerprint
+of the VM (sbxd version, `VmSpec`, kernel size and mtime) beside it. `sbx
+start` restores and resumes only when the fingerprint matches, and deletes the
+state file whatever happens: a saved state is used once, since the disks move
+on as soon as the VM runs. A failed or skipped restore cold-boots from the
+disks (`sandbox.resume_skipped` says why). Restoring needs the same platform,
+so each sandbox keeps a `VZGenericMachineIdentifier` (`machine-id`) and a MAC
+derived from its id. `stop --force` saves nothing. Virtualization encrypts the
+state with a Secure Enclave key that works only while the user's session is
+unlocked, so a start while the screen is locked boots instead. The gateway
+starts fresh on resume: fake-IP DNS answers are reissued, open TCP
+connections through the gateway are reset.
+
 ## 5. Guest image and templates
 
 - **Kernel**: upstream LTS, minimal virtio-only config (arm64 first, x86_64 for

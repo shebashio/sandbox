@@ -187,6 +187,20 @@ only inside the guest. A reference pinned by digest whose disk is already built
 needs no network. Tags are resolved on every create; the resolved manifest
 digest is recorded on the sandbox (`image`).
 
+### Stop and fast resume
+
+`sbx stop` saves the running VM (memory and devices) next to its disks and
+`sbx start` resumes it where it was, in well under a second: processes,
+`/tmp` and running containers carry on. The saved state is about the size of
+the guest memory in use, owner-only, encrypted by Virtualization.framework
+with a key held in this Mac's Secure Enclave, and used once. sbxd boots from
+the disks instead when the VM changed since the save (new sbxd, kernel or
+resources), when the restore fails, or when the screen is locked (the
+Secure Enclave key is usable only while you are logged in and unlocked).
+Before saving, the guest flushes its disks, so nothing on disk depends on the
+saved state. `sbx stop --force` pulls the plug and saves nothing. After a
+resume, connections that went through the gateway are reset.
+
 ## Local development (macOS, Apple Silicon)
 
 Prerequisites: Xcode command-line tools (for `codesign`), `rustup`, Docker
@@ -367,7 +381,7 @@ and works on Linux and in CI.
 make test    # unit + integration tests (fake driver, real unix socket)
 make lint    # fmt + clippy for host crates and the Linux guest target
 make deny    # licence policy (no copyleft), advisories, sources
-make smoke   # boots real VMs: template build + cache, state disk persistence, exec, exit codes, no NIC, stop/start/rm
+make smoke   # boots real VMs: template build + cache, state disk persistence, exec, exit codes, no NIC, stop/start (resume) /rm
 make smoke-agent  # the agent image from its lockfile via a local registry: sbx run claude/codex/gemini, Docker in the VM
 make fuzz    # coverage-guided fuzzing, FUZZ_TIME=60 seconds per target
 ```
@@ -462,10 +476,12 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
 | `sbxd is already running` | another daemon owns the socket; stop it or use `--home` |
 | Sandbox stuck after a crash | `sbx stop --force <name>`, then `sbx start` |
+| `start` booted instead of resuming | sbxd log `sandbox.resume_skipped`: "permission denied" means the screen was locked (the saved state's key is in the Secure Enclave); "VM changed" means sbxd, the kernel or the sandbox's resources changed |
 
 State lives in `$SBX_HOME` (default `~/Library/Application Support/sbx`):
 `sandboxes.json` (records, `0600`), `sandboxes/<id>/` (root disk clone,
-console log, state disk `state.img`), `images/blobs/sha256/` (pulled layers),
+console log, state disk `state.img`, `machine-id`, and while stopped the saved
+VM `vm.state` + `vm.state.spec`), `images/blobs/sha256/` (pulled layers),
 `templates/<key>.img` and `templates/state-<format>.img` (template disks and
 the empty state disk; safe to delete, rebuilt on next use), `guest/` (kernel,
 builder disk, sbx-init).

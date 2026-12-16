@@ -43,6 +43,10 @@ pub struct VmSpec {
     /// host takes with [`Driver::take_network`]. Nothing else is wired to it:
     /// with no gateway reading it, the guest has no network at all.
     pub network: bool,
+    /// File holding the VM's platform identity, made on its first boot and
+    /// reused after: a saved VM only restores into the same identity.
+    /// `None` for throwaway VMs (a new identity each boot).
+    pub machine_id: Option<PathBuf>,
 }
 
 /// A host directory the guest can mount (virtio-fs) under `tag`.
@@ -219,6 +223,20 @@ pub trait Driver: Send + Sync + Debug {
     async fn delete(&self, id: &str) -> Result<()>;
     /// Opens a stream to `port` inside the running guest.
     async fn connect(&self, id: &str, port: u32) -> Result<BoxConn>;
+    /// Saves a running VM's memory and device state to `path`, then stops
+    /// it, so [`Driver::restore`] can resume it where it was instead of
+    /// booting. Only when [`Caps::save_state`]; on error the VM is left as
+    /// it was (still running unless the error says otherwise).
+    async fn save(&self, id: &str, path: &std::path::Path) -> Result<()> {
+        let _ = path;
+        Err(DriverError::Unsupported(format!("saving VM {id}'s state")))
+    }
+    /// Starts a stopped VM from a file [`Driver::save`] wrote for the same
+    /// spec. On error the VM is left stopped; [`Driver::start`] boots it.
+    async fn restore(&self, id: &str, path: &std::path::Path) -> Result<()> {
+        let _ = path;
+        Err(DriverError::Unsupported(format!("restoring VM {id}")))
+    }
     /// The host end of a running VM's network device (see
     /// [`VmSpec::network`] and [`frame_socketpair`]). Each boot makes a new
     /// pair, and its host end is handed out once: a second call before the

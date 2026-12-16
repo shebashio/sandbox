@@ -121,7 +121,10 @@ Later (not M5): custom services, response scanning for echoed values, HTTP/2 to 
 Later (not M6): pin the agent image by digest if we stop following `latest`; `copilot` and `polyglot` templates; `sbx template ls|pull|build`.
 
 ## M7 — Ship macOS v1 · LAB-10
-- [ ] VM state save/restore for fast resume; `stop/start`
+- [x] VM state save/restore for fast resume; `stop/start`
+  - `stop` syncs guest disks, saves (`vm.state`, `0600`, fingerprinted), stops; `start` restores once, else cold-boots; `stop --force` saves nothing
+  - persistent machine identifier + MAC per sandbox; restore needs the session unlocked (Secure Enclave key)
+  - verified: resume 283 ms with tmpfs kept (unlocked); smokes check the cold-boot fallback while locked
 - [ ] launchd agent, signed + notarized `.pkg`, Homebrew tap
 - [ ] Attested release pipeline (`sec-provenance`)
 - [ ] Hash-chained audit log + OTel export

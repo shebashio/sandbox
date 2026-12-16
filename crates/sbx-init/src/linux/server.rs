@@ -9,7 +9,7 @@ use nix::unistd::Pid;
 use sbx_proto::v1::{
     ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse, PrepareWorkspacesRequest,
     PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse, SyncClockRequest,
-    SyncClockResponse,
+    SyncClockResponse, SyncDisksRequest, SyncDisksResponse,
     exec_input::Input,
     exec_output::Output,
     guest_server::{Guest, GuestServer},
@@ -154,6 +154,17 @@ impl Guest for GuestSvc {
         // The engine's socket is for the agent's group, which exists now.
         docker::start(gid);
         Ok(Response::new(PrepareWorkspacesResponse {}))
+    }
+
+    async fn sync_disks(
+        &self,
+        _req: Request<SyncDisksRequest>,
+    ) -> Result<Response<SyncDisksResponse>, Status> {
+        tokio::task::spawn_blocking(nix::unistd::sync)
+            .await
+            .map_err(|e| Status::internal(format!("sync task failed: {e}")))?;
+        info!("disks synced");
+        Ok(Response::new(SyncDisksResponse {}))
     }
 
     async fn shutdown(

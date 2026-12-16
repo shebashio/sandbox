@@ -355,6 +355,7 @@ impl OciTemplates {
             console_log: console.to_owned(),
             // Builds pull nothing: the image is already unpacked.
             network: false,
+            machine_id: None,
         };
         self.driver.create(&spec).await?;
         let result = async {

@@ -17,6 +17,9 @@ service Guest {
   rpc PrepareWorkspaces(PrepareWorkspacesRequest) returns (PrepareWorkspacesResponse);
   // Sync filesystems and power the VM off.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+  // Write every dirty page to disk and return. sbxd calls it before saving
+  // the VM, so the disks are whole even if the saved state is never resumed.
+  rpc SyncDisks(SyncDisksRequest) returns (SyncDisksResponse);
 }
 
 message HealthRequest {}
@@ -30,6 +33,10 @@ message HealthResponse {
 message ShutdownRequest {}
 
 message ShutdownResponse {}
+
+message SyncDisksRequest {}
+
+message SyncDisksResponse {}
 
 message SyncClockRequest {
   // Host wall-clock time, nanoseconds since the Unix epoch.

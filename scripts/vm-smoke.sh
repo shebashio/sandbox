@@ -31,6 +31,8 @@ cleanup() {
 trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; echo "--- sbxd log"; cat "${log}" >&2 || true; find "${SBX_HOME}" -name '*console.log' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; >&2; exit 1; }
+# Virtualization restores a saved VM only while the user's session is unlocked.
+session_locked() { [[ "$(ioreg -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]; }
 
 "${bin}/sbxd" --guest-dir "${guest}" --log-pretty >"${log}" 2>&1 &
 pid=$!
@@ -256,11 +258,37 @@ sbx exec -T -u root "${name}" -- sh -c 'echo kept > /root/marker && echo kept > 
 sbx exec -T "${name}" -- sh -c 'echo kept > ~/marker' < /dev/null || fail "write agent home"
 
 echo "==> stop / start / rm"
+# A plain stop saves the VM; start resumes it, memory (tmpfs) and all.
+sbx exec -T "${name}" -- sh -c 'echo resumed > /tmp/resume-marker' < /dev/null || fail "writing the tmpfs marker"
 sbx stop "${name}" | grep -q stopped || fail "stop"
+[[ -f "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "stop did not save the VM"
 [[ "$(sbx port ls "${name}")" == *"127.0.0.1:${fixed}->8080/tcp4  inactive"* ]] || fail "published port not kept (inactive) while stopped"
 set +e; curl -sS -m 5 -o /dev/null "http://127.0.0.1:${fixed}/" 2>/dev/null; code=$?; set -e
 [[ ${code} == 7 ]] || fail "a stopped sandbox's port still answers (curl exit ${code})"
 sbx start "${name}" >/dev/null || fail "restart"
+start_mode() { grep 'sandbox.start' "${log}" | tail -1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -o 'mode="[a-z]*"'; }
+if session_locked; then
+  # Virtualization decrypts a saved VM with a Secure Enclave key that only
+  # works while the session is unlocked: start falls back to a cold boot.
+  echo "    screen locked: checking the cold-boot fallback instead of a resume"
+  [[ "$(start_mode)" == 'mode="boot"' ]] || fail "start while locked: $(start_mode)"
+  grep -q 'sandbox.resume_skipped' "${log}" || fail "the skipped resume was not logged"
+  guest_server || fail "restarting the guest server"
+else
+  [[ "$(start_mode)" == 'mode="resume"' ]] || fail "start did not resume the saved VM: $(start_mode)"
+  [[ "$(sbx exec -T "${name}" -- cat /tmp/resume-marker < /dev/null)" == resumed ]] || fail "guest memory not restored"
+fi
+[[ ! -e "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "saved VM kept after resuming"
+# The guest server kept running through the save; the new gateway reaches it.
+[[ "$(hcurl "http://127.0.0.1:${fixed}/")" == from-guest-server ]] || fail "published port not back after resume"
+[[ "$(sbx exec -T "${name}" -- curl -sS -m 10 -o /dev/null -w '%{http_code}' https://github.com < /dev/null)" == 200 ]] \
+  || fail "no network after resume"
+# A forced stop saves nothing: the next start boots, from the disks only.
+sbx stop --force "${name}" >/dev/null || fail "stop --force"
+[[ ! -e "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "stop --force saved the VM"
+sbx start "${name}" >/dev/null || fail "restart after --force"
+[[ "$(start_mode)" == 'mode="boot"' ]] || fail "start after --force did not boot: $(start_mode)"
+sbx exec -T "${name}" -- test ! -e /tmp/resume-marker < /dev/null || fail "tmpfs survived a cold boot"
 guest_server || fail "restarting the guest server"
 [[ "$(hcurl "http://127.0.0.1:${fixed}/")" == from-guest-server ]] || fail "published port not back after restart"
 [[ "$(sbx exec -T -u root "${name}" -- cat /root/marker /var/lib/docker/marker /home/agent/marker < /dev/null)" == $'kept\nkept\nkept' ]] || fail "state did not survive stop/start"
