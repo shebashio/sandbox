@@ -61,12 +61,12 @@ Slice 1 — direct mount (default) + agent user
 - [ ] Re-pin built-in `base` once `sudo` is published (PR #6), then add `sudo -n true` to the smoke
 
 Slice 2 — `--clone` (git repositories)
-- [ ] `sbx run --clone`: primary must be a git repo's main checkout; host repo shared read-only at `/run/sandbox/source`; sbx-init clones it (checked-out ref) to the workspace path on the state disk, owned by `agent`
-- [ ] Host repo gets remote `sandbox-<name>` with URL `sbx::<name>`; `sbx` doubles as git remote helper `git-remote-sbx` (`connect` capability) that runs `git upload-pack`/`receive-pack` in the guest over the exec stream, so `git fetch sandbox-<name>` brings the agent's commits back
-- [ ] `sbx rm` removes the `sandbox-<name>` remote; `--clone` fixed at create, no-op on re-attach; extra workspaces stay direct mounts
-- [ ] Smoke: commit in guest, `git fetch sandbox-<name>` on host shows it, host working tree untouched
+- [x] `sbx run --clone`: primary must be a git repo's main checkout; host repo shared read-only at `/run/sandbox/source`; sbx-init clones it (checked-out ref) to the workspace path on the state disk, owned by `agent`
+- [x] Host repo gets remote `sandbox-<name>` with URL `sbx::<name>`; a second binary `git-remote-sbx` (`connect` capability only) runs `git upload-pack` as the agent in the guest over the exec stream (push refused), so `git fetch sandbox-<name>` brings the agent's commits back
+- [x] `sbx rm` removes the `sandbox-<name>` remote; `--clone` fixed at create, no-op on re-attach; extra workspaces stay direct mounts
+- [x] Smoke: commit in guest, `git fetch sandbox-<name>` on host shows it, host working tree untouched
 
-- [ ] Docs (README, design §6 as built), digin LAB-7
+- [x] Docs (README, design §6 as built), digin LAB-7
 
 ## M4 — Network gateway · LAB-5
 - [ ] virtio-net frame pipe → `smoltcp` gateway (DHCP, router, DNS); no vmnet/bridge

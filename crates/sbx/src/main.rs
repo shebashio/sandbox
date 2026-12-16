@@ -7,10 +7,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use sbx::{Client, connect, exec, socket_for, status_error};
+use sbx::{connect, ensure_running, exec, socket_for, status_error};
 use sbx_proto::v1::{
-    CreateRequest, GetRequest, InfoRequest, ListRequest, RemoveRequest, Sandbox, StartRequest,
-    State, StopRequest,
+    CreateRequest, GetRequest, InfoRequest, ListRequest, RemoveRequest, Sandbox, State, StopRequest,
 };
 
 #[derive(Debug, Parser)]
@@ -40,6 +39,11 @@ enum Cmd {
         /// `PATH[:TARGET][:ro]`, mounted at TARGET (default: their own path).
         #[arg(value_name = "PATH")]
         paths: Vec<String>,
+        /// Clone the workspace (a git repository) into the sandbox instead of
+        /// mounting it. The host repository is shared read-only; fetch the
+        /// agent's commits with `git fetch sandbox-<name>`.
+        #[arg(long)]
+        clone: bool,
         /// Sandbox name (default: <folder>-<template>).
         #[arg(long)]
         name: Option<String>,
@@ -156,16 +160,27 @@ fn print_table(sandboxes: &[Sandbox]) {
     }
 }
 
-async fn ensure_running(c: &mut Client, s: Sandbox) -> Result<Sandbox> {
-    if s.state == i32::from(State::Running) {
-        return Ok(s);
+/// Adds the host remote for a `--clone` sandbox. A failure is reported but
+/// does not stop the session: the sandbox itself is fine.
+fn link_clone(s: &Sandbox) {
+    let remote = sbx_proto::workspace::remote_name(&s.name);
+    match sbx::git::ensure_remote(std::path::Path::new(&s.workspace), &s.name) {
+        Ok(true) => eprintln!(
+            "Added git remote {remote}: fetch the agent's commits with `git fetch {remote}` \
+             (needs git-remote-sbx on PATH)"
+        ),
+        Ok(false) => {}
+        Err(e) => eprintln!("sbx: warning: could not add git remote {remote}: {e:#}"),
     }
-    eprintln!("Starting {}…", s.name);
-    Ok(c.sandboxes
-        .start(StartRequest { sandbox: s.id })
-        .await
-        .map_err(status_error)?
-        .into_inner())
+}
+
+fn unlink_clone(s: &Sandbox) {
+    let remote = sbx_proto::workspace::remote_name(&s.name);
+    match sbx::git::remove_remote(std::path::Path::new(&s.workspace), &s.name) {
+        Ok(true) => println!("removed git remote {remote}"),
+        Ok(false) => {}
+        Err(e) => eprintln!("sbx: warning: could not remove git remote {remote}: {e:#}"),
+    }
 }
 
 async fn run(cli: Cli) -> Result<i32> {
@@ -178,6 +193,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Run {
             template,
             paths,
+            clone,
             name,
             cpus,
             memory,
@@ -194,10 +210,14 @@ async fn run(cli: Cli) -> Result<i32> {
                     cpus: cpus.unwrap_or(0),
                     memory_mib: memory.unwrap_or(0),
                     mounts,
+                    git_clone: clone,
                 })
                 .await
                 .map_err(status_error)?
                 .into_inner();
+            if s.git_clone {
+                link_clone(&s);
+            }
             let s = ensure_running(&mut c, s).await?;
             let session = exec::Session {
                 argv: command,
@@ -239,14 +259,25 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Rm { sandbox, force } => {
+            let s = c
+                .sandboxes
+                .get(GetRequest {
+                    sandbox: sandbox.clone(),
+                })
+                .await
+                .map_err(status_error)?
+                .into_inner();
             c.sandboxes
                 .remove(RemoveRequest {
-                    sandbox: sandbox.clone(),
+                    sandbox: s.id.clone(),
                     force,
                 })
                 .await
                 .map_err(status_error)?;
-            println!("removed {sandbox}");
+            println!("removed {}", s.name);
+            if s.git_clone {
+                unlink_clone(&s);
+            }
             Ok(0)
         }
         Cmd::Exec {

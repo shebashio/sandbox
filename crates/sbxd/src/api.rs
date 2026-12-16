@@ -68,6 +68,7 @@ fn to_proto(v: View) -> Sandbox {
                 read_only: m.read_only,
             })
             .collect(),
+        git_clone: r.git_clone,
     }
 }
 
@@ -120,6 +121,7 @@ impl Sandboxes for Api {
                 cpus: r.cpus,
                 memory_mib: r.memory_mib,
                 mounts: r.mounts,
+                git_clone: r.git_clone,
             })
             .await?;
         Ok(Response::new(self.sandbox(v)))

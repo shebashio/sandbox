@@ -47,6 +47,9 @@ message Sandbox {
   string error = 10;
   // Extra workspaces, besides the primary one at its own path.
   repeated Mount mounts = 11;
+  // The primary workspace is a clone of the host repository (`--clone`),
+  // fetched back with `git fetch sandbox-<name>`, not a live mount.
+  bool git_clone = 12;
 }
 
 // An extra workspace: a host directory mounted in the guest.
@@ -69,6 +72,10 @@ message CreateRequest {
   // Extra workspaces. Fixed when the sandbox is created: asking for a
   // different set later is refused.
   repeated Mount mounts = 6;
+  // Clone the workspace (a git repository's main checkout) into the sandbox
+  // instead of mounting it; the host repository is shared read-only. Fixed
+  // when the sandbox is created.
+  bool git_clone = 7;
 }
 
 message GetRequest {

@@ -59,7 +59,8 @@ pub struct Process {
     readers_done: Vec<oneshot::Receiver<()>>,
 }
 
-const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub(crate) const DEFAULT_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const ROOT_HOME: &str = "/root";
 
 /// Login shell when no argv is given: bash if the template has it, else sh.

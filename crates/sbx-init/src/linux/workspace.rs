@@ -4,16 +4,28 @@
 //! host user's uid and gid: Virtualization.framework's virtio-fs has no id
 //! mapping, so that is what lets the agent write the user's files and makes
 //! what it writes the user's. Each workspace is a virtio-fs tag mounted at
-//! its target. Everything here is idempotent within one boot.
+//! its target.
+//!
+//! With `--clone`, the first share is the host repository: it is mounted
+//! read-only at [`CLONE_SOURCE`], cloned once (as the agent) onto the state
+//! disk, and the clone is bind-mounted at the workspace's path, so the agent
+//! works on its own copy and the host repository cannot change under it.
+//!
+//! Everything here is idempotent within a boot and across boots.
 
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use nix::mount::{MsFlags, mount};
-use sbx_proto::v1::GuestMount;
-use sbx_proto::workspace::{AGENT_HOME, AGENT_USER, check_target};
+use sbx_proto::v1::{GuestMount, PrepareWorkspacesRequest};
+use sbx_proto::workspace::{AGENT_HOME, AGENT_USER, CLONE_SOURCE, check_target};
+
+use super::process::DEFAULT_PATH;
+use super::state::STATE_MOUNT;
 use tracing::info;
 
 use crate::accounts;
@@ -23,18 +35,134 @@ const GROUP: &str = "/etc/group";
 const SHADOW: &str = "/etc/shadow";
 const SUDOERS_DIR: &str = "/etc/sudoers.d";
 const SUDOERS_FILE: &str = "/etc/sudoers.d/sbx-agent";
+/// The agent's clone of a `--clone` workspace, on the state disk.
+const CLONE_DIR: &str = "/.sbx/state/workspace";
+const CLONE_TMP: &str = "/.sbx/state/.workspace.tmp";
 
-/// Sets up the agent user, its home and sudo rule, then mounts `mounts`.
-pub fn prepare(uid: u32, gid: u32, mounts: &[GuestMount]) -> Result<(), String> {
+/// Sets up the agent user, its home and sudo rule, then the workspaces.
+pub fn prepare(req: &PrepareWorkspacesRequest) -> Result<(), String> {
+    let (uid, gid) = (req.uid, req.gid);
     if uid == 0 || gid == 0 {
         return Err("the agent user cannot have uid or gid 0".into());
     }
-    check_mounts(mounts)?;
-    setup_user(uid, gid)?;
+    check_mounts(&req.mounts)?;
+    let mounts = if req.git_clone {
+        match req.mounts.split_first() {
+            Some((source, rest)) if source.read_only => {
+                setup_user(uid, gid)?;
+                clone_workspace(source, uid, gid)?;
+                rest
+            }
+            Some(_) => return Err("a repository to clone must be shared read-only".into()),
+            None => return Err("git_clone set but no repository shared".into()),
+        }
+    } else {
+        setup_user(uid, gid)?;
+        &req.mounts[..]
+    };
     for m in mounts {
         mount_one(m)?;
     }
-    info!(uid, gid, mounts = mounts.len(), "workspaces ready");
+    info!(
+        uid,
+        gid,
+        mounts = req.mounts.len(),
+        git_clone = req.git_clone,
+        "workspaces ready"
+    );
+    Ok(())
+}
+
+/// Mounts the host repository read-only, clones it onto the state disk the
+/// first time, and bind-mounts the clone at the workspace's path.
+fn clone_workspace(source: &GuestMount, uid: u32, gid: u32) -> Result<(), String> {
+    mount_one(&GuestMount {
+        tag: source.tag.clone(),
+        target: CLONE_SOURCE.into(),
+        read_only: true,
+    })?;
+    if mounts_at(STATE_MOUNT)?.is_empty() {
+        return Err("--clone needs the state disk, and none is mounted".into());
+    }
+    if !Path::new(CLONE_DIR).join(".git").is_dir() {
+        // Clone into a scratch directory and rename, so an interrupted clone
+        // is redone on the next boot instead of looking finished.
+        match fs::remove_dir_all(CLONE_TMP) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("clearing {CLONE_TMP}: {e}")),
+        }
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(CLONE_TMP)
+            .map_err(|e| format!("creating {CLONE_TMP}: {e}"))?;
+        std::os::unix::fs::chown(CLONE_TMP, Some(uid), Some(gid))
+            .map_err(|e| format!("chown {CLONE_TMP}: {e}"))?;
+        git_clone_as_agent(uid, gid)?;
+        fs::rename(CLONE_TMP, CLONE_DIR)
+            .map_err(|e| format!("moving the clone into place: {e}"))?;
+        info!(source = CLONE_SOURCE, "workspace cloned");
+    }
+    if mounts_at(&source.target)?.is_empty() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&source.target)
+            .map_err(|e| format!("creating {}: {e}", source.target))?;
+        let bind = |flags| {
+            mount(
+                Some(CLONE_DIR),
+                source.target.as_str(),
+                None::<&str>,
+                flags,
+                None::<&str>,
+            )
+        };
+        bind(MsFlags::MS_BIND)
+            .and_then(|()| {
+                bind(
+                    MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                )
+            })
+            .map_err(|e| format!("cannot bind the clone on {}: {e}", source.target))?;
+        info!(target = %source.target, "clone mounted");
+    }
+    Ok(())
+}
+
+/// `git clone` of [`CLONE_SOURCE`] into [`CLONE_TMP`], as the agent, with a
+/// clean environment. Checks out whatever the host repository has checked
+/// out; its `origin` stays the read-only source, so `git fetch origin` in
+/// the sandbox picks up new host commits.
+fn git_clone_as_agent(uid: u32, gid: u32) -> Result<(), String> {
+    let out = Command::new("git")
+        .args(["clone", "--quiet", "--", CLONE_SOURCE, CLONE_TMP])
+        .env_clear()
+        .env("PATH", DEFAULT_PATH)
+        .env("HOME", AGENT_HOME)
+        .env("USER", AGENT_USER)
+        .env("LANG", "C.UTF-8")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(AGENT_HOME)
+        .uid(uid)
+        .gid(gid)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "--clone needs git in the template".to_owned(),
+            _ => format!("running git clone: {e}"),
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = stderr.trim();
+        // The last 500 characters: git puts the reason at the end.
+        let start = stderr.char_indices().rev().nth(499).map_or(0, |(i, _)| i);
+        let tail = &stderr[start..];
+        return Err(format!(
+            "git clone of the workspace failed ({}): {tail}",
+            out.status
+        ));
+    }
     Ok(())
 }
 
@@ -143,7 +271,8 @@ fn replace(path: &str, contents: &str, mode: u32) -> Result<(), String> {
 }
 
 fn mount_one(m: &GuestMount) -> Result<(), String> {
-    if is_mounted(&m.target, &m.tag)? {
+    let virtiofs = |(fstype, source): &(String, String)| fstype == "virtiofs" && *source == m.tag;
+    if mounts_at(&m.target)?.iter().any(virtiofs) {
         return Ok(());
     }
     fs::DirBuilder::new()
@@ -167,18 +296,27 @@ fn mount_one(m: &GuestMount) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `target` already has a virtiofs mount of `tag` (a repeated call
-/// on the same boot).
-fn is_mounted(target: &str, tag: &str) -> Result<bool, String> {
+/// The (filesystem type, source) of every mount at `target`, so a repeated
+/// call can tell what is already in place.
+fn mounts_at(target: &str) -> Result<Vec<(String, String)>, String> {
     let info = fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| format!("reading mountinfo: {e}"))?;
+    Ok(parse_mounts_at(&info, target))
+}
+
+fn parse_mounts_at(mountinfo: &str, target: &str) -> Vec<(String, String)> {
     let want = escape(target);
-    Ok(info.lines().any(|line| {
-        let (pre, post) = line.split_once(" - ").unwrap_or((line, ""));
-        let point = pre.split(' ').nth(4);
-        let mut post = post.split(' ');
-        point == Some(want.as_str()) && post.next() == Some("virtiofs") && post.next() == Some(tag)
-    }))
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (pre, post) = line.split_once(" - ")?;
+            if pre.split(' ').nth(4) != Some(want.as_str()) {
+                return None;
+            }
+            let mut post = post.split(' ');
+            Some((post.next()?.to_owned(), post.next()?.to_owned()))
+        })
+        .collect()
 }
 
 /// mountinfo's octal escaping of space, tab, newline and backslash.
@@ -210,6 +348,21 @@ mod tests {
         assert!(check_mounts(&[m("ws0", "/a"), m("ws1", "/a")]).is_err());
         assert!(check_mounts(&[m("Bad Tag", "/a")]).is_err());
         assert!(check_mounts(&[m("ws0", "/etc/x")]).is_err());
+    }
+
+    #[test]
+    fn finds_mounts_at_a_path() {
+        let info = "36 1 0:30 / /Users/a/app rw,nosuid - virtiofs ws0 rw\n\
+                    37 1 254:16 /workspace /Users/a/b\\040c rw - ext4 /dev/vdb rw\n";
+        assert_eq!(
+            parse_mounts_at(info, "/Users/a/app"),
+            vec![("virtiofs".to_owned(), "ws0".to_owned())]
+        );
+        assert_eq!(
+            parse_mounts_at(info, "/Users/a/b c"),
+            vec![("ext4".to_owned(), "/dev/vdb".to_owned())]
+        );
+        assert!(parse_mounts_at(info, "/Users/a").is_empty());
     }
 
     #[test]

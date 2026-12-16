@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hyper_util::rt::TokioIo;
 use sbx_driver::{Driver, StopMode, VmStatus};
 use sbx_proto::v1::{
-    ExecInput, ExecStart, GuestMount, HealthRequest, PrepareWorkspacesRequest, ShutdownRequest,
+    ExecInput, ExecStart, HealthRequest, PrepareWorkspacesRequest, ShutdownRequest,
     SyncClockRequest, exec_input, exec_output, guest_client::GuestClient,
 };
 use tonic::transport::{Channel, Endpoint};
@@ -91,17 +91,15 @@ pub async fn wait_ready(driver: &Arc<dyn Driver>, id: &str, timeout: Duration) -
 pub async fn prepare_workspaces(
     driver: &Arc<dyn Driver>,
     id: &str,
-    uid: u32,
-    gid: u32,
-    mounts: Vec<GuestMount>,
+    req: PrepareWorkspacesRequest,
 ) -> Result<()> {
-    let n = mounts.len();
+    let (n, uid, gid, git_clone) = (req.mounts.len(), req.uid, req.gid, req.git_clone);
     client(driver, id)
         .await?
-        .prepare_workspaces(PrepareWorkspacesRequest { uid, gid, mounts })
+        .prepare_workspaces(req)
         .await
         .map_err(|s| Error::Unavailable(format!("cannot set up workspaces: {}", s.message())))?;
-    info!(event = "guest.workspaces", vm = %id, mounts = n, uid, gid);
+    info!(event = "guest.workspaces", vm = %id, mounts = n, uid, gid, git_clone);
     Ok(())
 }
 

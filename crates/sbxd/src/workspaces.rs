@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use sbx_driver::Share;
-use sbx_proto::v1::{self, GuestMount};
+use sbx_proto::v1::{self, GuestMount, PrepareWorkspacesRequest};
 use sbx_proto::workspace::check_target;
 
 use crate::daemon::{Error, Result};
@@ -150,11 +150,31 @@ pub fn resolve(primary: &Path, extras: &[v1::Mount]) -> Result<Vec<Mount>> {
 }
 
 /// The VM's shares: the primary workspace, then each extra.
+/// `--clone` takes a repository's main checkout: `.git` must be a directory.
+/// A worktree's or submodule's `.git` is a file pointing outside the folder,
+/// which the guest could not reach.
+pub fn check_clone_source(workspace: &Path) -> Result<()> {
+    let git = workspace.join(".git");
+    match std::fs::symlink_metadata(&git) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(Error::Invalid(format!(
+            "{} is a git worktree or submodule; --clone needs the repository's main checkout",
+            workspace.display()
+        ))),
+        Err(_) => Err(Error::Invalid(format!(
+            "{} is not a git repository; --clone needs one (or leave out --clone to mount it)",
+            workspace.display()
+        ))),
+    }
+}
+
+/// The VM's virtio-fs shares. A `--clone` sandbox gets its repository
+/// read-only: the agent works on its own clone.
 pub fn shares(rec: &Record) -> Vec<Share> {
     std::iter::once(Share {
         tag: PRIMARY_TAG.into(),
         host_path: rec.workspace.clone(),
-        read_only: false,
+        read_only: rec.git_clone,
     })
     .chain(rec.mounts.iter().enumerate().map(|(i, m)| Share {
         tag: format!("ws{}", i + 1),
@@ -165,11 +185,21 @@ pub fn shares(rec: &Record) -> Vec<Share> {
 }
 
 /// Where the guest mounts each share. Mirrors [`shares`].
-pub fn guest_mounts(rec: &Record) -> Vec<GuestMount> {
+/// What the guest needs to set up the agent user and the workspaces.
+pub fn guest_request(rec: &Record, uid: u32, gid: u32) -> PrepareWorkspacesRequest {
+    PrepareWorkspacesRequest {
+        uid,
+        gid,
+        mounts: guest_mounts(rec),
+        git_clone: rec.git_clone,
+    }
+}
+
+fn guest_mounts(rec: &Record) -> Vec<GuestMount> {
     std::iter::once(GuestMount {
         tag: PRIMARY_TAG.into(),
         target: rec.workspace.to_string_lossy().into_owned(),
-        read_only: false,
+        read_only: rec.git_clone,
     })
     .chain(rec.mounts.iter().enumerate().map(|(i, m)| GuestMount {
         tag: format!("ws{}", i + 1),
@@ -272,16 +302,45 @@ mod tests {
                 target: "/workspace/lib".into(),
                 read_only: true,
             }],
+            git_clone: false,
         };
         let s = shares(&rec);
-        let g = guest_mounts(&rec);
+        let req = guest_request(&rec, 501, 20);
+        let g = &req.mounts;
+        assert_eq!((req.uid, req.gid, req.git_clone), (501, 20, false));
         assert_eq!(s.len(), 2);
         assert_eq!(
             (s[0].tag.as_str(), g[0].target.as_str()),
             ("ws0", "/Users/a/app")
         );
+        assert!(!s[0].read_only && !g[0].read_only);
         assert_eq!((s[1].tag.as_str(), g[1].tag.as_str()), ("ws1", "ws1"));
         assert!(s[1].read_only && g[1].read_only);
         assert_eq!(g[1].target, "/workspace/lib");
+
+        // --clone: the repository is shared read-only and marked for cloning.
+        let rec = Record {
+            git_clone: true,
+            ..rec
+        };
+        let req = guest_request(&rec, 501, 20);
+        assert!(shares(&rec)[0].read_only && req.mounts[0].read_only && req.git_clone);
+    }
+
+    #[test]
+    fn clone_source_must_be_a_main_checkout() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        assert!(check_clone_source(&repo).is_ok());
+        let worktree = t.path().join("wt");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        let err = check_clone_source(&worktree).unwrap_err().to_string();
+        assert!(err.contains("worktree"), "{err}");
+        let plain = t.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let err = check_clone_source(&plain).unwrap_err().to_string();
+        assert!(err.contains("not a git repository"), "{err}");
     }
 }

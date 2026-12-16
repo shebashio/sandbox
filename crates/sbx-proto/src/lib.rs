@@ -26,6 +26,16 @@ pub mod workspace {
     pub const AGENT_USER: &str = "agent";
     /// Its home directory (on the state disk).
     pub const AGENT_HOME: &str = "/home/agent";
+    /// Where a `--clone` sandbox sees the host repository, read-only.
+    pub const CLONE_SOURCE: &str = "/run/sandbox/source";
+    /// The host remote that fetches from sandbox `name`, and its URL, which
+    /// git hands to the `git-remote-sbx` helper.
+    pub fn remote_name(name: &str) -> String {
+        format!("sandbox-{name}")
+    }
+    pub fn remote_url(name: &str) -> String {
+        format!("sbx::{name}")
+    }
     /// Longest target accepted, in bytes.
     pub const MAX_TARGET: usize = 1024;
 

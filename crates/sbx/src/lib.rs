@@ -4,13 +4,17 @@
 #![forbid(unsafe_code)]
 
 pub mod exec;
+pub mod git;
 pub mod mounts;
+pub mod remote_helper;
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use hyper_util::rt::TokioIo;
-use sbx_proto::v1::{sandboxes_client::SandboxesClient, system_client::SystemClient};
+use sbx_proto::v1::{
+    Sandbox, StartRequest, State, sandboxes_client::SandboxesClient, system_client::SystemClient,
+};
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint};
 
@@ -51,6 +55,20 @@ pub async fn connect(socket: &Path) -> Result<Client> {
         sandboxes: SandboxesClient::new(channel.clone()),
         system: SystemClient::new(channel),
     })
+}
+
+/// Starts `s` unless it is already running; says so on stderr, which stays
+/// clear of anything a command (or git) reads from stdout.
+pub async fn ensure_running(c: &mut Client, s: Sandbox) -> Result<Sandbox> {
+    if s.state == i32::from(State::Running) {
+        return Ok(s);
+    }
+    eprintln!("Starting {}…", s.name);
+    Ok(c.sandboxes
+        .start(StartRequest { sandbox: s.id })
+        .await
+        .map_err(status_error)?
+        .into_inner())
 }
 
 /// Turns a gRPC status into an error message a person can act on.
