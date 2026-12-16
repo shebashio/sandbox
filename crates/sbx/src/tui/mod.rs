@@ -9,7 +9,7 @@
 //! `shell`, `run`), exactly as if typed, and take it back when it exits.
 
 mod app;
-mod ui;
+pub(crate) mod ui;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,11 +21,12 @@ use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use sbx_proto::v1::{
     AddRulesRequest, Decision, GetPolicyRequest, GetRequest, GuestStats, ListRequest,
-    ListSecretsRequest, ListSecretsResponse, LogEntry, LogRequest, Policy, RemoveRequest,
-    RemoveRulesRequest, RemoveSecretRequest, Sandbox, SandboxStatsRequest, SetCustomSecretRequest,
-    SetSecretRequest, StartRequest, State, StopRequest, remove_rules_request,
+    ListSecretsRequest, ListSecretsResponse, LogEntry, LogRequest, Policy, PortsRequest,
+    RemoveRequest, RemoveRulesRequest, RemoveSecretRequest, Sandbox, SandboxStatsRequest,
+    SetCustomSecretRequest, SetSecretRequest, StartRequest, State, StopRequest,
+    remove_rules_request,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::Client;
 use app::{Action, App};
@@ -45,6 +46,8 @@ enum Msg {
     LogSnapshot(Vec<LogEntry>),
     /// One live event.
     Log(LogEntry),
+    /// A fresh inspection of the sandbox whose details are open.
+    Details(String, Result<Box<(Sandbox, Policy)>, String>),
     Done {
         id: Option<String>,
         result: Result<String, String>,
@@ -59,9 +62,15 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     tokio::spawn(async move { while sigint.recv().await.is_some() {} });
 
-    let (tx, mut rx) = mpsc::channel::<Msg>(256);
+    let (tx, rx) = mpsc::channel::<Msg>(256);
     let refresh = Arc::new(Notify::new());
-    let poller = tokio::spawn(poll(client.clone(), tx.clone(), refresh.clone()));
+    let (details_tx, details_rx) = watch::channel(None);
+    let poller = tokio::spawn(poll(
+        client.clone(),
+        tx.clone(),
+        refresh.clone(),
+        details_rx,
+    ));
     let follower = tokio::spawn(follow(client.clone(), tx.clone()));
 
     // The create form's default workspace, only if it can be written down
@@ -72,14 +81,18 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
         .unwrap_or_default();
     let mut app = App::new(cwd);
     let mut terminal = ratatui::try_init().context("cannot take over the terminal")?;
+    let mut links = Links {
+        tx,
+        rx,
+        refresh,
+        details: details_tx,
+    };
     let result = event_loop(
         &mut terminal,
         &mut app,
         &client,
         home.as_deref(),
-        &tx,
-        &mut rx,
-        &refresh,
+        &mut links,
     )
     .await;
     ratatui::try_restore().ok();
@@ -88,14 +101,22 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
     result
 }
 
+/// The event loop's ends of what joins it to the background tasks.
+struct Links {
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    /// Wakes the poller for a refresh now.
+    refresh: Arc<Notify>,
+    /// The sandbox whose details are open, for the poller to inspect.
+    details: watch::Sender<Option<String>>,
+}
+
 async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     client: &Client,
     home: Option<&Path>,
-    tx: &mpsc::Sender<Msg>,
-    rx: &mut mpsc::Receiver<Msg>,
-    refresh: &Arc<Notify>,
+    links: &mut Links,
 ) -> Result<i32> {
     // One stream for the dashboard's whole life. Dropping one leaves a
     // wake-up pending in crossterm's shared reader, which makes the next
@@ -104,18 +125,31 @@ async fn event_loop(
     let mut events = EventStream::new();
     let mut redraw = tokio::time::interval(REDRAW);
     loop {
-        app.columns = ui::columns(terminal.size()?.width);
+        let size = terminal.size()?;
+        app.columns = ui::columns(size.width);
+        app.details_height = ui::details_height(size.height);
         terminal.draw(|f| ui::draw(f, app, Instant::now()))?;
         tokio::select! {
             ev = events.next() => match ev {
                 Some(Ok(Event::Key(k))) => {
                     let action = app.on_key(k, Instant::now());
+                    // Tell the poller which sandbox to inspect, and fetch it
+                    // now rather than on the next tick when one just opened.
+                    let want = app.details_id().map(str::to_owned);
+                    if links.details.send_if_modified(|cur| {
+                        let changed = *cur != want;
+                        cur.clone_from(&want);
+                        changed
+                    }) && want.is_some()
+                    {
+                        links.refresh.notify_one();
+                    }
                     match action {
                         Action::None => {}
                         Action::Quit => return Ok(0),
                         Action::Attach(id) => {
                             hand_over(terminal, app, home, &["attach".into(), id]).await?;
-                            refresh.notify_one();
+                            links.refresh.notify_one();
                         }
                         Action::Shell(id) => {
                             if let Err(e) = started(terminal, app, client, &id).await {
@@ -123,14 +157,14 @@ async fn event_loop(
                                 continue;
                             }
                             hand_over(terminal, app, home, &["shell".into(), id]).await?;
-                            refresh.notify_one();
+                            links.refresh.notify_one();
                         }
                         Action::Create(args) => {
                             hand_over(terminal, app, home, &args).await?;
-                            refresh.notify_one();
+                            links.refresh.notify_one();
                         }
                         other => {
-                            tokio::spawn(perform(client.clone(), other, tx.clone()));
+                            tokio::spawn(perform(client.clone(), other, links.tx.clone()));
                         }
                     }
                 }
@@ -138,7 +172,7 @@ async fn event_loop(
                 Some(Err(e)) => return Err(e).context("reading the terminal"),
                 None => return Ok(0),
             },
-            Some(m) = rx.recv() => match m {
+            Some(m) = links.rx.recv() => match m {
                 Msg::Snapshot(list, stats) => {
                     app.set_sandboxes(list);
                     app.set_stats(stats);
@@ -148,6 +182,7 @@ async fn event_loop(
                 Msg::Offline(why) => app.offline = Some(why),
                 Msg::LogSnapshot(entries) => app.replace_log(entries),
                 Msg::Log(e) => app.merge_log(e),
+                Msg::Details(id, r) => app.set_details(id, r.map(|b| *b)),
                 Msg::Done { id, result } => {
                     if let Some(id) = id {
                         app.busy.remove(&id);
@@ -156,7 +191,7 @@ async fn event_loop(
                         Ok(text) => app.notify(text, Instant::now()),
                         Err(text) => app.fail(text, Instant::now()),
                     }
-                    refresh.notify_one();
+                    links.refresh.notify_one();
                 }
             },
             _ = redraw.tick() => {}
@@ -441,6 +476,8 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
                 .await;
             (None, r.map(|_| format!("Removed rule {id}")))
         }
+        Action::PublishPort { id, spec } => (None, ports(&client, &id, spec, true).await),
+        Action::UnpublishPort { id, spec } => (None, ports(&client, &id, spec, false).await),
         Action::RemoveSecret { service, sandbox } => {
             let r = client
                 .secrets
@@ -492,6 +529,46 @@ async fn remove(client: &Client, id: &str) -> Result<String, String> {
     Ok(format!("Removed {}", s.name))
 }
 
+/// Publishes or unpublishes `spec` on the sandbox with exactly this id.
+async fn ports(
+    client: &Client,
+    id: &str,
+    spec: String,
+    publish: bool,
+) -> Result<String, tonic::Status> {
+    let mut c = client.sandboxes.clone();
+    let s = c.get(GetRequest { sandbox: id.into() }).await?.into_inner();
+    // Fail closed, as for removal: only the sandbox the view was opened on.
+    if s.id != id {
+        return Err(tonic::Status::failed_precondition(format!(
+            "{id} no longer names the sandbox you opened; no port changed"
+        )));
+    }
+    let req = PortsRequest {
+        sandbox: s.id,
+        specs: vec![spec.clone()],
+    };
+    let shown = |r: tonic::Response<sbx_proto::v1::PortsResponse>| {
+        r.into_inner()
+            .ports
+            .iter()
+            .map(crate::ports::display)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if publish {
+        let got = shown(c.publish_ports(req).await?);
+        Ok(format!("Published {got} on {}", s.name))
+    } else {
+        let gone = shown(c.unpublish_ports(req).await?);
+        Ok(if gone.is_empty() {
+            format!("Nothing on {} matched {spec}", s.name)
+        } else {
+            format!("Unpublished {gone} on {}", s.name)
+        })
+    }
+}
+
 async fn add_rule(
     client: &Client,
     decision: Decision,
@@ -519,7 +596,13 @@ async fn add_rule(
 /// Posts the sandbox list and their usage every [`REFRESH`], and the
 /// stored secrets every [`SECRETS_EVERY`] refreshes (listing them reads
 /// the keychain); both at once when `now` is notified.
-async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
+async fn poll(
+    client: Client,
+    tx: mpsc::Sender<Msg>,
+    now: Arc<Notify>,
+    details: watch::Receiver<Option<String>>,
+) {
+    let mut inspector = client.clone();
     let mut sandboxes = client.sandboxes.clone();
     let mut secrets = client.secrets.clone();
     let mut policies = client.policies.clone();
@@ -559,6 +642,17 @@ async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
             && tx.send(Msg::Policy(p.into_inner())).await.is_err()
         {
             return;
+        }
+        // The open details view, every refresh: it shows live ports and state.
+        let open = details.borrow().clone();
+        if let Some(id) = open {
+            let r = crate::inspect::fetch(&mut inspector, &id)
+                .await
+                .map(Box::new)
+                .map_err(|e| format!("{e:#}"));
+            if tx.send(Msg::Details(id, r)).await.is_err() {
+                return;
+            }
         }
         tick = tick.wrapping_add(1);
         woken = tokio::select! {

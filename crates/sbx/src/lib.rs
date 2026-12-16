@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod exec;
 pub mod git;
+pub mod inspect;
 pub mod launchd;
 pub mod mounts;
 pub mod policy;
@@ -85,4 +86,25 @@ pub async fn ensure_running(c: &mut Client, s: Sandbox) -> Result<Sandbox> {
 /// Turns a gRPC status into an error message a person can act on.
 pub fn status_error(s: tonic::Status) -> anyhow::Error {
     anyhow!("{}", s.message())
+}
+
+/// A sandbox state as `sbx ls` and `sbx inspect` print it.
+pub fn state_name(s: i32) -> &'static str {
+    match State::try_from(s).unwrap_or(State::Unspecified) {
+        State::Unspecified => "unknown",
+        State::Created => "created",
+        State::Starting => "starting",
+        State::Running => "running",
+        State::Stopping => "stopping",
+        State::Stopped => "stopped",
+        State::Error => "error",
+    }
+}
+
+/// Seconds since the Unix epoch; 0 if the clock is before it.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }

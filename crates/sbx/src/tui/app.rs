@@ -6,15 +6,21 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use sbx_proto::v1::{
-    Decision, GuestStats, ListSecretsResponse, LogEntry, Policy, PolicyRule, Sandbox, ServiceInfo,
-    State, StoredSecret,
+    Decision, GuestStats, ListSecretsResponse, LogEntry, Policy, PolicyRule, PublishedPort,
+    Sandbox, ServiceInfo, State, StoredSecret,
 };
+
+use crate::inspect::Inspection;
+use crate::ports::display as port_display;
 
 /// Templates the create form offers, agents first.
 pub const TEMPLATES: [&str; 4] = ["claude", "codex", "gemini", "base"];
 
 /// Network log entries kept; the oldest go first.
 pub const MAX_LOG: usize = 500;
+
+/// Live CPU and memory rows the details view adds under Resources.
+pub const LIVE_ROWS: usize = 2;
 
 const INFO_FOR: Duration = Duration::from_secs(4);
 const ERROR_FOR: Duration = Duration::from_secs(10);
@@ -297,9 +303,43 @@ impl CreateForm {
     }
 }
 
+/// A published port's identity: host address, host port (0 when the OS
+/// picks it) and sandbox port.
+pub type PortKey = (String, u32, u32);
+
+fn port_key(p: &PublishedPort) -> PortKey {
+    (p.host_ip.clone(), p.host_port, p.sandbox_port)
+}
+
+/// What the details view is doing besides showing a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailsSub {
+    None,
+    /// Typing a port spec to publish.
+    Publish(String),
+    /// About to unpublish `spec`, which takes these ports away.
+    ConfirmUnpublish {
+        spec: String,
+        ports: Vec<String>,
+    },
+}
+
+/// One sandbox's settings, opened with `i`. Port actions go to `id`, the
+/// sandbox opened, whatever is selected behind it since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailsView {
+    pub id: String,
+    pub name: String,
+    pub port_pick: Option<PortKey>,
+    /// Lines scrolled past, for terminals too short to show it all.
+    pub scroll: u16,
+    pub sub: DetailsSub,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
     None,
+    Details(DetailsView),
     Help,
     ConfirmQuit,
     ConfirmRemove {
@@ -373,6 +413,16 @@ pub enum Action {
         sandbox: String,
     },
     RemoveRule(String),
+    /// Publish one port spec on the sandbox with this id.
+    PublishPort {
+        id: String,
+        spec: String,
+    },
+    /// Stop publishing what `spec` names on the sandbox with this id.
+    UnpublishPort {
+        id: String,
+        spec: String,
+    },
     Quit,
 }
 
@@ -433,6 +483,8 @@ pub struct App {
     pub offline: Option<String>,
     /// Cards per row, as last drawn; ↑↓ move by this much.
     pub columns: usize,
+    /// Lines the details view shows at once, as last drawn.
+    pub details_height: u16,
     /// Stored secrets (never values), and the services one can be stored for.
     pub secrets: Vec<StoredSecret>,
     pub services: Vec<ServiceInfo>,
@@ -443,6 +495,9 @@ pub struct App {
     pub policy: Option<Policy>,
     /// The selected rule, by id.
     rule_pick: Option<String>,
+    /// The latest inspection of the sandbox the details view shows, by
+    /// its id, or why it could not be had.
+    pub details: Option<(String, Result<Inspection, String>)>,
     cwd: String,
 }
 
@@ -461,11 +516,13 @@ impl App {
             busy: HashMap::new(),
             offline: None,
             columns: 1,
+            details_height: u16::MAX,
             secrets: Vec::new(),
             services: Vec::new(),
             secret_pick: None,
             policy: None,
             rule_pick: None,
+            details: None,
             cwd,
         }
     }
@@ -654,6 +711,90 @@ impl App {
         }
     }
 
+    /// The sandbox the details view shows, if it is open.
+    pub fn details_id(&self) -> Option<&str> {
+        match &self.modal {
+            Modal::Details(v) => Some(&v.id),
+            _ => None,
+        }
+    }
+
+    /// The open sandbox and its policy, fresh from the daemon; kept only
+    /// while its details are open. Its secrets are the ones listed here.
+    pub fn set_details(&mut self, id: String, r: Result<(Sandbox, Policy), String>) {
+        if self.details_id() == Some(id.as_str()) {
+            let r = r.map(|(s, p)| Inspection::new(s, p.preset, p.rules, self.secrets.clone()));
+            self.details = Some((id, r));
+        }
+        let ports: Vec<PortKey> = self.details_ports().iter().map(port_key).collect();
+        if let Modal::Details(v) = &mut self.modal
+            && v.port_pick.as_ref().is_some_and(|k| !ports.contains(k))
+        {
+            v.port_pick = None;
+        }
+    }
+
+    /// The inspection for the open details view, if one has arrived.
+    pub fn inspection(&self) -> Option<&Inspection> {
+        let id = self.details_id()?;
+        match &self.details {
+            Some((at, Ok(i))) if at == id => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Why the open details view could not be refreshed, if it could not.
+    pub fn details_error(&self) -> Option<&str> {
+        let id = self.details_id()?;
+        match &self.details {
+            Some((at, Err(e))) if at == id => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Lines the details view of `id` draws: each section's title and
+    /// rows, a blank line between sections, and two live-usage rows.
+    pub fn details_lines(&self, id: &str) -> u16 {
+        let n = match &self.details {
+            Some((at, Ok(i))) if at == id => {
+                let all = crate::inspect::sections(i, crate::unix_now());
+                all.iter().map(|s| s.rows.len() + 1).sum::<usize>() + all.len() - 1 + LIVE_ROWS
+            }
+            _ => 1,
+        };
+        u16::try_from(n).unwrap_or(u16::MAX)
+    }
+
+    /// The open sandbox's published ports.
+    pub fn details_ports(&self) -> &[PublishedPort] {
+        self.details_id().map_or(&[], |id| self.ports_of(id))
+    }
+
+    /// A sandbox's published ports: from its inspection, else from the
+    /// sandbox list until the first inspection arrives. By id, because the
+    /// details view is out of `modal` while one of its keys is handled.
+    fn ports_of(&self, id: &str) -> &[PublishedPort] {
+        match &self.details {
+            Some((at, Ok(i))) if at == id => &i.sandbox.ports,
+            _ => self
+                .sandboxes
+                .iter()
+                .find(|s| s.id == id)
+                .map_or(&[], |s| &s.ports),
+        }
+    }
+
+    /// Where the selected port is in [`Self::details_ports`].
+    pub fn port_selected(&self) -> Option<usize> {
+        let Modal::Details(v) = &self.modal else {
+            return None;
+        };
+        let pick = v.port_pick.as_ref()?;
+        self.details_ports()
+            .iter()
+            .position(|p| &port_key(p) == pick)
+    }
+
     /// The daemon's aggregated log, fetched on (re)connecting: it replaces
     /// what is shown, so nothing is counted twice across a reconnect.
     pub fn replace_log(&mut self, entries: Vec<LogEntry>) {
@@ -745,6 +886,7 @@ impl App {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         match std::mem::replace(&mut self.modal, Modal::None) {
             Modal::None => {}
+            Modal::Details(view) => return self.on_details_key(view, k, ctrl_c, now),
             Modal::Help => return Action::None,
             Modal::ConfirmQuit => {
                 return if matches!(k.code, KeyCode::Char('y' | 'Y')) {
@@ -839,6 +981,17 @@ impl App {
             KeyCode::Char('c') => {
                 self.modal = Modal::Create(CreateForm::new(self.cwd.clone()));
             }
+            KeyCode::Char('i') => {
+                if let Some(s) = self.selected() {
+                    self.modal = Modal::Details(DetailsView {
+                        id: s.id.clone(),
+                        name: s.name.clone(),
+                        port_pick: None,
+                        scroll: 0,
+                        sub: DetailsSub::None,
+                    });
+                }
+            }
             KeyCode::Enter | KeyCode::Char('x' | 's' | 'r') => {
                 let Some(s) = self.selected().cloned() else {
                     return Action::None;
@@ -863,6 +1016,105 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// Keys while the details view is open. It stays open after a port
+    /// action; Esc (or `i`) closes it.
+    fn on_details_key(
+        &mut self,
+        mut v: DetailsView,
+        k: KeyEvent,
+        ctrl_c: bool,
+        now: Instant,
+    ) -> Action {
+        let mut action = Action::None;
+        match std::mem::replace(&mut v.sub, DetailsSub::None) {
+            DetailsSub::Publish(mut spec) => match k.code {
+                _ if ctrl_c => {}
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let spec = spec.trim().to_owned();
+                    if spec.is_empty() {
+                        v.sub = DetailsSub::Publish(spec);
+                    } else {
+                        self.notify(format!("Publishing {spec} on {}…", v.name), now);
+                        action = Action::PublishPort {
+                            id: v.id.clone(),
+                            spec,
+                        };
+                    }
+                }
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    v.sub = DetailsSub::Publish(String::new());
+                }
+                KeyCode::Backspace => {
+                    spec.pop();
+                    v.sub = DetailsSub::Publish(spec);
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    spec.push(c);
+                    v.sub = DetailsSub::Publish(spec);
+                }
+                _ => v.sub = DetailsSub::Publish(spec),
+            },
+            DetailsSub::ConfirmUnpublish { spec, .. } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Unpublishing {spec} on {}…", v.name), now);
+                    action = Action::UnpublishPort {
+                        id: v.id.clone(),
+                        spec,
+                    };
+                }
+            }
+            DetailsSub::None => match k.code {
+                _ if ctrl_c => {
+                    self.modal = Modal::ConfirmQuit;
+                    return Action::None;
+                }
+                KeyCode::Esc | KeyCode::Char('i') => {
+                    self.details = None;
+                    return Action::None;
+                }
+                KeyCode::Char('q') => {
+                    self.modal = Modal::ConfirmQuit;
+                    return Action::None;
+                }
+                KeyCode::Char('p') => v.sub = DetailsSub::Publish(String::new()),
+                KeyCode::PageDown => {
+                    let most = self
+                        .details_lines(&v.id)
+                        .saturating_sub(self.details_height);
+                    v.scroll = v.scroll.saturating_add(10).min(most);
+                }
+                KeyCode::PageUp => v.scroll = v.scroll.saturating_sub(10),
+                KeyCode::Char('u') => {
+                    let ports = self.ports_of(&v.id);
+                    let picked = v
+                        .port_pick
+                        .as_ref()
+                        .and_then(|k| ports.iter().find(|p| &port_key(p) == k));
+                    match picked {
+                        Some(p) => {
+                            let (spec, gone) = unpublish_spec(ports, p);
+                            v.sub = DetailsSub::ConfirmUnpublish { spec, ports: gone };
+                        }
+                        None => self.notify("Select a port first (↑↓)", now),
+                    }
+                }
+                code => {
+                    let ports = self.ports_of(&v.id);
+                    let at = v
+                        .port_pick
+                        .as_ref()
+                        .and_then(|k| ports.iter().position(|p| &port_key(p) == k));
+                    if let Some(i) = step(code, at, ports.len()) {
+                        v.port_pick = ports.get(i).map(port_key);
+                    }
+                }
+            },
+        }
+        self.modal = Modal::Details(v);
+        action
     }
 
     /// `s`: stop what runs, start what does not.
@@ -1230,6 +1482,30 @@ fn accumulate(row: &mut LogEntry, e: LogEntry) {
             row.secrets.push(s);
         }
     }
+}
+
+/// The spec that unpublishes exactly `p`, and every port it takes away.
+/// A fixed host port, or the one the OS gave, names `p` alone; an
+/// OS-picked port that is not bound now can only be named by its address
+/// and sandbox port, which takes the others published that way too.
+pub fn unpublish_spec(ports: &[PublishedPort], p: &PublishedPort) -> (String, Vec<String>) {
+    let host = if p.host_port != 0 {
+        p.host_port
+    } else {
+        p.bound_port
+    };
+    if host != 0 {
+        return (
+            format!("{}:{host}:{}", p.host_ip, p.sandbox_port),
+            vec![port_display(p)],
+        );
+    }
+    let gone = ports
+        .iter()
+        .filter(|o| o.host_ip == p.host_ip && o.sandbox_port == p.sandbox_port)
+        .map(port_display)
+        .collect();
+    (format!("{}::{}", p.host_ip, p.sandbox_port), gone)
 }
 
 /// ↑↓ / jk / Home / End over `n` rows from `at`: the row to select, or
@@ -2136,5 +2412,138 @@ mod tests {
         a.fail("boom", now);
         assert!(a.toast(now).unwrap().error);
         assert!(a.toast(now + ERROR_FOR).is_none());
+    }
+
+    fn port(host_port: u32, sandbox_port: u32, bound_port: u32) -> PublishedPort {
+        PublishedPort {
+            host_ip: "127.0.0.1".into(),
+            host_port,
+            sandbox_port,
+            protocol: "tcp4".into(),
+            state: if bound_port == 0 {
+                "inactive"
+            } else {
+                "active"
+            }
+            .into(),
+            bound_port,
+            error: String::new(),
+        }
+    }
+
+    fn with_ports(id: &str, name: &str, ports: Vec<PublishedPort>) -> Sandbox {
+        Sandbox {
+            ports,
+            ..sb(id, name, State::Running)
+        }
+    }
+
+    fn policy() -> Policy {
+        Policy {
+            preset: "balanced".into(),
+            rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn i_opens_the_selected_sandboxs_details_and_esc_closes_them() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            sb("1", "a", State::Running),
+            sb("2", "b", State::Running),
+        ]);
+        a.on_key(key(KeyCode::Right), now);
+        a.on_key(key(KeyCode::Char('i')), now);
+        assert_eq!(a.details_id(), Some("2"));
+        a.set_details("2".into(), Ok((sb("2", "b", State::Running), policy())));
+        assert!(a.inspection().is_some());
+        // Another sandbox's late answer is not kept.
+        a.set_details("1".into(), Ok((sb("1", "a", State::Running), policy())));
+        assert_eq!(a.inspection().unwrap().sandbox.id, "2");
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.details.is_none());
+    }
+
+    #[test]
+    fn port_actions_go_to_the_sandbox_opened_not_the_one_selected_since() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            with_ports("1", "a", vec![port(8080, 3000, 8080)]),
+            sb("2", "b", State::Running),
+        ]);
+        a.on_key(key(KeyCode::Char('i')), now);
+        // The list changes under the view: the card selection moves.
+        a.set_sandboxes(vec![
+            sb("0", "0-new", State::Running),
+            with_ports("1", "a", vec![port(8080, 3000, 8080)]),
+            sb("2", "b", State::Running),
+        ]);
+        a.selected = 2;
+        a.on_key(key(KeyCode::Char('p')), now);
+        for c in "9000:9000".chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::PublishPort {
+                id: "1".into(),
+                spec: "9000:9000".into()
+            }
+        );
+        assert_eq!(a.details_id(), Some("1"), "the view stays open");
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('u')), now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::UnpublishPort {
+                id: "1".into(),
+                spec: "127.0.0.1:8080:3000".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unpublishing_needs_a_selected_port_and_a_yes() {
+        let now = Instant::now();
+        let mut a = app_with(vec![with_ports("1", "a", vec![port(8080, 3000, 8080)])]);
+        a.on_key(key(KeyCode::Char('i')), now);
+        assert_eq!(a.on_key(key(KeyCode::Char('u')), now), Action::None);
+        assert!(a.toast(now).unwrap().text.contains("Select a port"));
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('u')), now);
+        assert_eq!(a.on_key(key(KeyCode::Char('n')), now), Action::None);
+        assert!(matches!(
+            &a.modal,
+            Modal::Details(v) if v.sub == DetailsSub::None
+        ));
+    }
+
+    #[test]
+    fn an_empty_publish_spec_does_nothing_and_esc_cancels() {
+        let now = Instant::now();
+        let mut a = app_with(vec![sb("1", "a", State::Running)]);
+        a.on_key(key(KeyCode::Char('i')), now);
+        a.on_key(key(KeyCode::Char('p')), now);
+        a.on_key(key(KeyCode::Char(' ')), now);
+        assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None);
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(matches!(
+            &a.modal,
+            Modal::Details(v) if v.sub == DetailsSub::None
+        ));
+    }
+
+    #[test]
+    fn unpublish_names_one_port_unless_only_its_sandbox_port_can() {
+        let fixed = port(8080, 3000, 8080);
+        let picked = port(0, 3000, 53123);
+        let unbound = port(0, 3000, 0);
+        let all = [fixed.clone(), picked.clone(), unbound.clone()];
+        assert_eq!(unpublish_spec(&all, &fixed).0, "127.0.0.1:8080:3000");
+        assert_eq!(unpublish_spec(&all, &picked).0, "127.0.0.1:53123:3000");
+        let (spec, gone) = unpublish_spec(&all, &unbound);
+        assert_eq!(spec, "127.0.0.1::3000");
+        assert_eq!(gone.len(), 3, "the confirm lists every port it takes");
     }
 }

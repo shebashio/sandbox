@@ -250,6 +250,75 @@ async fn stats_come_only_from_running_guests() {
     h.shutdown().await;
 }
 
+#[tokio::test]
+async fn inspect_shows_how_a_sandbox_was_made_and_what_applies_to_it() {
+    use sbx_proto::v1::{
+        AddRulesRequest, Decision, GetRequest, InitPolicyRequest, SetSecretRequest,
+    };
+    let mut h = harness().await;
+    let req = h.create_req();
+    let s = h.client.sandboxes.create(req).await.unwrap().into_inner();
+    let got = h
+        .client
+        .sandboxes
+        .get(GetRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        got.image, "sha256:test",
+        "the record's image reaches the client"
+    );
+
+    h.client
+        .policies
+        .init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+    h.client
+        .policies
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["internal.example".into()],
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap();
+    for sandbox in ["", s.id.as_str()] {
+        h.client
+            .secrets
+            .set(SetSecretRequest {
+                service: "github".into(),
+                sandbox: sandbox.into(),
+                value: "gho_never_shown_0001".into(),
+                force: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    assert_eq!(i.sandbox.id, s.id);
+    assert_eq!(i.preset, "balanced");
+    assert_eq!(i.own_rules.len(), 1);
+    assert_eq!(i.own_rules[0].resource, "internal.example");
+    assert!(i.global_rules.iter().all(|r| r.sandbox_id.is_empty()));
+    let scopes: Vec<&str> = i.secrets.iter().map(|x| x.scope()).collect();
+    assert_eq!(scopes, ["this sandbox", "global (overridden)"]);
+
+    let text = sbx::inspect::table(&i, sbx::unix_now());
+    let json = sbx::inspect::json(&i).to_string();
+    for out in [&text, &json] {
+        assert!(!out.contains("gho_never_shown"), "{out}");
+    }
+    assert!(text.contains("internal.example"), "{text}");
+    h.shutdown().await;
+}
+
 async fn exec_once(
     c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
     start: ExecStart,

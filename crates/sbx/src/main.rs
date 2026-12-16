@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use sbx::{connect, ensure_running, exec, socket_for, status_error};
+use sbx::{connect, ensure_running, exec, socket_for, state_name, status_error, unix_now};
 use sbx_proto::v1::{
-    CreateRequest, GetRequest, InfoRequest, ListRequest, RemoveRequest, Sandbox, State, StopRequest,
+    CreateRequest, GetRequest, InfoRequest, ListRequest, RemoveRequest, Sandbox, StopRequest,
 };
 
 #[derive(Debug, Parser)]
@@ -79,6 +79,13 @@ enum Cmd {
     },
     /// List sandboxes.
     Ls,
+    /// Show how a sandbox was made (template, image, resources, workspace)
+    /// and what can still change (ports, network rules, secrets).
+    Inspect {
+        sandbox: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start a sandbox.
     Start { sandbox: String },
     /// Stop a sandbox (clean guest shutdown unless --force).
@@ -163,18 +170,6 @@ impl SessionArgs {
             cwd: self.workdir.unwrap_or_default(),
             agent: false,
         }
-    }
-}
-
-fn state_name(s: i32) -> &'static str {
-    match State::try_from(s).unwrap_or(State::Unspecified) {
-        State::Unspecified => "unknown",
-        State::Created => "created",
-        State::Starting => "starting",
-        State::Running => "running",
-        State::Stopping => "stopping",
-        State::Stopped => "stopped",
-        State::Error => "error",
     }
 }
 
@@ -348,6 +343,15 @@ async fn run(cli: Cli) -> Result<i32> {
                 .map_err(status_error)?
                 .into_inner();
             print_table(&list.sandboxes);
+            Ok(0)
+        }
+        Cmd::Inspect { sandbox, json } => {
+            let i = sbx::inspect::gather(&mut c, &sandbox).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sbx::inspect::json(&i))?);
+            } else {
+                print!("{}", sbx::inspect::table(&i, unix_now()));
+            }
             Ok(0)
         }
         Cmd::Start { sandbox } => {

@@ -62,6 +62,10 @@ message Sandbox {
   // fetched back with `git fetch sandbox-<name>`, not a live mount.
   bool git_clone = 12;
   repeated PublishedPort ports = 13;
+  // What the template resolved to when the sandbox was made: an image
+  // manifest digest, or a description for templates that are not OCI
+  // images. Empty for sandboxes made before templates were images.
+  string image = 14;
 }
 
 // A host TCP port forwarded to a port in the sandbox.

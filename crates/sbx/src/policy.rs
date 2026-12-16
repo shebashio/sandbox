@@ -90,7 +90,7 @@ pub enum PolicyCmd {
     },
 }
 
-fn decision_name(d: i32) -> &'static str {
+pub(crate) fn decision_name(d: i32) -> &'static str {
     match Decision::try_from(d) {
         Ok(Decision::Allow) => "allow",
         Ok(Decision::Deny) => "deny",

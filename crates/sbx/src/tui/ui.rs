@@ -2,7 +2,7 @@
 //! structure, and green spent on one thing at a time: what is selected
 //! or running.
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -14,9 +14,10 @@ use ratatui::widgets::{
 use sbx_proto::v1::{Decision, Sandbox, State, StoredSecret};
 
 use super::app::{
-    App, CreateForm, Field, Modal, Panel, RuleField, RuleForm, SecretField, SecretForm, TEMPLATES,
-    Usage, rule_scope, scope_label, target,
+    App, CreateForm, DetailsSub, DetailsView, Field, Modal, Panel, RuleField, RuleForm,
+    SecretField, SecretForm, TEMPLATES, Usage, rule_scope, scope_label, target,
 };
+use crate::inspect::{Change, sections};
 
 const GREEN: Color = Color::Rgb(0x73, 0xef, 0x4b);
 const DARK_GREY: Color = Color::Rgb(0x35, 0x35, 0x34);
@@ -73,6 +74,7 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     keys(f, app, footer);
     match &app.modal {
         Modal::None => {}
+        Modal::Details(v) => details(f, app, area, v),
         Modal::Help => help(f, area),
         Modal::ConfirmQuit => confirm(
             f,
@@ -244,7 +246,7 @@ fn card(f: &mut Frame, app: &App, s: &Sandbox, selected: bool, area: Rect) {
         Line::from(ports(s)).style(Style::new().fg(MUTED)),
         Line::from(format!(
             "created {} ago",
-            age(s.created_at_unix, now_unix())
+            age(s.created_at_unix, crate::unix_now())
         ))
         .style(Style::new().fg(MUTED)),
     ];
@@ -312,7 +314,7 @@ fn network(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let now_ms = now_unix().saturating_mul(1000);
+    let now_ms = crate::unix_now().saturating_mul(1000);
     let table_rows = rows.iter().map(|e| {
         let verdict = if e.allowed {
             Span::styled("ALLOW", Style::new().fg(GREY))
@@ -705,8 +707,158 @@ fn secret_form(f: &mut Frame, area: Rect, form: &SecretForm) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Lines the details view shows at once in a terminal `rows` high: the
+/// popup leaves a line above and below, then border and padding take two
+/// more on each side.
+pub fn details_height(rows: u16) -> u16 {
+    rows.saturating_sub(6)
+}
+
+/// One sandbox's settings: what it was made with, what it uses now, and
+/// which parts can still change.
+fn details(f: &mut Frame, app: &App, area: Rect, v: &DetailsView) {
+    let inner = popup(
+        f,
+        area,
+        100,
+        area.height.saturating_sub(2),
+        &format!("{} · details", v.name),
+    );
+    let mut lines: Vec<Line> = Vec::new();
+    match (app.inspection(), app.details_error()) {
+        (Some(i), _) => {
+            let label_w = 14;
+            let picked = app.port_selected();
+            for (n, sec) in sections(i, crate::unix_now()).into_iter().enumerate() {
+                if n > 0 {
+                    lines.push(Line::raw(""));
+                }
+                let note = sec.change.dashboard_note();
+                let note_style = match sec.change {
+                    Change::With { .. } => Style::new().fg(GREY),
+                    _ => Style::new().fg(MUTED),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        sec.title,
+                        Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        if note.is_empty() {
+                            String::new()
+                        } else {
+                            format!("   {note}")
+                        },
+                        note_style,
+                    ),
+                ]));
+                let is_ports = sec.title == "Ports" && !i.sandbox.ports.is_empty();
+                for (row, (k, val)) in sec.rows.iter().enumerate() {
+                    let on = is_ports && picked == Some(row);
+                    let style = if on {
+                        Style::new().fg(GREEN).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(GREY)
+                    };
+                    let mark = if on { "› " } else { "  " };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{mark}{k:<label_w$}"), Style::new().fg(MUTED)),
+                        Span::styled(val.clone(), style),
+                    ]));
+                }
+                if sec.title == "Resources" {
+                    let u = app.usage.get(&i.sandbox.id);
+                    let (cpu, mem) = match u {
+                        Some(u) => (
+                            u.cpu_pct
+                                .map_or_else(|| "—".to_owned(), |c| format!("{c:.0}%")),
+                            format!("{} of {}", bytes(u.mem_used), bytes(u.mem_total)),
+                        ),
+                        None => ("—".to_owned(), "—".to_owned()),
+                    };
+                    for (k, val) in [("CPU now", cpu), ("Memory now", mem)] {
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("  {k:<label_w$}"), Style::new().fg(MUTED)),
+                            Span::styled(val, Style::new().fg(GREY)),
+                        ]));
+                    }
+                }
+            }
+        }
+        (None, Some(e)) => lines.push(Line::styled(format!("✗ {e}"), Style::new().fg(RED))),
+        (None, None) => lines.push(Line::styled("Loading…", Style::new().fg(MUTED))),
+    }
+    debug_assert!(
+        app.inspection().is_none() || usize::from(app.details_lines(&v.id)) == lines.len(),
+        "details_lines must count what is drawn"
+    );
+    // Scroll no further than the last line, even before a resize is seen.
+    let most = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_sub(inner.height);
+    f.render_widget(Paragraph::new(lines).scroll((v.scroll.min(most), 0)), inner);
+    match &v.sub {
+        DetailsSub::None => {}
+        DetailsSub::Publish(spec) => {
+            let inner = popup(f, area, 64, 9, "Publish a port");
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            spec.clone(),
+                            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("▏", Style::new().fg(GREEN)),
+                    ]),
+                    Line::raw(""),
+                    Line::styled(
+                        "[[HOST_IP:]HOST_PORT:]SANDBOX_PORT, e.g. 8080:3000 or 3000",
+                        Style::new().fg(MUTED),
+                    ),
+                    Line::styled(
+                        "Host side is 127.0.0.1 unless HOST_IP says otherwise; the",
+                        Style::new().fg(MUTED),
+                    ),
+                    Line::styled(
+                        "service in the sandbox must listen on 0.0.0.0.",
+                        Style::new().fg(MUTED),
+                    ),
+                ]),
+                inner,
+            );
+        }
+        DetailsSub::ConfirmUnpublish { spec, ports } => confirm(
+            f,
+            area,
+            "Unpublish",
+            &format!(
+                "Stop publishing {} ({spec})?  y / n",
+                if ports.is_empty() {
+                    "nothing published now".to_owned()
+                } else {
+                    ports.join(", ")
+                }
+            ),
+        ),
+    }
+}
+
 fn keys(f: &mut Frame, app: &App, area: Rect) {
     let pairs: &[(&str, &str)] = match (&app.modal, app.panel) {
+        (Modal::Details(v), _) => match v.sub {
+            DetailsSub::Publish(_) => {
+                &[("enter", "publish"), ("ctrl-u", "clear"), ("esc", "cancel")]
+            }
+            DetailsSub::ConfirmUnpublish { .. } => &[("y", "unpublish"), ("any key", "keep")],
+            DetailsSub::None => &[
+                ("↑↓", "select port"),
+                ("pgup/pgdn", "scroll"),
+                ("p", "publish port"),
+                ("u", "unpublish"),
+                ("esc", "close"),
+                ("q", "quit"),
+            ],
+        },
         (Modal::Secret(_), _) => &[
             ("tab", "next"),
             ("←→", "change"),
@@ -730,6 +882,7 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
         (_, Panel::Sandboxes) => &[
             ("enter", "attach"),
             ("x", "shell"),
+            ("i", "details"),
             ("s", "start/stop"),
             ("c", "create"),
             ("r", "remove"),
@@ -814,6 +967,8 @@ fn help(f: &mut Frame, area: Rect) {
         ("  ←↑↓→ / hjkl", "select a sandbox"),
         ("  enter", "attach to its agent (starts it if needed)"),
         ("  x", "open a shell in it"),
+        ("  i", "details: how it was made, what can change"),
+        ("    p / u", "in details: publish or unpublish a port"),
         ("  s", "start or stop it"),
         ("  c", "create a sandbox and attach"),
         ("  r", "remove it"),
@@ -955,15 +1110,8 @@ fn ports(s: &Sandbox) -> String {
     format!("ports {}", list.join(", "))
 }
 
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
 /// `then` to `now`, both Unix seconds, as "5s", "3m", "2h", "4d".
-pub fn age(then: i64, now: i64) -> String {
+pub(crate) fn age(then: i64, now: i64) -> String {
     let s = now.saturating_sub(then).max(0);
     match s {
         0..60 => format!("{s}s"),
@@ -974,7 +1122,7 @@ pub fn age(then: i64, now: i64) -> String {
 }
 
 /// Binary units, one decimal from a GiB up: "512M", "1.5G".
-pub fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     if n >= GIB {
@@ -1287,5 +1435,94 @@ mod tests {
         assert_eq!(bytes(3 << 29), "1.5G");
         assert_eq!(shorten("/a/very/long/path", 8), "…ng/path");
         assert_eq!(shorten("/short", 8), "/short");
+    }
+
+    #[test]
+    fn details_say_what_is_fixed_and_what_can_change_and_never_a_secret() {
+        use super::super::app::{DetailsSub, DetailsView};
+        use sbx_proto::v1::{Policy, StoredSecret};
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![sandbox("1", "app-claude", State::Running)]);
+        app.set_secrets(sbx_proto::v1::ListSecretsResponse {
+            secrets: vec![StoredSecret {
+                sandbox_id: "1".into(),
+                sandbox_name: "app-claude".into(),
+                service: "github".into(),
+                hosts: vec!["api.github.com".into()],
+                env: vec!["GH_TOKEN".into()],
+                ..Default::default()
+            }],
+            services: Vec::new(),
+        });
+        app.modal = Modal::Details(DetailsView {
+            id: "1".into(),
+            name: "app-claude".into(),
+            port_pick: None,
+            scroll: 0,
+            sub: DetailsSub::None,
+        });
+        let loading = render(&app, 110, 50);
+        assert!(loading.contains("Loading…"), "{loading}");
+        app.set_details(
+            "1".into(),
+            Ok((
+                sandbox("1", "app-claude", State::Running),
+                Policy {
+                    preset: "balanced".into(),
+                    rules: Vec::new(),
+                },
+            )),
+        );
+        let out = render(&app, 110, 50);
+        for want in [
+            "app-claude · details",
+            "Resources   fixed at creation",
+            "Workspace   fixed at creation",
+            "Ports   changeable: p publish · u unpublish",
+            "Network   changeable: Network tab",
+            "Secrets   changeable: Secrets tab",
+            "balanced (global, every sandbox)",
+            "this sandbox, env GH_TOKEN",
+            "CPU now",
+            "p publish port",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+        assert!(!out.contains("gho_"), "{out}");
+    }
+
+    #[test]
+    fn a_short_terminal_scrolls_the_details_and_stops_at_the_end() {
+        use super::super::app::{DetailsSub, DetailsView};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use sbx_proto::v1::Policy;
+        let now = Instant::now();
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![sandbox("1", "app-claude", State::Running)]);
+        app.modal = Modal::Details(DetailsView {
+            id: "1".into(),
+            name: "app-claude".into(),
+            port_pick: None,
+            scroll: 0,
+            sub: DetailsSub::None,
+        });
+        app.set_details(
+            "1".into(),
+            Ok((
+                sandbox("1", "app-claude", State::Running),
+                Policy::default(),
+            )),
+        );
+        app.details_height = details_height(24);
+        let top = render(&app, 110, 24);
+        assert!(!top.contains("Secrets   changeable"), "{top}");
+        for _ in 0..5 {
+            app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), now);
+        }
+        let end = render(&app, 110, 24);
+        assert!(end.contains("Secrets   changeable"), "{end}");
+        // However far PgDn went, one PgUp moves back up at once.
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), now);
+        assert_ne!(render(&app, 110, 24), end);
     }
 }

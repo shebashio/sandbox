@@ -91,6 +91,7 @@ fn to_proto(v: View) -> Sandbox {
         name: r.name,
         workspace: r.workspace.to_string_lossy().into_owned(),
         template: r.template,
+        image: r.image,
         state: state.into(),
         cpus: r.cpus,
         memory_mib: r.memory_mib,

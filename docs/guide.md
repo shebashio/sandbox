@@ -28,6 +28,7 @@ Your sandboxes stay in `~/Library/Application Support/sbx` until you delete it.
 ```bash
 sbx run base ~/code/myproject                 # create or resume, boot, open a shell
 sbx ls
+sbx inspect myproject-base                    # how it was made, what can change; --json
 sbx exec myproject-base -- uname -a
 sbx exec -u root myproject-base -- id
 sbx shell myproject-base
@@ -41,6 +42,20 @@ sbx run base ~/code/myproject ~/code/lib:ro ~/data:/opt/data
 workspace path and template). Its name is `<folder>-<template>` unless you
 pass `--name`. `sbx attach NAME` reattaches to a sandbox's agent from anywhere,
 starting it first if it is stopped.
+
+`sbx inspect NAME` shows how a sandbox was made and what still applies to it.
+Each section says whether it can change:
+
+| Section | Shows | Can change? |
+|---|---|---|
+| Sandbox | name, id, state, template, image digest, driver, age | — |
+| Resources | CPUs, memory | no: fixed when the sandbox is made |
+| Workspace | path, mounted or cloned, extra mounts and their modes | no: fixed when the sandbox is made |
+| Ports | published ports and their state | yes: `sbx port` |
+| Network | the global preset, global rule count, this sandbox's own rules | yes: `sbx policy` (the preset applies to every sandbox) |
+| Secrets | services stored for it or for all sandboxes; a global one it overrides is marked | yes: `sbx secret` |
+
+Secret values are never shown. `--json` prints the same as JSON.
 
 ## Dashboard
 
@@ -58,6 +73,7 @@ its headers when they are not the defaults). Values are never shown.
 | `←↑↓→` / `hjkl` | select a sandbox | select a connection | select a rule | select a secret |
 | `enter` | attach to its agent (starts it if needed) | | | replace its value |
 | `x` | open a shell (starts it if needed) | | | |
+| `i` | details: what `sbx inspect` shows, live | | | |
 | `s` | start or stop it | | | |
 | `c` | create a sandbox (agent, workspace, name, clone), then attach | | | |
 | `n` | | | | store a secret |
@@ -85,6 +101,14 @@ separated by commas or spaces, and the headers to send it in (leave Headers
 blank for the defaults). `enter` on a custom secret opens it with its hosts and
 headers filled in. Storing it again needs the value again, and keeps the
 placeholder the sandbox already has.
+
+`i` opens a sandbox's details: everything `sbx inspect` shows, plus its CPU
+and memory right now. Each section says whether it is fixed at creation or
+changeable, and where to change it. In the details, ↑↓ selects a published
+port, `p` publishes a new one (`8080:3000`, or `3000` to let the OS pick the
+host port) and `u` unpublishes the selected one after a yes. Port changes go
+to the sandbox you opened, even if the card selection behind it moves.
+PgUp/PgDn scroll it on a short terminal, and `esc` closes it.
 
 When you attach, open a shell or create a sandbox, the dashboard hands the
 terminal over. You get exactly what `sbx attach`, `sbx shell` or `sbx run`
