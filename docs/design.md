@@ -1,0 +1,326 @@
+# SHE BASH Sandbox — Design
+
+Status: **Draft for review** · Owner: Austin · Date: 2026-12-15 · Tracking: digin
+
+## 1. What it is
+
+SHE BASH Sandbox runs AI coding agents (Claude Code, Codex, Gemini CLI, Copilot,
+custom agents) **unsupervised but contained**. Each sandbox is a **microVM** with
+its own kernel, its own private Docker Engine, a project workspace, and a
+deny-by-default network. The agent can do anything inside the VM; nothing it
+does reaches the host, the LAN, or credentials it was never meant to hold.
+
+One CLI, one API, three places to run:
+
+| Backend | Where | VMM | Phase |
+|---|---|---|---|
+| `vz` | macOS (Apple Silicon) | Apple Virtualization.framework | **v1** |
+| `kvm` | Linux host / bare metal / nested-virt VM | Firecracker or Cloud Hypervisor (both Rust) | v2 |
+| `cloud` | SHE BASH hosted (EKS commercial, GovCloud) | Kata Containers + Firecracker, RuntimeClass | v2 |
+| `hyperv` | Windows | Hyper-V / WHP | later |
+
+Inspired by the *model* of Docker Sandboxes (microVM per sandbox, private
+engine, workspace sharing, egress policy, credential proxy). **No Docker
+Sandboxes code, binaries, name or branding is used** — it is proprietary
+("All rights reserved"). Everything here is built on permissively licensed parts
+(§12) so the product can be sold and self-hosted.
+
+## 2. Goals / non-goals
+
+**Goals**
+- Hardware-virtualized boundary per sandbox (not a shared-kernel container).
+- Same CLI and API whether the sandbox is local or hosted (`sbx context use`).
+- Workspace appears inside the VM **at the same absolute path** as on the host.
+- Secrets never enter the guest: injected on the wire by the host gateway.
+- Deny-by-default egress with a readable policy file and a full connection log.
+- Agent can `docker build` / `docker run` inside its own engine — no host socket.
+- Sub-2s warm start on macOS (APFS clone + VM state restore).
+- One codebase usable by internal agents, commercial customers and gov
+  (FIPS build, audit trail mapped to NIST 800-53 AU/SC/AC controls).
+
+**Non-goals (v1)**
+- GPU passthrough. Windows host. Multi-node local clusters.
+- A GUI. (CLI + API first; a dashboard rides on the API later.)
+- Replacing CI runners. (Possible later; not the v1 product.)
+
+## 3. Language: Rust
+
+Everything we write is **Rust** (2024 edition, stable toolchain pinned in
+`rust-toolchain.toml`).
+
+- The product *is* a security boundary. Memory safety in the daemon, the guest
+  init and the packet path matters more than anywhere else we ship code; C or
+  Zig would put the gateway's parser and TLS path back in memory-unsafe code.
+- The ecosystem around microVMs is already Rust: Firecracker, Cloud Hypervisor,
+  the rust-vmm crates, Kata's agent and `runtime-rs`, libkrun.
+- One static binary per component, no runtime, small guest footprint.
+- `unsafe` is allowed only in the FFI layers (`objc2` Virtualization.framework
+  calls, vsock/ioctl) and each block carries a `// SAFETY:` comment.
+  `#![forbid(unsafe_code)]` everywhere else.
+
+## 4. Architecture
+
+```mermaid
+flowchart TD
+  subgraph Host["Host (macOS v1)"]
+    CLI["sbx CLI"] -->|gRPC over unix socket| D["sbxd daemon"]
+    D --> DRV["Driver: vz | kvm"]
+    D --> IMG["Template store<br/>OCI → disk, content-addressed"]
+    D --> NET["Gateway<br/>userspace TCP/IP + policy + cred swap"]
+    D --> AUD["Audit log<br/>hash-chained JSON + OTel"]
+    KC[("Keychain / secret store")] --> NET
+  end
+  subgraph VM["microVM (one per sandbox)"]
+    AG["sbx-init (PID 1)"]
+    AG --> PTY["agent process<br/>claude / codex / …"]
+    AG --> DK["private dockerd"]
+    WS["/Users/me/proj<br/>virtio-fs"]
+  end
+  DRV -->|boot, virtio| VM
+  AG <-->|vsock: control, exec, PTY| D
+  VM <-->|virtio-net frames → gateway only| NET
+  NET -->|allowlisted egress| INET(("Internet"))
+  CLI -.->|HTTPS + OIDC| CP["Hosted control plane"]
+  CP --> K8S["EKS: Kata/Firecracker pods"]
+```
+
+### 4.1 Cargo workspace
+
+| Crate | Kind | Role |
+|---|---|---|
+| `sbx` | bin | CLI (`clap`). Talks to a *context*: local `sbxd` socket or a hosted API URL. |
+| `sbxd` | bin | Per-host daemon (`tokio`). Owns VMs, templates, gateway, audit. launchd (macOS) / systemd (Linux). Runs as the user, never root. |
+| `sbx-init` | bin, static musl | PID 1 in the guest: mounts, workspace, reaping, dockerd supervision, clock sync; serves the control channel over vsock (exec, PTY attach/resize, signals, file ops, health). |
+| `sbx-proto` | lib | Protobuf API (`prost` + `tonic`): one definition for the local socket, the hosted API and the guest channel. |
+| `sbx-driver` | lib | The `Driver` trait and shared VM types. |
+| `driver-vz` | lib, macOS | Virtualization.framework via `objc2-virtualization`. |
+| `driver-kvm` | lib, Linux | Firecracker / Cloud Hypervisor via their HTTP APIs (v2). |
+| `sbx-image` | lib | OCI pull, verify (cosign), convert to disk, CoW clone. |
+| `sbx-gateway` | lib + bin | Userspace network stack (`smoltcp`), DNS, policy, TLS credential swap (`rustls`), connection log. Library inside `sbxd`; standalone bin for hosted. |
+| `sbx-policy` | lib | Policy file parse/merge/evaluate. No I/O, fuzzed. |
+| `sbx-audit` | lib | Event schema, hash chain, sinks (file, OTel). |
+| `sbx-api` | bin | Hosted control plane (v2): tenants, OIDC, quotas, metering. |
+
+### 4.2 Driver trait
+
+Everything backend-specific sits behind one trait so the CLI, API, templates,
+network and audit code are shared:
+
+```rust
+#[async_trait::async_trait]
+pub trait Driver: Send + Sync {
+    fn capabilities(&self) -> Caps; // snapshots, virtio-fs, rosetta, …
+    async fn create(&self, spec: &VmSpec) -> Result<VmId>;
+    async fn start(&self, id: &VmId) -> Result<()>;
+    async fn stop(&self, id: &VmId, mode: StopMode) -> Result<()>;
+    async fn save_state(&self, id: &VmId) -> Result<()>; // fast resume
+    async fn delete(&self, id: &VmId) -> Result<()>;
+    async fn vsock_connect(&self, id: &VmId, port: u32) -> Result<VsockStream>;
+    async fn net_frames(&self, id: &VmId) -> Result<FramePipe>; // to gateway
+}
+```
+
+`VmSpec` = CPUs, memory, kernel, root disk (template clone), state disk, shared
+dirs, vsock ports, one network device. The network device is **never** bridged,
+NAT'd by the OS, or given a host-routable address: it is a raw frame pipe whose
+only other end is our gateway (§7).
+
+## 5. Guest image and templates
+
+- **Kernel**: upstream LTS, minimal virtio-only config (arm64 first, x86_64 for
+  Linux hosts). We publish the config and a source offer (GPL-2.0).
+- **`sbx-init`** is baked into every root disk at `/sbin/sbx-init` and booted
+  with `init=/sbin/sbx-init`. No systemd in the guest.
+- **Templates are OCI images.** `sbxd` pulls and verifies them, then converts
+  them to a content-addressed ext4 disk `templates/<digest>.img`. Conversion
+  runs **inside a short-lived builder VM** booted from the base template (it has
+  `mkfs.ext4` and tar). This keeps GPL filesystem tools off the host and needs
+  no host packages; result is cached by digest.
+- **Per-sandbox root** = copy-on-write clone of the template disk (APFS
+  `clonefile` on macOS, reflink on Linux): instant and near-free.
+- **State disk** (`/var/lib/docker`, `$HOME`) persists for the sandbox's life so
+  caches, tools and agent memory survive `stop`/`start`.
+- Template images are built **from Chainguard/Wolfi** with `apko`/`melange`,
+  pinned by digest, scanned with Trivy, SBOM + cosign signature (standard
+  `containers`). Official templates: `base`, `claude`, `codex`, `gemini`,
+  `copilot`, `polyglot`. Customers can `FROM` a template to make their own.
+- Agent CLIs are **installed at template build time from their official
+  sources**, never redistributed from a private copy; users bring their own
+  agent licence / API key.
+
+## 6. Workspace
+
+| Mode | Backend | How |
+|---|---|---|
+| `mount` (default local) | vz, kvm | virtio-fs share of the project dir, mounted at the **same absolute path**; uid/gid mapped to the guest user. Live, two-way. |
+| `copy` | any | Snapshot copied in; host untouched until `sbx sync pull`. For reviewing an agent's work before it lands. |
+| `git` (default hosted) | cloud | Workspace pushed as a git bundle (or cloned from a remote); results pulled back as a branch/patch. |
+
+Only the named directory is shared. Never `$HOME`, never `~/.ssh`, never the
+Docker socket.
+
+## 7. Network and egress policy
+
+- The guest has one virtio-net device. Its other end is a frame pipe
+  (`VZFileHandleNetworkDeviceAttachment` on macOS; vhost-user-net or a tap in a
+  private netns on Linux) into `sbx-gateway`. **No vmnet, no bridge, no OS NAT.**
+- The gateway runs a userspace TCP/IP stack (`smoltcp`), acts as the guest's
+  DHCP server, router and DNS server, and opens every upstream connection
+  itself — so every flow passes the policy check.
+
+```yaml
+# .sbx/policy.yaml (project) — merged over the template's defaults
+egress:
+  default: deny
+  allow:
+    - api.anthropic.com
+    - "*.githubusercontent.com"
+    - github.com
+    - registry.npmjs.org
+    - pypi.org
+    - files.pythonhosted.org
+    - crates.io
+    - static.crates.io
+inbound:
+  ports: [3000]    # forwarded to 127.0.0.1 on the host only, on request
+```
+
+- **Hard denies, not overridable by any policy file**: link-local and cloud
+  metadata (`169.254.0.0/16`), RFC1918, CGNAT, host loopback (except explicitly
+  forwarded ports), IPv6 ULA/link-local.
+- DNS answers only for allowed names; everything else is NXDOMAIN. Connections
+  to raw IPs are denied unless the IP is explicitly allowed.
+- Each connection → audit event (sandbox, host, port, SNI, bytes, verdict).
+- `sbx policy log -f` shows denials live; `sbx policy allow <host>` adds a rule.
+
+## 8. Credentials
+
+Secrets **never enter the VM**.
+
+1. Register once: `sbx secret set anthropic` (macOS Keychain locally via
+   `security-framework`; Secrets Manager / Vault for hosted). Values are read
+   from stdin and never printed.
+2. A template declares which hosts each credential is for, e.g.
+   `anthropic → api.anthropic.com, header x-api-key`.
+3. The guest gets a per-sandbox CA (`rcgen`) in its trust store and a
+   **placeholder** (`sbx-placeholder-anthropic`) in the env var the agent expects.
+4. For those named hosts only, the gateway terminates TLS (`rustls`), swaps the
+   placeholder for the real secret, and re-encrypts upstream. All other hosts
+   are passed through untouched — no interception.
+5. Every swap is an audit event (never the value). A sandbox can be revoked mid-run.
+
+An agent that dumps its environment or memory finds only placeholders; a
+compromised sandbox cannot exfiltrate a usable key.
+
+## 9. Private Docker engine
+
+`dockerd` (Moby, Apache-2.0) runs inside the guest, supervised by `sbx-init`,
+storage on the state disk. The agent gets `DOCKER_HOST` pointing at it. Registry
+pulls go through the same egress policy. No host Docker socket is ever exposed.
+
+## 10. CLI
+
+```text
+sbx run claude [path]           create-or-resume sandbox for path + agent, attach
+sbx run --template ./tpl codex  run with a custom template
+sbx ls                          list sandboxes (state, template, uptime, cpu/mem)
+sbx exec <sbx> -- <cmd>         run a command in a sandbox
+sbx shell <sbx>                 interactive shell
+sbx stop|start|rm <sbx>         lifecycle (stop saves state for fast resume)
+sbx logs <sbx> [-f]             agent + system logs
+sbx policy show|allow|deny|log  egress policy
+sbx secret set|ls|rm <name>     credentials (values never printed)
+sbx sync pull|push <sbx>        copy/git workspace modes
+sbx template ls|pull|build      templates
+sbx context ls|use|login        local daemon vs hosted endpoints
+sbx doctor                      check host support, entitlements, disk, versions
+```
+
+Sandbox identity = hash(workspace path, template) by default, so
+`sbx run claude` in the same folder resumes the same sandbox.
+
+## 11. Hosted (v2)
+
+- `sbx-api` on EKS, same protobuf API. OIDC login (`sbx context login`),
+  tenants, per-tenant quotas, per-second metering → usage events → billing.
+- Each sandbox = one pod with `runtimeClassName: kata-fc` on bare-metal or
+  nested-virtualization node pools; `sbx-init` runs as the pod's entrypoint,
+  `sbx-gateway` is the only egress path (pod NetworkPolicy denies all else).
+- Delivered through Flux per standard `ops-gitops`; exposed only behind
+  Cloudflare Access per `ops-ingress`.
+- **GovCloud / FIPS build**: `rustls` on the `aws-lc-rs` FIPS provider
+  (FIPS 140-3 validated module) behind a `fips` Cargo feature; Chainguard FIPS
+  bases; audit events shipped to the customer's SIEM; STIG/ASD evaluation
+  before ATO work.
+
+## 12. Security model
+
+| Threat | Control |
+|---|---|
+| Agent escapes to host | Hardware VM boundary; only vsock ports we serve; NIC wired only to our gateway; `sbxd` unprivileged; minimal guest kernel; Rust everywhere on the host side. |
+| Agent exfiltrates code/secrets | Deny-by-default egress, NXDOMAIN for unknown names, raw IPs denied, connection log. |
+| Agent steals API keys | Keys only in host keychain; placeholder swap at gateway for named hosts. |
+| Agent attacks LAN / cloud metadata | Hard-coded non-overridable denies. |
+| Agent wrecks the project | `copy` mode + `sync pull` review; snapshots. |
+| Malicious template | cosign-verified before use; digest pinning. |
+| Malformed guest traffic | Policy and packet parsing in safe Rust; `sbx-policy` and gateway parsers fuzzed (`cargo-fuzz`). |
+| Supply chain | Crates vetted (Sonatype, `cargo-deny`, `cargo-audit`), `Cargo.lock` committed, SBOM, attested releases (`sec-provenance`). |
+| Tampered audit | Append-only, hash-chained local log; hosted ships off-box. |
+
+Controls mapped later for the gov package: AC-4, AC-6, AU-2, AU-9, AU-12,
+SC-7, SC-13, SC-39, SI-7, CM-7.
+
+## 13. Third-party components (all permit commercial use)
+
+| Component | Use | License |
+|---|---|---|
+| `objc2`, `objc2-virtualization` | Virtualization.framework bindings | MIT / Apache-2.0 / Zlib |
+| `tokio`, `tokio-vsock` | async runtime, vsock | MIT / Apache-2.0 |
+| `tonic`, `prost` | gRPC API | MIT / Apache-2.0 |
+| `smoltcp` | userspace TCP/IP in the gateway | 0BSD |
+| `rustls`, `aws-lc-rs`, `rcgen` | TLS, FIPS crypto, per-sandbox CA | Apache-2.0 / MIT / ISC |
+| `oci-client`, `sigstore` | template pull and verify | Apache-2.0 |
+| `security-framework` | macOS Keychain | MIT / Apache-2.0 |
+| `clap`, `serde`, `tracing`, `opentelemetry` | CLI, config, logs | MIT / Apache-2.0 |
+| Moby (dockerd) | private engine in guest | Apache-2.0 |
+| Firecracker / Cloud Hypervisor | Linux VMM (v2) | Apache-2.0 (CH: Apache-2.0 / BSD-3) |
+| Kata Containers | hosted RuntimeClass (v2) | Apache-2.0 |
+| apko / melange / Wolfi | guest + template images | Apache-2.0 (packages vary) |
+| Linux kernel, e2fsprogs | guest only | GPL-2.0 — shipped as guest binaries with source offer |
+
+Every crate is checked with Sonatype before it is added; `cargo-deny` enforces
+the licence allowlist (no GPL/AGPL/SSPL in host binaries).
+
+## 14. Packaging and release (macOS v1)
+
+- `sbxd` must be **codesigned with `com.apple.security.virtualization`** and
+  notarized; distributed as a signed `.pkg` and a Homebrew tap.
+- Release builds attested with `actions/attest` (`sec-provenance`).
+- **CI caveat**: GitHub-hosted macOS runners cannot run nested VMs, so VM
+  integration tests run on a self-hosted Apple Silicon runner; unit tests,
+  `clippy`, `cargo-deny` and fuzz smoke runs everywhere.
+
+## 15. Alternatives considered
+
+- **libkrun** (Rust, Apache-2.0) as one VMM for macOS and Linux. Attractive and
+  used by Podman; rejected for v1 because Virtualization.framework gives us
+  Apple-maintained save/restore, Rosetta for Linux and virtio-fs for free.
+  Kept as a candidate `driver-krun` if a single VMM across hosts pays off.
+- **Own VMM on rust-vmm + Hypervisor.framework.** Maximum control, far more
+  code; not worth it before the product exists.
+- **Go** (first draft). Replaced by Rust for memory safety on the boundary
+  and alignment with Firecracker/Cloud Hypervisor/Kata.
+- **C / Zig.** Lower level but memory-unsafe in exactly the code an attacker
+  inside the VM can reach.
+
+## 16. Open questions
+
+1. ~~Binary name~~ — decided 2026-12-15: CLI `sbx`, daemon `sbxd`.
+   **Risk:** Docker's standalone sandbox CLI is also `sbx`. Installing both
+   collides in `PATH`, and the shared name invites brand confusion. Mitigations
+   to decide before public release: ship a `shebash-sbx` alias, detect and warn
+   in `sbx doctor`, get a trademark check on the product name.
+2. Licence for *our* code: closed source, or open-core (CLI/init open, hosted
+   and enterprise policy closed)?
+3. x86_64 guests on Apple Silicon via Rosetta for Linux — v1 or later?
+4. Which agents get official templates at launch?

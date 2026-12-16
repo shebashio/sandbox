@@ -1,0 +1,30 @@
+[package]
+name = "sbx"
+description = "SHE BASH Sandbox command-line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+hyper-util.workspace = true
+sbx-proto.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+sbx-driver.workspace = true
+sbx-proto.workspace = true
+sbxd = { path = "../sbxd" }
+tempfile.workspace = true
+tokio-stream.workspace = true
+
+[lints]
+workspace = true

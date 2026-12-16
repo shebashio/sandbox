@@ -1,0 +1,116 @@
+//! The VM driver contract for SHE BASH Sandbox.
+//!
+//! Every backend (`vz` on macOS, `kvm` on Linux, `cloud` for hosted) implements
+//! [`Driver`]. Everything above it (the daemon, the API, templates, audit) is
+//! shared and never touches a hypervisor directly.
+
+#![forbid(unsafe_code)]
+
+pub mod fake;
+
+use std::fmt::Debug;
+use std::path::PathBuf;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// A byte stream to a port inside a guest (vsock on real backends).
+pub trait Conn: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Conn for T {}
+
+/// Boxed [`Conn`], what [`Driver::connect`] returns.
+pub type BoxConn = Box<dyn Conn>;
+
+/// Everything a driver needs to boot one sandbox VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmSpec {
+    /// Sandbox id; also the driver's key for this VM.
+    pub id: String,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    /// Uncompressed kernel image.
+    pub kernel: PathBuf,
+    pub cmdline: String,
+    /// Root disk (a copy-on-write clone owned by this sandbox).
+    pub root_disk: PathBuf,
+    /// File the guest console is written to.
+    pub console_log: PathBuf,
+}
+
+/// What a driver reports about one VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmStatus {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Error(String),
+}
+
+/// How [`Driver::stop`] stops a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopMode {
+    /// Ask the guest to power off (virtual power button). May be ignored.
+    Request,
+    /// Stop the VM immediately, like pulling the plug.
+    Force,
+}
+
+/// What a backend can do, for `sbx doctor` and feature gating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caps {
+    pub vsock: bool,
+    pub save_state: bool,
+    pub shared_dirs: bool,
+}
+
+/// One host readiness check (e.g. "virtualization supported").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Driver failures. Messages are shown to users, so they say what to do.
+#[derive(Debug, thiserror::Error)]
+pub enum DriverError {
+    #[error("no VM with id {0}")]
+    NotFound(String),
+    #[error("VM {id} is {state}; {action} needs it {needed}")]
+    InvalidState {
+        id: String,
+        state: String,
+        action: &'static str,
+        needed: &'static str,
+    },
+    #[error("VM {0} already exists")]
+    AlreadyExists(String),
+    #[error("not supported by this driver: {0}")]
+    Unsupported(String),
+    #[error("hypervisor error: {0}")]
+    Backend(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T, E = DriverError> = std::result::Result<T, E>;
+
+/// A VM backend.
+///
+/// Lifecycle: `create` registers a spec, `start`/`stop` may repeat, `delete`
+/// forgets the VM (the daemon owns and removes the disks).
+#[async_trait::async_trait]
+pub trait Driver: Send + Sync + Debug {
+    /// Short backend name, e.g. `vz`.
+    fn name(&self) -> &'static str;
+    fn capabilities(&self) -> Caps;
+    /// Checks that this host can run VMs with this driver.
+    async fn host_checks(&self) -> Vec<HostCheck>;
+    async fn create(&self, spec: &VmSpec) -> Result<()>;
+    async fn start(&self, id: &str) -> Result<()>;
+    async fn stop(&self, id: &str, mode: StopMode) -> Result<()>;
+    async fn status(&self, id: &str) -> Result<VmStatus>;
+    async fn delete(&self, id: &str) -> Result<()>;
+    /// Opens a stream to `port` inside the running guest.
+    async fn connect(&self, id: &str, port: u32) -> Result<BoxConn>;
+}

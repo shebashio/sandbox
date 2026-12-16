@@ -1,0 +1,50 @@
+//! SHE BASH Sandbox daemon library. The binary in `main.rs` wires it to a
+//! driver and a unix socket; tests drive it with the fake driver.
+
+#![forbid(unsafe_code)]
+
+pub mod api;
+pub mod daemon;
+pub mod paths;
+pub mod store;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use sbx_proto::v1::{sandboxes_server::SandboxesServer, system_server::SystemServer};
+use std::os::unix::fs::PermissionsExt;
+use tokio::net::{UnixListener, UnixStream};
+use tokio_stream::wrappers::UnixListenerStream;
+
+/// Binds the API socket, refusing to steal one a live daemon is serving.
+pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
+    if path.exists() {
+        if UnixStream::connect(path).await.is_ok() {
+            bail!("sbxd is already running on {}", path.display());
+        }
+        std::fs::remove_file(path).with_context(|| format!("removing stale {}", path.display()))?;
+    }
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Serves the API on `listener` until `shutdown` resolves.
+pub async fn serve(
+    daemon: Arc<daemon::Daemon>,
+    listener: UnixListener,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<()> {
+    let api = api::Api::new(daemon);
+    tonic::transport::Server::builder()
+        .add_service(SandboxesServer::with_interceptor(
+            api.clone(),
+            api::check_peer,
+        ))
+        .add_service(SystemServer::with_interceptor(api, api::check_peer))
+        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
+        .await
+        .context("API server failed")
+}

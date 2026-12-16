@@ -1,0 +1,103 @@
+//! Where sbxd keeps its state. Everything lives under one home directory
+//! (mode 0700), so the API socket inside it is reachable only by this user.
+
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+
+/// File names of the guest assets inside the guest directory.
+pub const KERNEL_FILE: &str = "Image";
+pub const ROOT_DISK_FILE: &str = "root.img";
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub home: PathBuf,
+    pub socket: PathBuf,
+    pub state_file: PathBuf,
+    pub sandboxes: PathBuf,
+    pub guest: PathBuf,
+}
+
+/// Default home: `$SBX_HOME`, else the platform data dir + `sbx`
+/// (`~/Library/Application Support/sbx` on macOS, `~/.local/share/sbx` on Linux).
+pub fn default_home() -> Result<PathBuf> {
+    sbx_proto::local::default_home().context("cannot find the user data directory; set SBX_HOME")
+}
+
+impl Paths {
+    pub fn new(home: PathBuf, guest: Option<PathBuf>) -> Self {
+        Self {
+            socket: sbx_proto::local::socket_path(&home),
+            state_file: home.join("sandboxes.json"),
+            sandboxes: home.join("sandboxes"),
+            guest: guest.unwrap_or_else(|| home.join("guest")),
+            home,
+        }
+    }
+
+    /// Creates the directories with owner-only permissions, and refuses a
+    /// home another user can read or write.
+    pub fn ensure(&self) -> Result<()> {
+        for dir in [&self.home, &self.sandboxes] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let mode = fs::metadata(&self.home)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "{} is mode {mode:o}; it must be private to you (chmod 700)",
+                self.home.display()
+            );
+        }
+        // Unix socket paths are limited to 104 bytes on macOS, 108 on Linux.
+        if self.socket.as_os_str().len() > 100 {
+            bail!(
+                "socket path {} is too long for a unix socket; use a shorter SBX_HOME",
+                self.socket.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn sandbox_dir(&self, id: &str) -> PathBuf {
+        self.sandboxes.join(id)
+    }
+
+    pub fn kernel(&self) -> PathBuf {
+        self.guest.join(KERNEL_FILE)
+    }
+
+    pub fn base_root_disk(&self) -> PathBuf {
+        self.guest.join(ROOT_DISK_FILE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn ensure_creates_private_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Paths::new(t.path().join("h"), None);
+        p.ensure().unwrap();
+        let mode = fs::metadata(&p.home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(p.sandboxes.is_dir());
+    }
+
+    #[test]
+    fn ensure_refuses_shared_home() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("h");
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Paths::new(home, None).ensure().is_err());
+    }
+}

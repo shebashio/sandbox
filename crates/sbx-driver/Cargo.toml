@@ -1,0 +1,21 @@
+[package]
+name = "sbx-driver"
+description = "The VM driver trait every SHE BASH Sandbox backend implements, plus a fake driver for tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+sbx-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
