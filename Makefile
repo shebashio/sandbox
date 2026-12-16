@@ -7,7 +7,7 @@ BIN := target/$(PROFILE)
 SBX_HOME ?= $(HOME)/Library/Application Support/sbx
 ENTITLEMENTS := crates/sbxd/sbxd.entitlements
 
-.PHONY: help build sbx sbxd guest guest-install test lint deny smoke clean-guest template-lock template-scan
+.PHONY: help build sbx sbxd guest guest-install test lint deny smoke fuzz clean-guest template-lock template-scan
 
 help: ## Show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -38,6 +38,7 @@ lint: ## fmt, clippy (host and guest targets)
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy -p sbx-init --target aarch64-unknown-linux-musl --all-targets -- -D warnings
+	cargo clippy -p sbx-gateway --features fuzzing --all-targets -- -D warnings
 
 deny: ## Licences, advisories, sources
 	cargo deny check advisories bans licenses sources
@@ -45,6 +46,15 @@ deny: ## Licences, advisories, sources
 
 smoke: build ## Boot a real VM and run commands in it (needs `make guest`)
 	scripts/vm-smoke.sh
+
+FUZZ_TIME ?= 60
+FUZZ_TOOLCHAIN ?= nightly
+FUZZ_TARGETS := frame sni dns policy_resource policy_check
+fuzz: ## Coverage-guided fuzzing, FUZZ_TIME seconds per target (needs nightly and cargo-fuzz)
+	@for t in $(FUZZ_TARGETS); do \
+	  echo "==> fuzz $$t ($(FUZZ_TIME)s)"; \
+	  (cd fuzz && cargo +$(FUZZ_TOOLCHAIN) fuzz run $$t -- -max_total_time=$(FUZZ_TIME)) || exit 1; \
+	done
 
 TEMPLATE ?= base
 

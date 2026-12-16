@@ -283,7 +283,25 @@ make test    # unit + integration tests (fake driver, real unix socket)
 make lint    # fmt + clippy for host crates and the Linux guest target
 make deny    # licence policy (no copyleft), advisories, sources
 make smoke   # boots real VMs: template build + cache, state disk persistence, exec, exit codes, no NIC, stop/start/rm
+make fuzz    # coverage-guided fuzzing, FUZZ_TIME=60 seconds per target
 ```
+
+`make fuzz` needs a nightly toolchain and `cargo-fuzz`
+(`rustup toolchain install nightly --profile minimal` and
+`cargo install cargo-fuzz --locked`). The targets live in `fuzz/`, a crate
+outside the workspace so stable builds never see it:
+
+| Target | Feeds | Checks |
+|---|---|---|
+| `frame` | raw Ethernet frames to the gateway's classifier | no panic; ethertype, source and DNS destination match the classification |
+| `sni` | TLS records to the SNI peek | a name is non-empty, at most 253 bytes, lowercase, without a trailing dot |
+| `dns` | DNS queries to the resolver under a fixed policy | replies are deterministic, match the query id, fit 512 bytes; answered names are allowed and their fake IPs map back |
+| `policy_resource` | text to the resource parser | parse, print, parse gives the same resource, and printing is stable |
+| `policy_check` | hosts, addresses and ports to `check` | no panic; under allow-all the hard-deny floor still holds |
+
+Findings land in `fuzz/artifacts/<target>/`; replay one with
+`cd fuzz && cargo +nightly fuzz run <target> artifacts/<target>/<file>`.
+CI runs every target for 30 seconds on a pinned nightly.
 
 `make smoke` needs Apple Silicon, the guest assets and network access to
 `ghcr.io` (it pulls `base` into a throwaway `SBX_HOME`). GitHub-hosted macOS
