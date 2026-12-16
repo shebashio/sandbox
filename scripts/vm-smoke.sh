@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boots a real microVM through sbxd and checks template verification and conversion, exec, exit
 # codes, stop and rm. The first run pulls the `base` image and builds its disk
-# in a builder VM, so it needs network access to cgr.dev and Sigstore's TUF CDN.
+# in a builder VM, so it needs network access to ghcr.io and Sigstore's TUF CDN.
 # Uses a throwaway SBX_HOME so it never touches your sandboxes.
 set -euo pipefail
 
@@ -45,12 +45,15 @@ name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
 
 echo "==> template"
 grep -q '"image.verified"' "${log}" || grep -q 'image.verified' "${log}" || fail "base was not signature-verified"
+grep 'image.verified' "${log}" | grep -q 'shebashio/sandbox/.github/workflows/templates.yml@refs/heads/main' \
+  || fail "base was not verified against our template workflow"
 set +e; refused="$(sbx run docker.io/library/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab "${work2}" -- true < /dev/null 2>&1)"; code=$?; set -e
 [[ ${code} != 0 && "${refused}" == *"no trust rule covers docker.io/library/alpine"* ]] || fail "unsigned image without a trust rule was not refused: ${refused}"
 disks=("${SBX_HOME}"/templates/[0-9a-f]*.img)
 [[ ${#disks[@]} == 1 && -f "${disks[0]}" ]] || fail "want one template disk, got: ${disks[*]}"
 [[ -z "$(ls -A "${SBX_HOME}/templates/builds")" ]] || fail "builder left files behind"
 [[ "$(sbx exec -T "${name}" -- sh -c '. /etc/os-release && echo $ID' < /dev/null)" == "wolfi" ]] || fail "root is not the wolfi image"
+sbx exec -T "${name}" -- sh -c 'command -v bash git curl jq ssh' < /dev/null >/dev/null || fail "base template tools missing"
 [[ "$(sbx exec -T "${name}" -- cat /proc/1/comm < /dev/null)" == "sbx-init" ]] || fail "PID 1 is not sbx-init"
 start=$(date +%s)
 sbx run base "${work2}" -- true < /dev/null || fail "second run"

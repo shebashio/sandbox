@@ -47,7 +47,7 @@ sequenceDiagram
 
 ## Templates
 
-A template is an OCI image: `base` (Chainguard wolfi-base, pinned by digest)
+A template is an OCI image: `base` (our own, built from `templates/base`, pinned by digest)
 or any reference, e.g. `sbx run ghcr.io/acme/agent@sha256:… .`. The first use
 of an image:
 
@@ -189,7 +189,7 @@ make smoke   # boots real VMs: template build + cache, state disk persistence, e
 ```
 
 `make smoke` needs Apple Silicon, the guest assets and network access to
-`cgr.dev` (it pulls `base` into a throwaway `SBX_HOME`). GitHub-hosted macOS
+`ghcr.io` (it pulls `base` into a throwaway `SBX_HOME`). GitHub-hosted macOS
 runners cannot run nested VMs, so CI runs it only on a self-hosted runner
 labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 

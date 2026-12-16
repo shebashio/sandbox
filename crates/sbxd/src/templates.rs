@@ -24,9 +24,10 @@ use crate::guest;
 use crate::paths::Paths;
 
 /// Built-in template names and the images they stand for, pinned by digest.
+/// `base` is built from `templates/base` by `.github/workflows/templates.yml`.
 pub const BUILTIN: &[(&str, &str)] = &[(
     "base",
-    "cgr.dev/chainguard/wolfi-base@sha256:cfff18f50a493b2187d38f35387a4ba2c906ecbc9fc80c3434fdb526837ed063",
+    "ghcr.io/shebashio/sandbox/base@sha256:494dbf3b2a2457741e228438faa15ba2f950c4bfe87a369638bc4e764a4a364d",
 )];
 
 /// Bumped whenever the disk layout below changes, so old disks are rebuilt.
@@ -505,11 +506,25 @@ mod tests {
     }
 
     #[test]
+    fn builtin_templates_are_pinned_and_trusted_by_the_builtin_policy() {
+        let policy = sbx_image::Policy::builtin();
+        for (name, reference) in BUILTIN {
+            let parsed = sbx_image::parse_reference(reference).unwrap();
+            assert!(parsed.digest.is_some(), "{name} is not pinned by digest");
+            assert!(
+                !policy.rules_for(&parsed.repository).is_empty(),
+                "{name}: no built-in trust rule covers {}",
+                parsed.repository
+            );
+        }
+    }
+
+    #[test]
     fn names_and_references_resolve() {
         assert!(
             resolve("base")
                 .unwrap()
-                .starts_with("cgr.dev/chainguard/wolfi-base@sha256:")
+                .starts_with("ghcr.io/shebashio/sandbox/base@sha256:")
         );
         assert_eq!(
             resolve("ghcr.io/acme/agent:1.2").unwrap(),
