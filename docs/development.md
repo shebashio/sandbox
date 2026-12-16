@@ -173,8 +173,11 @@ with:
 gh attestation verify sbx-0.1.0-darwin-arm64.pkg --repo shebashio/sandbox
 ```
 
-While this repository is private, Homebrew can only fetch the tarball with a
-`HOMEBREW_GITHUB_API_TOKEN` that can read it.
+To publish to Homebrew: publish the draft release, then copy its `sbx.rb`
+to `Formula/sbx.rb` in
+[shebashio/homebrew-tap](https://github.com/shebashio/homebrew-tap). Users
+then run `brew install shebashio/tap/sbx`. Both repositories are public, so
+Homebrew downloads the release tarball anonymously.
 
 ## Recording the README demo
 
