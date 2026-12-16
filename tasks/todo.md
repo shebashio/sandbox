@@ -42,7 +42,8 @@ Slice 3 — state disk
 
 Slice 4 — verify and publish
 - [x] Cosign (keyless) verification of templates before conversion: trust policy (built-in Chainguard rule + `trust.json`), digest-bound, refused before network when uncovered; live tests (`--ignored`) and smoke
-- [ ] `base` template built with apko from Wolfi, SBOM, Trivy scan, signed; published to the org registry
+- [x] `base` template built with apko from Wolfi (lockfile-pinned), Trivy gate, SBOM, cosign signed, provenance + SBOM attested, verified before `latest`: `templates/base`, `scripts/template.sh`, `templates.yml`; built-in trust rule for `ghcr.io/shebashio/sandbox/`
+- [ ] First publish to `ghcr.io/shebashio/sandbox/base` (needs `main` and the package made public), then pin the built-in `base` to its digest and point the smoke test at it
 
 ## M3 — Workspace · LAB-7
 - [ ] virtio-fs mount at the same absolute path; uid/gid mapping

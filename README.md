@@ -70,7 +70,9 @@ flowchart TD
 
 Templates must be signed (Sigstore keyless / cosign) by an identity the trust
 policy names for their repository. Built in: `cgr.dev/chainguard/` signed by
-Chainguard's release workflow. Add your own in `$SBX_HOME/trust.json`:
+Chainguard's release workflow, and `ghcr.io/shebashio/sandbox/` (our official
+templates) signed by this repo's `templates.yml` workflow on `main`. Add your
+own in `$SBX_HOME/trust.json`:
 
 ```json
 {
@@ -95,6 +97,28 @@ as `template.unverified`). Images a rule covers are always verified, flag or
 not. Verification happens when a disk is built: a disk already built from a
 digest is reused without re-checking, so delete `templates/` after removing
 trust in a signer.
+
+### Building the official templates
+
+Official templates live in `templates/<name>/`: an apko config that builds a
+Wolfi root filesystem (aarch64 and x86_64) and an `apko.lock.json` pinning
+every package version. `scripts/template.sh` runs apko, Trivy and cosign from
+container images pinned by digest, checking each tool image's cosign signature
+before use; it needs only Docker and jq.
+
+```bash
+make template-scan              # build every arch from the lockfile, fail on High/Critical
+make template-lock              # re-pin to the newest Wolfi packages (commit the lockfile)
+```
+
+`.github/workflows/templates.yml` scans on pull requests. On `main` it builds,
+scans and pushes `ghcr.io/shebashio/sandbox/<name>:sha-<commit>`, checks the
+pushed per-arch images are byte-for-byte the scanned ones (apko is
+reproducible from the lockfile), signs the index with cosign keyless,
+attests SLSA provenance and a per-arch SPDX SBOM with `actions/attest`,
+verifies the attestations and the signature (the latter with sbxd's own Rust
+verifier, anonymously), and only then tags it `latest`. Provenance is SLSA
+Build Level 2. The package must be public for sbxd to pull it anonymously.
 
 ### State disk
 

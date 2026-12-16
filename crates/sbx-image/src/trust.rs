@@ -21,6 +21,14 @@ use crate::{Error, Result, sha256_hex};
 /// OIDC issuer of GitHub Actions workload identities.
 pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 
+/// Registry prefix of the official SHE BASH Sandbox templates.
+pub const OFFICIAL_TEMPLATES: &str = "ghcr.io/shebashio/sandbox/";
+
+/// The workflow that builds, signs and publishes the official templates
+/// (`.github/workflows/templates.yml` on `main`).
+pub const OFFICIAL_TEMPLATE_SIGNER: &str =
+    "https://github.com/shebashio/sandbox/.github/workflows/templates.yml@refs/heads/main";
+
 /// One trust rule.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,11 +105,18 @@ impl Policy {
     /// release workflow.
     pub fn builtin() -> Self {
         Self {
-            rules: vec![Rule {
-                repository: "cgr.dev/chainguard/".into(),
-                issuer: GITHUB_ACTIONS_ISSUER.into(),
-                identity: "https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main".into(),
-            }],
+            rules: vec![
+                Rule {
+                    repository: "cgr.dev/chainguard/".into(),
+                    issuer: GITHUB_ACTIONS_ISSUER.into(),
+                    identity: "https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main".into(),
+                },
+                Rule {
+                    repository: OFFICIAL_TEMPLATES.into(),
+                    issuer: GITHUB_ACTIONS_ISSUER.into(),
+                    identity: OFFICIAL_TEMPLATE_SIGNER.into(),
+                },
+            ],
         }
     }
 
@@ -295,6 +310,26 @@ mod tests {
             &CertificateSubject::Email("release@acme.example".into()),
             Some("https://accounts.google.com")
         ));
+    }
+
+    #[test]
+    fn builtin_covers_official_templates_and_nothing_beside_them() {
+        let p = Policy::builtin();
+        for r in &p.rules {
+            r.validate().unwrap();
+        }
+        let rules = p.rules_for("ghcr.io/shebashio/sandbox/base");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].identity, OFFICIAL_TEMPLATE_SIGNER);
+        assert_eq!(rules[0].issuer, GITHUB_ACTIONS_ISSUER);
+        for other in [
+            "ghcr.io/shebashio/sandbox",
+            "ghcr.io/shebashio/sandboxes/base",
+            "ghcr.io/shebashio/other",
+            "ghcr.io/evil/sandbox/base",
+        ] {
+            assert!(p.rules_for(other).is_empty(), "{other}");
+        }
     }
 
     #[test]

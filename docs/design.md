@@ -170,6 +170,23 @@ only other end is our gateway (§7).
   pinned by digest, scanned with Trivy, SBOM + cosign signature (standard
   `containers`). Official templates: `base`, `claude`, `codex`, `gemini`,
   `copilot`, `polyglot`. Customers can `FROM` a template to make their own.
+  *As built (M2 slice 4b):* `templates/base/apko.yaml` + `apko.lock.json`
+  (every package version pinned; `make template-lock` re-pins). Pipeline in
+  `.github/workflows/templates.yml` + `scripts/template.sh`: build per arch
+  from the lockfile, Trivy gate on High/Critical, push to
+  `ghcr.io/shebashio/sandbox/<name>`, check pushed == scanned digests, cosign
+  keyless sign, `actions/attest` provenance + per-arch SPDX SBOM, verify
+  (`gh attestation verify` with `--signer-workflow`, and sbxd's own verifier),
+  then tag `latest`. sbxd's built-in policy trusts `ghcr.io/shebashio/sandbox/`
+  signed by that workflow on `main`. Decisions and gaps:
+  - Packages come from the public Wolfi repository, not the org's Chainguard
+    registry: it needs no pull-token secret in CI, and the base template has
+    no FIPS variant to choose (`containers` §1.2 gap, recorded here).
+  - The template runs as root inside the guest: it is a VM root filesystem
+    booted by `sbx-init`, not a container image, and the microVM is the
+    boundary. A non-root agent user arrives with workspace uid mapping (M3).
+  - Provenance is SLSA Build Level 2; the build is not in an isolated
+    reusable workflow (`sec-provenance` §3).
 - Agent CLIs are **installed at template build time from their official
   sources**, never redistributed from a private copy; users bring their own
   agent licence / API key.

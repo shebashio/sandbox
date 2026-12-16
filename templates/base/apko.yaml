@@ -1,0 +1,38 @@
+# The `base` sandbox template: a Wolfi root filesystem built with apko.
+#
+# This is a VM root filesystem, not a container image. sbx-init is injected at
+# /.sbx/sbx-init and boots as PID 1; the microVM is the isolation boundary.
+# Package versions are pinned in apko.lock.json (refresh: `make template-lock`).
+contents:
+  keyring:
+    - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  repositories:
+    - https://packages.wolfi.dev/os
+  packages:
+    - wolfi-baselayout
+    - busybox
+    - bash
+    - ca-certificates-bundle
+    - curl
+    - git
+    - jq
+    - openssh-client
+
+accounts:
+  run-as: "0"
+
+environment:
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  LANG: C.UTF-8
+
+cmd: /bin/bash -l
+
+archs:
+  - aarch64
+  - x86_64
+
+annotations:
+  org.opencontainers.image.title: sandbox-base
+  org.opencontainers.image.description: SHE BASH Sandbox base template
+  org.opencontainers.image.source: https://github.com/shebashio/sandbox
+  org.opencontainers.image.vendor: SHE BASH
