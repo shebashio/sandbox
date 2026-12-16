@@ -10,6 +10,8 @@ mod accounts;
 mod linux;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod tree;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod trust;
 
 #[cfg(target_os = "linux")]
 fn main() {

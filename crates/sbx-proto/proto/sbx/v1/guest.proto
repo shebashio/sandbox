@@ -17,6 +17,9 @@ service Guest {
   rpc PrepareWorkspaces(PrepareWorkspacesRequest) returns (PrepareWorkspacesResponse);
   // Sync filesystems and power the VM off.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+  // Write every dirty page to disk and return. sbxd calls it before saving
+  // the VM, so the disks are whole even if the saved state is never resumed.
+  rpc SyncDisks(SyncDisksRequest) returns (SyncDisksResponse);
 }
 
 message HealthRequest {}
@@ -30,6 +33,10 @@ message HealthResponse {
 message ShutdownRequest {}
 
 message ShutdownResponse {}
+
+message SyncDisksRequest {}
+
+message SyncDisksResponse {}
 
 message SyncClockRequest {
   // Host wall-clock time, nanoseconds since the Unix epoch.
@@ -48,6 +55,10 @@ message PrepareWorkspacesRequest {
   // mounted read-only at /run/sandbox/source and cloned (as the agent, onto
   // the state disk, once) to its target. mounts[0].read_only must be set.
   bool git_clone = 4;
+  // The sandbox's CA certificate (PEM). sbx-init writes it to
+  // /etc/sbx/ca.pem and adds it to the system bundle, so the guest trusts
+  // the gateway on the hosts it injects credentials for. Empty: none.
+  string ca_pem = 5;
 }
 
 // One virtio-fs share and where it goes.

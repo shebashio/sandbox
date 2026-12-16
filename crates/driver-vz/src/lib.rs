@@ -29,16 +29,16 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
     VZDiskImageStorageDeviceAttachment, VZFileHandleNetworkDeviceAttachment,
-    VZFileHandleSerialPortAttachment, VZGenericPlatformConfiguration, VZLinuxBootLoader,
-    VZSharedDirectory, VZSingleDirectoryShare, VZVirtioBlockDeviceConfiguration,
-    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
-    VZVirtioFileSystemDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
-    VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
-    VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtualMachine,
-    VZVirtualMachineConfiguration, VZVirtualMachineState,
+    VZFileHandleSerialPortAttachment, VZGenericMachineIdentifier, VZGenericPlatformConfiguration,
+    VZLinuxBootLoader, VZMACAddress, VZSharedDirectory, VZSingleDirectoryShare,
+    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+    VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
+    VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
+    VZVirtioSocketDeviceConfiguration, VZVirtioTraditionalMemoryBalloonDeviceConfiguration,
+    VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineState,
 };
 use sbx_driver::{
     BoxConn, Caps, Driver, DriverError, HostCheck, Result, StopMode, VmSpec, VmStatus,
@@ -49,6 +49,8 @@ use tracing::{debug, warn};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Saving and restoring move the guest's whole memory through a file.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A value that may be moved across threads but is only ever *used* on the
 /// driver's serial queue.
@@ -162,7 +164,12 @@ fn build_config(
 
         let cfg = VZVirtualMachineConfiguration::new();
         cfg.setBootLoader(Some(&boot));
-        cfg.setPlatform(&VZGenericPlatformConfiguration::new());
+        let platform = VZGenericPlatformConfiguration::new();
+        if let Some(path) = &spec.machine_id {
+            let id = machine_identifier(path)?;
+            platform.setMachineIdentifier(&id);
+        }
+        cfg.setPlatform(&platform);
         cfg.setCPUCount(spec.cpus as usize);
         cfg.setMemorySize(spec.memory_mib * 1024 * 1024);
 
@@ -243,8 +250,15 @@ fn build_config(
                 VZFileHandleNetworkDeviceAttachment::alloc(),
                 &handle,
             );
-            // The MAC defaults to a random locally administered address.
+            // A fixed MAC per sandbox, so a saved VM restores into the
+            // configuration it was saved from.
             let nic = VZVirtioNetworkDeviceConfiguration::new();
+            let mac = VZMACAddress::initWithString(
+                VZMACAddress::alloc(),
+                &NSString::from_str(&mac_for(&spec.id)),
+            )
+            .ok_or_else(|| backend("bad MAC address"))?;
+            nic.setMACAddress(&mac);
             nic.setAttachment(Some(&Retained::into_super(attachment)));
             cfg.setNetworkDevices(&NSArray::from_retained_slice(&[Retained::into_super(nic)]));
         }
@@ -253,6 +267,61 @@ fn build_config(
             .map_err(|e| backend(format!("invalid VM configuration: {}", ns_error_text(&e))))?;
         Ok(cfg)
     }
+}
+
+/// The VM's machine identifier, kept in `path` (owner-only) so every boot
+/// and restore of a sandbox presents the same platform. An unreadable or
+/// invalid file is replaced.
+fn machine_identifier(path: &std::path::Path) -> Result<Retained<VZGenericMachineIdentifier>> {
+    if let Ok(bytes) = std::fs::read(path) {
+        let data = NSData::with_bytes(&bytes);
+        // SAFETY: plain initializer on a fresh allocation; returns nil for
+        // data it does not recognise.
+        if let Some(id) = unsafe {
+            VZGenericMachineIdentifier::initWithDataRepresentation(
+                VZGenericMachineIdentifier::alloc(),
+                &data,
+            )
+        } {
+            return Ok(id);
+        }
+        warn!(path = %path.display(), "invalid machine identifier; making a new one");
+    }
+    // SAFETY: plain constructor and getter on an object created here.
+    let (id, bytes) = unsafe {
+        let id = VZGenericMachineIdentifier::new();
+        let bytes = id.dataRepresentation().to_vec();
+        (id, bytes)
+    };
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    std::io::Write::write_all(&mut f, &bytes)?;
+    Ok(id)
+}
+
+/// A locally administered unicast MAC derived from the sandbox id.
+fn mac_for(id: &str) -> String {
+    let mut b = [0u8; 6];
+    for (i, c) in id.bytes().enumerate() {
+        b[i % 6] = b[i % 6].wrapping_mul(31).wrapping_add(c);
+    }
+    b[0] = (b[0] & 0xfc) | 0x02;
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// How [`VzDriver::boot`] brings a VM up.
+enum Boot {
+    /// Cold boot from the kernel.
+    Start,
+    /// Resume from a file `saveMachineStateToURL` wrote.
+    Restore(std::path::PathBuf),
 }
 
 fn map_state(s: VZVirtualMachineState) -> VmStatus {
@@ -330,6 +399,145 @@ impl VzDriver {
         });
         state
     }
+
+    /// Creates the VM object for `id` from its spec and brings it up: a
+    /// cold boot, or a resume from a saved state.
+    async fn boot(&self, id: &str, how: Boot) -> Result<()> {
+        let (spec, old) = {
+            let vms = self.lock();
+            let e = vms
+                .get(id)
+                .ok_or_else(|| DriverError::NotFound(id.to_owned()))?;
+            (
+                e.spec.clone(),
+                e.vm.as_ref().map(|v| QueueBound(v.0.clone())),
+            )
+        };
+        if let Some(old) = &old {
+            match map_state(self.state_of(old)) {
+                VmStatus::Stopped | VmStatus::Error(_) => {}
+                VmStatus::Running => return Ok(()),
+                s => {
+                    return Err(DriverError::InvalidState {
+                        id: id.to_owned(),
+                        state: format!("{s:?}").to_lowercase(),
+                        action: "start",
+                        needed: "stopped",
+                    });
+                }
+            }
+        }
+
+        let (host_net, vm_net) = if spec.network {
+            let (host, vm) = sbx_driver::frame_socketpair()?;
+            (Some(host), Some(vm))
+        } else {
+            (None, None)
+        };
+        let restoring = matches!(how, Boot::Restore(_));
+        let (tx, rx) = oneshot::channel::<Result<QueueBound<Vm>>>();
+        let queue = self.queue.clone();
+        self.queue.exec_async(move || {
+            let reply = std::sync::Arc::new(once(tx));
+            let cfg = match build_config(&spec, vm_net) {
+                Ok(c) => c,
+                Err(e) => return reply(Err(e)),
+            };
+            // SAFETY: we are on `queue`, the queue the VM is bound to; the
+            // configuration was validated above.
+            let vm = unsafe {
+                VZVirtualMachine::initWithConfiguration_queue(
+                    VZVirtualMachine::alloc(),
+                    &cfg,
+                    &queue,
+                )
+            };
+            let started = vm.clone();
+            match how {
+                Boot::Start => {
+                    let handler =
+                        RcBlock::new(move |err: *mut NSError| match error_ptr_text(err) {
+                            None => reply(Ok(QueueBound(started.clone()))),
+                            Some(msg) => {
+                                reply(Err(backend(format!("VM failed to start: {msg}"))));
+                            }
+                        });
+                    // SAFETY: on the VM's queue; the block is retained by the
+                    // framework until it has been called.
+                    unsafe { vm.startWithCompletionHandler(&handler) };
+                }
+                Boot::Restore(path) => {
+                    let url = match path_str(&path) {
+                        Ok(p) => NSURL::fileURLWithPath(&NSString::from_str(p)),
+                        Err(e) => return reply(Err(e)),
+                    };
+                    let handler = RcBlock::new(move |err: *mut NSError| {
+                        if let Some(msg) = error_ptr_text(err) {
+                            return reply(Err(backend(format!("VM failed to restore: {msg}"))));
+                        }
+                        // A restored VM comes back paused.
+                        let reply = reply.clone();
+                        let resumed = started.clone();
+                        let resume =
+                            RcBlock::new(move |err: *mut NSError| match error_ptr_text(err) {
+                                None => reply(Ok(QueueBound(resumed.clone()))),
+                                Some(msg) => {
+                                    reply(Err(backend(format!("VM failed to resume: {msg}"))));
+                                }
+                            });
+                        // SAFETY: completion blocks run on the VM's queue;
+                        // the block is retained until called.
+                        unsafe { started.resumeWithCompletionHandler(&resume) };
+                    });
+                    // SAFETY: on the VM's queue; block retained until called.
+                    unsafe { vm.restoreMachineStateFromURL_completionHandler(&url, &handler) };
+                }
+            }
+        });
+        let timeout = if restoring {
+            SAVE_TIMEOUT
+        } else {
+            START_TIMEOUT
+        };
+        let vm = recv(rx, timeout, "starting VM").await??;
+        debug!(sandbox = id, restored = restoring, "VM started");
+        let replaced = {
+            let mut vms = self.lock();
+            let e = vms
+                .get_mut(id)
+                .ok_or_else(|| DriverError::NotFound(id.to_owned()))?;
+            e.network = host_net;
+            e.vm.replace(vm)
+        };
+        if let Some(r) = replaced {
+            self.release_on_queue(r);
+        }
+        Ok(())
+    }
+
+    /// Calls one completion-handler method on a VM, on its queue, and waits.
+    async fn vm_call<F>(
+        &self,
+        vm: QueueBound<Vm>,
+        what: &str,
+        timeout: Duration,
+        call: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&VZVirtualMachine, &block2::DynBlock<dyn Fn(*mut NSError)>) + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel::<Option<String>>();
+        self.queue.exec_async(move || {
+            let vm = vm;
+            let reply = once(tx);
+            let handler = RcBlock::new(move |err: *mut NSError| reply(error_ptr_text(err)));
+            call(&vm.0, &handler);
+        });
+        match recv(rx, timeout, what).await? {
+            None => Ok(()),
+            Some(msg) => Err(backend(format!("{what}: {msg}"))),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -341,7 +549,7 @@ impl Driver for VzDriver {
     fn capabilities(&self) -> Caps {
         Caps {
             vsock: true,
-            save_state: false,
+            save_state: true,
             shared_dirs: true,
             network: true,
         }
@@ -389,77 +597,81 @@ impl Driver for VzDriver {
     }
 
     async fn start(&self, id: &str) -> Result<()> {
-        let (spec, old) = {
-            let vms = self.lock();
-            let e = vms
-                .get(id)
-                .ok_or_else(|| DriverError::NotFound(id.to_owned()))?;
-            (
-                e.spec.clone(),
-                e.vm.as_ref().map(|v| QueueBound(v.0.clone())),
-            )
-        };
-        if let Some(old) = &old {
-            match map_state(self.state_of(old)) {
-                VmStatus::Stopped | VmStatus::Error(_) => {}
-                VmStatus::Running => return Ok(()),
-                s => {
-                    return Err(DriverError::InvalidState {
-                        id: id.to_owned(),
-                        state: format!("{s:?}").to_lowercase(),
-                        action: "start",
-                        needed: "stopped",
-                    });
-                }
-            }
-        }
+        self.boot(id, Boot::Start).await
+    }
 
-        let (host_net, vm_net) = if spec.network {
-            let (host, vm) = sbx_driver::frame_socketpair()?;
-            (Some(host), Some(vm))
-        } else {
-            (None, None)
-        };
-        let (tx, rx) = oneshot::channel::<Result<QueueBound<Vm>>>();
-        let queue = self.queue.clone();
-        self.queue.exec_async(move || {
-            let reply = once(tx);
-            let cfg = match build_config(&spec, vm_net) {
-                Ok(c) => c,
-                Err(e) => return reply(Err(e)),
-            };
-            // SAFETY: we are on `queue`, the queue the VM is bound to; the
-            // configuration was validated above.
-            let vm = unsafe {
-                VZVirtualMachine::initWithConfiguration_queue(
-                    VZVirtualMachine::alloc(),
-                    &cfg,
-                    &queue,
-                )
-            };
-            let started = vm.clone();
-            let handler = RcBlock::new(move |err: *mut NSError| match error_ptr_text(err) {
-                None => reply(Ok(QueueBound(started.clone()))),
-                Some(msg) => reply(Err(backend(format!("VM failed to start: {msg}")))),
+    async fn save(&self, id: &str, path: &std::path::Path) -> Result<()> {
+        let vm = self.vm(id)?.ok_or_else(|| DriverError::InvalidState {
+            id: id.to_owned(),
+            state: "stopped".into(),
+            action: "save",
+            needed: "running",
+        })?;
+        if map_state(self.state_of(&vm)) != VmStatus::Running {
+            return Err(DriverError::InvalidState {
+                id: id.to_owned(),
+                state: "not running".into(),
+                action: "save",
+                needed: "running",
             });
-            // SAFETY: on the VM's queue; the block is retained by the
-            // framework until it has been called.
-            unsafe { vm.startWithCompletionHandler(&handler) };
-        });
-        let vm = recv(rx, START_TIMEOUT, "starting VM").await??;
-        debug!(sandbox = id, "VM started");
-        let replaced = {
-            let mut vms = self.lock();
-            let e = vms
-                .get_mut(id)
-                .ok_or_else(|| DriverError::NotFound(id.to_owned()))?;
-            e.network = host_net;
-            e.vm.replace(vm)
-        };
-        if let Some(r) = replaced {
-            self.release_on_queue(r);
         }
+        let path = path_str(path)?.to_owned();
+        self.vm_call(
+            QueueBound(vm.0.clone()),
+            "pausing VM",
+            STOP_TIMEOUT,
+            |vm, h| {
+                // SAFETY: on the VM's queue; block retained until called.
+                unsafe { vm.pauseWithCompletionHandler(h) }
+            },
+        )
+        .await?;
+        let saved = self
+            .vm_call(
+                QueueBound(vm.0.clone()),
+                "saving VM",
+                SAVE_TIMEOUT,
+                move |vm, h| {
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
+                    // SAFETY: on the VM's queue; block retained until called.
+                    unsafe { vm.saveMachineStateToURL_completionHandler(&url, h) }
+                },
+            )
+            .await;
+        if let Err(e) = saved {
+            // A failed save leaves the VM paused; carry on as before.
+            let _ = self
+                .vm_call(
+                    QueueBound(vm.0.clone()),
+                    "resuming VM",
+                    STOP_TIMEOUT,
+                    |vm, h| {
+                        // SAFETY: on the VM's queue; block retained until called.
+                        unsafe { vm.resumeWithCompletionHandler(h) }
+                    },
+                )
+                .await;
+            return Err(e);
+        }
+        self.vm_call(
+            QueueBound(vm.0.clone()),
+            "stopping VM",
+            STOP_TIMEOUT,
+            |vm, h| {
+                // SAFETY: on the VM's queue; block retained until called.
+                unsafe { vm.stopWithCompletionHandler(h) }
+            },
+        )
+        .await?;
+        if let Some(e) = self.lock().get_mut(id) {
+            e.network = None;
+        }
+        debug!(sandbox = id, "VM saved");
         Ok(())
+    }
+
+    async fn restore(&self, id: &str, path: &std::path::Path) -> Result<()> {
+        self.boot(id, Boot::Restore(path.to_owned())).await
     }
 
     async fn stop(&self, id: &str, mode: StopMode) -> Result<()> {

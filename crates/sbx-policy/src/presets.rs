@@ -63,6 +63,7 @@ pub const BALANCED: &[&str] = &[
     "registry-1.docker.io",
     "auth.docker.io",
     "production.cloudflare.docker.com",
+    "production.cloudfront.docker.com",
     "ghcr.io",
     "cgr.dev",
     "quay.io",

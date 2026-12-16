@@ -9,7 +9,7 @@ use hyper_util::rt::TokioIo;
 use sbx_driver::{Driver, StopMode, VmStatus};
 use sbx_proto::v1::{
     ExecInput, ExecStart, HealthRequest, PrepareWorkspacesRequest, ShutdownRequest,
-    SyncClockRequest, exec_input, exec_output, guest_client::GuestClient,
+    SyncClockRequest, SyncDisksRequest, exec_input, exec_output, guest_client::GuestClient,
 };
 use tonic::transport::{Channel, Endpoint};
 use tracing::{info, warn};
@@ -101,6 +101,21 @@ pub async fn prepare_workspaces(
         .map_err(|s| Error::Unavailable(format!("cannot set up workspaces: {}", s.message())))?;
     info!(event = "guest.workspaces", vm = %id, mounts = n, uid, gid, git_clone);
     Ok(())
+}
+
+/// Has the guest write all dirty pages to disk.
+pub async fn sync_disks(driver: &Arc<dyn Driver>, id: &str, timeout: Duration) -> Result<()> {
+    let mut g = client(driver, id).await?;
+    match tokio::time::timeout(timeout, g.sync_disks(SyncDisksRequest {})).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(s)) => Err(Error::Unavailable(format!(
+            "guest disk sync failed: {}",
+            s.message()
+        ))),
+        Err(_) => Err(Error::Unavailable(format!(
+            "guest disk sync timed out after {timeout:?}"
+        ))),
+    }
 }
 
 /// The result of [`run`].

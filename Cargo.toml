@@ -10,6 +10,7 @@ members = [
   "crates/sbx-image",
   "crates/sbx-policy",
   "crates/sbx-gateway",
+  "crates/sbx-audit",
 ]
 # Coverage-guided fuzzing needs nightly; its own crate and lockfile (see fuzz/).
 exclude = ["fuzz"]
@@ -34,6 +35,19 @@ dispatch2 = "0.3.1"
 futures = "0.3.34"
 hex = "0.4.3"
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+# Vetted with Sonatype on 2026-12-16 (all policy-compliant). Already in the
+# tree through oci-client/reqwest except rcgen; aws-lc-rs is the one crypto
+# provider, as for the rest of rustls here.
+base64 = "0.22.1"
+bytes = "1.12.2"
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "client", "server"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+rustls = "0.23.49"
+rustls-platform-verifier = "0.7.1"
+security-framework = "3.7.0"
+tokio-rustls = "0.26.6"
 libc = "0.2.191"
 nix = { version = "0.32.0", features = ["fs", "ioctl", "mount", "process", "reboot", "signal", "socket", "term", "hostname", "time", "user"] }
 objc2 = "0.6.5"
@@ -58,12 +72,19 @@ tonic-prost-build = "0.14.11"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+# Vetted with Sonatype on 2026-12-16 (all policy-compliant, Apache-2.0). OTLP
+# over HTTP/protobuf with the blocking reqwest client: the SDK's batch
+# processor exports from its own thread, outside any tokio runtime.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["logs"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["logs"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["logs", "http-proto", "reqwest-blocking-client"] }
 
 sbx-proto = { path = "crates/sbx-proto" }
 sbx-driver = { path = "crates/sbx-driver" }
 sbx-image = { path = "crates/sbx-image" }
 sbx-policy = { path = "crates/sbx-policy" }
 sbx-gateway = { path = "crates/sbx-gateway" }
+sbx-audit = { path = "crates/sbx-audit" }
 driver-vz = { path = "crates/driver-vz" }
 
 [workspace.lints.rust]

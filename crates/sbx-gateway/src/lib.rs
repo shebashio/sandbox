@@ -39,8 +39,10 @@
 mod dns;
 mod events;
 mod filter;
+mod intercept;
 mod sni;
 mod stack;
+pub mod tls;
 mod upstream;
 
 use std::fmt::Debug;
@@ -59,6 +61,7 @@ pub mod fuzzing;
 
 pub use dns::FAKE_POOL;
 pub use events::{ConnEvent, EventSink, NoEvents, RuleRef};
+pub use intercept::{Binding, Credentials, HTTPS_PORT, Interception, swap};
 pub use upstream::{Conn, HostNetwork, Upstream};
 
 /// The guest's address.
@@ -95,6 +98,9 @@ pub struct Config {
     pub upstream: Arc<dyn Upstream>,
     /// Every refused lookup, refused connection and finished connection.
     pub events: Arc<dyn EventSink>,
+    /// Credential injection, for the hosts the sandbox has secrets for.
+    /// `None` relays every connection untouched.
+    pub interception: Option<Interception>,
 }
 
 /// Host connections waiting to be opened into the guest, per gateway.

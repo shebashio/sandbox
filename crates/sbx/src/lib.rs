@@ -3,12 +3,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod exec;
 pub mod git;
+pub mod launchd;
 pub mod mounts;
 pub mod policy;
 pub mod ports;
 pub mod remote_helper;
+pub mod secrets;
 
 use std::path::{Path, PathBuf};
 
@@ -16,7 +19,7 @@ use anyhow::{Context, Result, anyhow};
 use hyper_util::rt::TokioIo;
 use sbx_proto::v1::{
     Sandbox, StartRequest, State, policies_client::PoliciesClient,
-    sandboxes_client::SandboxesClient, system_client::SystemClient,
+    sandboxes_client::SandboxesClient, secrets_client::SecretsClient, system_client::SystemClient,
 };
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint};
@@ -26,6 +29,7 @@ use tonic::transport::{Channel, Endpoint};
 pub struct Client {
     pub sandboxes: SandboxesClient<Channel>,
     pub policies: PoliciesClient<Channel>,
+    pub secrets: SecretsClient<Channel>,
     pub system: SystemClient<Channel>,
 }
 
@@ -58,6 +62,7 @@ pub async fn connect(socket: &Path) -> Result<Client> {
     Ok(Client {
         sandboxes: SandboxesClient::new(channel.clone()),
         policies: PoliciesClient::new(channel.clone()),
+        secrets: SecretsClient::new(channel.clone()),
         system: SystemClient::new(channel),
     })
 }

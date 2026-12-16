@@ -108,19 +108,32 @@ Slice 4 — inbound ports
 Later (not M4): approval requests for blocked hosts (Docker's balanced/deny-all flow), UDP egress (experimental in Docker), HTTP method/path rules and TLS termination (M5, with credentials).
 
 ## M5 — Credentials · LAB-8
-- [ ] Keychain-backed `sbx secret set/ls/rm`
-- [ ] Per-sandbox CA (`rcgen`), placeholder env vars, `rustls` header swap for named hosts only
-- [ ] Tests: secret never appears in guest env, disk, or logs
+- [x] Keychain-backed `sbx secret set/ls/rm` (global or `--sandbox`; file store with `SBX_SECRET_STORE=file`, the Linux default)
+- [x] Per-sandbox CA (`rcgen`), placeholder env vars, `rustls` header swap for named hosts only (HTTPS on 443, per connection; 403 for a placeholder in the URL or an unbound header)
+- [x] Tests: secret never appears in guest env, disk, or logs (daemon e2e with the fake driver, gateway e2e over smoltcp, hardware smoke against api.github.com with a fake token)
+
+Later (not M5): custom services, response scanning for echoed values, HTTP/2 to intercepted hosts, Secrets Manager / Vault for hosted.
 
 ## M6 — Private Docker + agent templates · LAB-9
-- [ ] dockerd in guest supervised by `sbx-init`
-- [ ] `claude`, `codex`, `gemini` templates; `sbx run claude .` end-to-end
+- [x] dockerd in guest supervised by `sbx-init` (container kernel config; socket for the agent's group; clean stop; restart with backoff)
+- [x] `claude`, `codex`, `gemini` templates; `sbx run claude .` end-to-end (`templates/agent` image, CLIs installed from the vendor's npm package on first run; `make smoke-agent` on Apple Silicon)
+
+Later (not M6): pin the agent image by digest if we stop following `latest`; `copilot` and `polyglot` templates; `sbx template ls|pull|build`.
 
 ## M7 — Ship macOS v1 · LAB-10
-- [ ] VM state save/restore for fast resume; `stop/start`
-- [ ] launchd agent, signed + notarized `.pkg`, Homebrew tap
-- [ ] Attested release pipeline (`sec-provenance`)
-- [ ] Hash-chained audit log + OTel export
+- [x] VM state save/restore for fast resume; `stop/start`
+  - `stop` syncs guest disks, saves (`vm.state`, `0600`, fingerprinted), stops; `start` restores once, else cold-boots; `stop --force` saves nothing
+  - persistent machine identifier + MAC per sandbox; restore needs the session unlocked (Secure Enclave key)
+  - verified: resume 283 ms with tmpfs kept (unlocked); smokes check the cold-boot fallback while locked
+- [x] launchd agent, signed + notarized `.pkg`, Homebrew tap
+  - `sbx daemon install|uninstall|status [--print]` (per-user LaunchAgent, Aqua session); plist checked with `plutil` in tests, not loaded
+  - `make pkg`: tarball + `.pkg` + formula + SHA256SUMS; ad hoc locally, Developer ID + notarization from env; packaged binaries boot a VM from an unpacked prefix
+  - needs from Austin: Developer ID Application/Installer certs + notary credentials as secrets; a `shebashio/homebrew-tap` repo
+- [x] Attested release pipeline (`sec-provenance`)
+  - `release.yml` on `v*` tags: guest (ubuntu-24.04-arm) → package (macos-15, signing required for tags) → `actions/attest` → verify → draft release; actionlint clean; not run yet (no tag pushed)
+- [x] Hash-chained audit log + OTel export
+  - `sbx-audit`: tracing layer with its own filter → `$SBX_HOME/audit/audit.jsonl` (SHA-256 chain, fixed member order, rotation at 64 MiB, torn-tail recovery, corrupt tail refused); `sbx audit verify [--json]`
+  - OTLP logs over HTTP/protobuf (`--otlp-endpoint` / `OTEL_EXPORTER_OTLP_*`) with seq/hash/prev attributes; opentelemetry 0.33.1 vetted with Sonatype
 
 ## Later
 - [ ] `kvm` driver (Firecracker / Cloud Hypervisor) for Linux
@@ -144,3 +157,11 @@ Open, not blocking M2:
 - Org Chainguard registry (`cgr.dev/shebash.io`) needs a pull token; the build uses public `cgr.dev/chainguard/wolfi-base` pinned by digest.
 - Base template has no `mount` binary, so a guest-root remount of a `:ro` share can't be smoke-tested; the VZ share is created read-only regardless.
 - `sbx` is also the name of Docker's sandbox CLI; revisit before public release.
+
+### M7 (2026-12-16)
+Verified on Apple Silicon, macOS 27.2: `make lint test deny` green (193 tests), `make smoke` and `make smoke-agent` PASS, `make pkg` builds, and the packaged (release, ad hoc signed) binaries boot a VM from an unpacked prefix with the audit chain intact.
+
+- Fast resume: stop → start 283 ms with tmpfs intact when the session is unlocked. With the screen locked, Virtualization cannot use its Secure Enclave key for the saved state (SEP error -25308, reported as "permission denied"), so start cold-boots; both smokes check that fallback when locked. The resume of a running Docker container (agent smoke) was verified only through that fallback overnight; rerun `make smoke-agent` unlocked to see the container survive.
+- Audit log: chain, rotation, torn-tail recovery and tamper detection unit-tested; vm-smoke checks `sbx audit verify`, the expected event kinds, owner-only mode, and that a stored secret's value is absent.
+- launchd agent: plist generated and linted (`plutil`) in tests; not loaded on this Mac.
+- Release workflow: actionlint clean; not run (no tag pushed). Signing and notarization need Developer ID certificates and notary credentials as repository secrets; the tap needs a `shebashio/homebrew-tap` repository.

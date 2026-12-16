@@ -53,6 +53,8 @@ pub struct Entry {
     pub bytes_down: u64,
     /// Every connection's time open, added up.
     pub duration: Duration,
+    /// Services whose stored secret the gateway sent for these connections.
+    pub secrets: std::collections::BTreeSet<String>,
 }
 
 impl Entry {
@@ -72,6 +74,7 @@ impl Entry {
             bytes_up: 0,
             bytes_down: 0,
             duration: Duration::ZERO,
+            secrets: std::collections::BTreeSet::new(),
         }
     }
 
@@ -89,6 +92,7 @@ impl Entry {
         if ev.sni.is_some() {
             self.sni.clone_from(&ev.sni);
         }
+        self.secrets.extend(ev.secrets.iter().cloned());
     }
 
     /// The entry for one event on its own, as a follower sees it.
@@ -224,6 +228,7 @@ mod tests {
             host: host.into(),
             port,
             sni: None,
+            secrets: Vec::new(),
             allowed,
             rule: allowed.then(|| RuleRef {
                 id: "r1".into(),

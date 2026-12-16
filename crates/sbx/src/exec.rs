@@ -71,6 +71,9 @@ pub struct Session {
     pub user: String,
     /// Working directory; empty means the primary workspace.
     pub cwd: String,
+    /// Start the template's agent (`sbx run claude`), `argv` being its
+    /// arguments; ignored for templates that are not agents.
+    pub agent: bool,
 }
 
 /// Runs `session` in `sandbox`, wiring local stdio to it. Returns the
@@ -85,6 +88,7 @@ pub async fn run(
         tty,
         user,
         cwd,
+        agent,
     } = session;
     let (tx, rx) = mpsc::channel::<ExecInput>(64);
     tx.send(msg(Input::Start(ExecStart {
@@ -95,6 +99,7 @@ pub async fn run(
         tty,
         size: if tty { window_size() } else { None },
         user,
+        agent,
     })))
     .await?;
 

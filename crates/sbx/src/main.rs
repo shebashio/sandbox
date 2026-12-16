@@ -30,8 +30,9 @@ struct Cli {
 enum Cmd {
     /// Create or resume the sandbox for a folder and attach to it.
     Run {
-        /// Template: a built-in name (`base`) or an OCI image reference,
-        /// ideally pinned by digest (`registry/repo@sha256:…`).
+        /// Template: a built-in name (`base`, or an agent: `claude`,
+        /// `codex`, `gemini`) or an OCI image reference, ideally pinned by
+        /// digest (`registry/repo@sha256:…`).
         #[arg(default_value = "base")]
         template: String,
         /// Workspaces: the first is the primary (default: the current
@@ -61,7 +62,8 @@ enum Cmd {
         /// Working directory in the sandbox (default: the primary workspace).
         #[arg(short = 'w', long)]
         workdir: Option<String>,
-        /// Command to run instead of a login shell.
+        /// Command to run instead of a login shell; for an agent template,
+        /// arguments for the agent (`sbx run claude . -- --continue`).
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -112,6 +114,21 @@ enum Cmd {
         #[command(subcommand)]
         cmd: sbx::policy::PolicyCmd,
     },
+    /// Credentials kept on the host; sandboxes only see placeholders.
+    Secret {
+        #[command(subcommand)]
+        cmd: sbx::secrets::SecretCmd,
+    },
+    /// Run sbxd as a launchd agent (starts at login, restarts on crash).
+    Daemon {
+        #[command(subcommand)]
+        cmd: sbx::launchd::DaemonCmd,
+    },
+    /// The daemon's tamper-evident audit log.
+    Audit {
+        #[command(subcommand)]
+        cmd: sbx::audit::AuditCmd,
+    },
     /// Check that this machine can run sandboxes.
     Doctor,
 }
@@ -134,6 +151,7 @@ impl SessionArgs {
             tty,
             user: self.user.unwrap_or_default(),
             cwd: self.workdir.unwrap_or_default(),
+            agent: false,
         }
     }
 }
@@ -215,6 +233,13 @@ fn unlink_clone(s: &Sandbox) {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
+    match cli.cmd {
+        Cmd::Audit { cmd } => {
+            return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
+        }
+        Cmd::Daemon { cmd } => return sbx::launchd::run(cli.home.as_deref(), cmd),
+        _ => {}
+    }
     let socket = socket_for(cli.home.as_deref())?;
     if let Cmd::Doctor = cli.cmd {
         return doctor(&socket).await;
@@ -269,6 +294,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 tty: auto_tty(),
                 user: String::new(),
                 cwd: workdir.unwrap_or_default(),
+                agent: true,
             };
             Ok(exec::run(&mut c.sandboxes, &s.id, session).await?.code)
         }
@@ -348,7 +374,8 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Port { cmd } => sbx::ports::run(&mut c, cmd).await,
         Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
-        Cmd::Doctor => unreachable!("handled above"),
+        Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
+        Cmd::Doctor | Cmd::Audit { .. } | Cmd::Daemon { .. } => unreachable!("handled above"),
     }
 }
 

@@ -22,7 +22,8 @@ use futures::Stream;
 use sbx_proto::v1::{
     ExecExited, ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse,
     PrepareWorkspacesRequest, PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse,
-    SyncClockRequest, SyncClockResponse, exec_input, exec_output,
+    SyncClockRequest, SyncClockResponse, SyncDisksRequest, SyncDisksResponse, exec_input,
+    exec_output,
     guest_server::{Guest, GuestServer},
 };
 use tokio::sync::mpsc;
@@ -37,6 +38,8 @@ pub struct FakeDriver {
     vms: Arc<Mutex<Vms>>,
     prepared: Arc<Mutex<Prepared>>,
     nets: Mutex<HashMap<String, Net>>,
+    /// Whether to offer save/restore ([`FakeDriver::with_save_state`]).
+    save_state: bool,
 }
 
 type Vms = HashMap<String, (VmSpec, VmStatus)>;
@@ -54,10 +57,29 @@ impl FakeDriver {
         Self::default()
     }
 
+    /// Offers [`Driver::save`]/[`Driver::restore`]: the "state" file names
+    /// the VM, and a restore from another VM's file fails as a real one
+    /// would.
+    #[must_use]
+    pub fn with_save_state(mut self) -> Self {
+        self.save_state = true;
+        self
+    }
+
+    fn state_tag(id: &str) -> String {
+        format!("sbx-fake-state {id}\n")
+    }
+
     /// The last `PrepareWorkspaces` a VM's guest received, for tests.
     pub fn prepared(&self, id: &str) -> Option<PrepareWorkspacesRequest> {
         let p = self.prepared.lock().unwrap_or_else(|p| p.into_inner());
         p.get(id).cloned()
+    }
+
+    /// Forgets the last `PrepareWorkspaces` for a VM, for tests.
+    pub fn forget_prepared(&self, id: &str) {
+        let mut p = self.prepared.lock().unwrap_or_else(|p| p.into_inner());
+        p.remove(id);
     }
 
     /// The guest end of a running VM's network device, for a test to play
@@ -98,7 +120,7 @@ impl Driver for FakeDriver {
     fn capabilities(&self) -> Caps {
         Caps {
             vsock: true,
-            save_state: false,
+            save_state: self.save_state,
             shared_dirs: true,
             network: true,
         }
@@ -160,6 +182,36 @@ impl Driver for FakeDriver {
         let mut nets = self.nets.lock().unwrap_or_else(|p| p.into_inner());
         nets.remove(id);
         Ok(())
+    }
+
+    async fn save(&self, id: &str, path: &std::path::Path) -> Result<()> {
+        if !self.save_state {
+            return Err(DriverError::Unsupported("saving VM state".into()));
+        }
+        self.with_vm(id, |s| match s {
+            VmStatus::Running => Ok(()),
+            other => Err(DriverError::InvalidState {
+                id: id.to_owned(),
+                state: state_name(other),
+                action: "save",
+                needed: "running",
+            }),
+        })?;
+        std::fs::write(path, Self::state_tag(id))?;
+        self.stop(id, StopMode::Force).await
+    }
+
+    async fn restore(&self, id: &str, path: &std::path::Path) -> Result<()> {
+        if !self.save_state {
+            return Err(DriverError::Unsupported("restoring VM state".into()));
+        }
+        if std::fs::read_to_string(path)? != Self::state_tag(id) {
+            return Err(DriverError::Backend(format!(
+                "{} is not VM {id}'s saved state",
+                path.display()
+            )));
+        }
+        self.start(id).await
     }
 
     async fn status(&self, id: &str) -> Result<VmStatus> {
@@ -279,6 +331,15 @@ impl Guest for FakeGuest {
             let _ = tx
                 .send(out(exec_output::Output::Stdout(banner.into_bytes())))
                 .await;
+            // `env` prints the environment it was given, like the real one.
+            if start.argv == ["env"] {
+                let mut vars: Vec<_> = start.env.iter().collect();
+                vars.sort();
+                let text: String = vars.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+                let _ = tx
+                    .send(out(exec_output::Output::Stdout(text.into_bytes())))
+                    .await;
+            }
             while let Ok(Some(msg)) = input.message().await {
                 match msg.input {
                     Some(exec_input::Input::Stdin(b)) => {
@@ -318,6 +379,13 @@ impl Guest for FakeGuest {
         Ok(Response::new(PrepareWorkspacesResponse {}))
     }
 
+    async fn sync_disks(
+        &self,
+        _req: Request<SyncDisksRequest>,
+    ) -> std::result::Result<Response<SyncDisksResponse>, Status> {
+        Ok(Response::new(SyncDisksResponse {}))
+    }
+
     async fn shutdown(
         &self,
         _req: Request<ShutdownRequest>,
@@ -346,6 +414,7 @@ mod tests {
             shares: Vec::new(),
             console_log: "/c".into(),
             network: false,
+            machine_id: None,
         }
     }
 

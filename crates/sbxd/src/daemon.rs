@@ -18,6 +18,7 @@ use crate::connlog::ConnLog;
 use crate::paths::Paths;
 use crate::policy::PolicyStore;
 use crate::ports::{self, Port};
+use crate::secrets::{self, SecretStore};
 use crate::store::{Record, Store, StoreError};
 use crate::templates::Templates;
 use crate::{guest, workspaces};
@@ -31,9 +32,25 @@ const MAX_MEMORY_MIB: u64 = 64 * 1024;
 /// Per-sandbox disk files, inside the sandbox's directory.
 const ROOT_DISK: &str = "root.img";
 const STATE_DISK: &str = "state.img";
+/// The sandbox's own CA (see `secrets`), inside its directory. The key
+/// never leaves the host.
+const CA_CERT: &str = "ca.pem";
+const CA_KEY: &str = "ca.key";
 
+/// Where the guest finds the sandbox CA (sbx-init writes it there and adds
+/// it to the system bundle), and the variables that point tools at it.
+pub const GUEST_CA_FILE: &str = "/etc/sbx/ca.pem";
+const GUEST_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+/// A stopped sandbox's saved VM (memory and devices, for fast resume), and
+/// the fingerprint of the VM spec it was saved with.
+const VM_STATE: &str = "vm.state";
+/// The VM's platform identity (see `VmSpec::machine_id`).
+const MACHINE_ID: &str = "machine-id";
+const VM_STATE_SPEC: &str = "vm.state.spec";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -45,6 +62,8 @@ pub enum Error {
     Driver(#[from] DriverError),
     #[error("{0}")]
     Precondition(String),
+    #[error("{0}")]
+    NotFound(String),
     #[error("{0}")]
     Unavailable(String),
     #[error("{context}: {source}")]
@@ -151,6 +170,11 @@ pub struct Daemon {
     /// The egress gateway and port listeners of each running sandbox.
     running: Mutex<HashMap<String, Running>>,
     upstream: Arc<dyn Upstream>,
+    /// Stored secrets, for the gateways and for sandbox environments.
+    pub secrets: Arc<dyn SecretStore>,
+    /// Verifies real servers when the gateway re-encrypts a request that
+    /// carries a secret.
+    upstream_tls: Arc<rustls::ClientConfig>,
     /// Serialises lifecycle operations per sandbox id.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -243,6 +267,11 @@ impl Daemon {
     ) -> Result<Self> {
         let store = Store::load(&paths.state_file)?;
         let policy = Arc::new(PolicyStore::load(&paths.policy_file)?);
+        let prefer_file = std::env::var("SBX_SECRET_STORE").is_ok_and(|v| v == "file");
+        let secrets = secrets::default_store(paths.secrets_file.clone(), prefer_file);
+        let upstream_tls = Arc::new(platform_tls().map_err(|e| {
+            Error::Unavailable(format!("cannot load the host's TLS trust settings: {e}"))
+        })?);
         Ok(Self {
             paths,
             driver,
@@ -252,8 +281,80 @@ impl Daemon {
             store,
             running: Mutex::new(HashMap::new()),
             upstream: Arc::new(HostNetwork),
+            secrets,
+            upstream_tls,
             locks: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Uses another secret store (tests).
+    pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
+        self.secrets = store;
+        self
+    }
+
+    /// Uses another upstream network and TLS trust (tests).
+    pub fn with_upstream(
+        mut self,
+        upstream: Arc<dyn Upstream>,
+        upstream_tls: Arc<rustls::ClientConfig>,
+    ) -> Self {
+        self.upstream = upstream;
+        self.upstream_tls = upstream_tls;
+        self
+    }
+
+    /// The sandbox's CA, made the first time it is needed.
+    pub fn sandbox_ca(&self, id: &str) -> Result<sbx_gateway::tls::CaPem> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = self.paths.sandbox_dir(id);
+        let (cert_path, key_path) = (dir.join(CA_CERT), dir.join(CA_KEY));
+        if let (Ok(cert), Ok(key)) = (
+            std::fs::read_to_string(&cert_path),
+            std::fs::read_to_string(&key_path),
+        ) {
+            return Ok(sbx_gateway::tls::CaPem { cert, key });
+        }
+        let ca = sbx_gateway::tls::generate_ca(id)
+            .map_err(|e| Error::Unavailable(format!("making the sandbox CA: {e}")))?;
+        std::fs::create_dir_all(&dir).map_err(io_err("creating the sandbox directory"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&key_path)
+            .map_err(io_err("writing the sandbox CA key"))?;
+        f.write_all(ca.key.as_bytes())
+            .map_err(io_err("writing the sandbox CA key"))?;
+        std::fs::write(&cert_path, &ca.cert).map_err(io_err("writing the sandbox CA"))?;
+        info!(event = "sandbox.ca", sandbox = %id, "made the sandbox CA");
+        Ok(ca)
+    }
+
+    /// Environment every process in the sandbox gets: where its CA is, and
+    /// a placeholder for each service it has a secret for.
+    pub async fn sandbox_env(&self, id: &str) -> Vec<(String, String)> {
+        let mut env: Vec<(String, String)> = [
+            ("NODE_EXTRA_CA_CERTS", GUEST_CA_FILE),
+            ("SSL_CERT_FILE", GUEST_CA_BUNDLE),
+            ("REQUESTS_CA_BUNDLE", GUEST_CA_BUNDLE),
+            ("CURL_CA_BUNDLE", GUEST_CA_BUNDLE),
+            ("GIT_SSL_CAINFO", GUEST_CA_BUNDLE),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let store = self.secrets.clone();
+        let id = id.to_owned();
+        // A keychain read can block.
+        if let Ok(placeholders) =
+            tokio::task::spawn_blocking(move || secrets::placeholder_env(&*store, &id)).await
+        {
+            env.extend(placeholders);
+        }
+        env
     }
 
     fn live(&self) -> std::sync::MutexGuard<'_, HashMap<String, Running>> {
@@ -266,6 +367,9 @@ impl Daemon {
     /// reported in `sbx port ls`; it does not stop the sandbox starting.
     async fn attach_gateway(&self, rec: &Record) -> Result<()> {
         let frames = self.driver.take_network(&rec.id).await?;
+        let ca = self.sandbox_ca(&rec.id)?;
+        let authority = sbx_gateway::tls::Authority::new(&rec.id, &ca)
+            .map_err(|e| Error::Unavailable(format!("loading the sandbox CA: {e}")))?;
         let gateway = Gateway::spawn(
             frames,
             sbx_gateway::Config {
@@ -273,6 +377,11 @@ impl Daemon {
                 policy: self.policy.clone(),
                 upstream: self.upstream.clone(),
                 events: self.connlog.clone(),
+                interception: Some(sbx_gateway::Interception {
+                    credentials: Arc::new(secrets::StoreCredentials(self.secrets.clone())),
+                    authority: Arc::new(authority),
+                    upstream_tls: self.upstream_tls.clone(),
+                }),
             },
         )
         .map_err(io_err("starting the network gateway"))?;
@@ -467,6 +576,7 @@ impl Daemon {
             shares: workspaces::shares(rec),
             console_log: dir.join("console.log"),
             network: true,
+            machine_id: Some(dir.join(MACHINE_ID)),
         }
     }
 
@@ -652,21 +762,27 @@ impl Daemon {
         let console = self.vm_spec(&rec).console_log;
         // Fresh console log per boot, private to the user.
         std::fs::write(&console, b"").map_err(io_err("resetting the console log"))?;
-        self.driver.start(&rec.id).await?;
-        info!(event = "sandbox.start", sandbox = %rec.id);
+        let started = std::time::Instant::now();
+        let resumed = self.resume(&rec).await;
+        if !resumed {
+            self.driver.start(&rec.id).await?;
+        }
+        let mode = if resumed { "resume" } else { "boot" };
         let ready = async {
             self.attach_gateway(&rec).await?;
+            // Also sets the guest clock, which stood still while saved.
             guest::wait_ready(&self.driver, &rec.id, BOOT_TIMEOUT).await?;
-            guest::prepare_workspaces(
-                &self.driver,
-                &rec.id,
-                workspaces::guest_request(
+            // A resumed guest still has its users, mounts and CA.
+            if !resumed {
+                let mut req = workspaces::guest_request(
                     &rec,
                     nix::unistd::getuid().as_raw(),
                     nix::unistd::getgid().as_raw(),
-                ),
-            )
-            .await
+                );
+                req.ca_pem = self.sandbox_ca(&rec.id)?.cert;
+                guest::prepare_workspaces(&self.driver, &rec.id, req).await?;
+            }
+            Ok::<_, Error>(())
         };
         if let Err(e) = ready.await {
             let _ = self.driver.stop(&rec.id, StopMode::Force).await;
@@ -676,7 +792,67 @@ impl Daemon {
                 console.display()
             )));
         }
+        info!(event = "sandbox.start", sandbox = %rec.id, mode, ms = started.elapsed().as_millis() as u64);
         Ok(self.view(rec).await)
+    }
+
+    /// Resumes a sandbox from the VM state its last stop saved, if there is
+    /// one for its current spec. The state is used once: it is deleted
+    /// whether or not the resume works, and a sandbox that cannot resume
+    /// boots instead.
+    async fn resume(&self, rec: &Record) -> bool {
+        let dir = self.paths.sandbox_dir(&rec.id);
+        let (state, spec_file) = (dir.join(VM_STATE), dir.join(VM_STATE_SPEC));
+        if !self.driver.capabilities().save_state || !state.exists() {
+            return false;
+        }
+        let saved_for = std::fs::read_to_string(&spec_file).unwrap_or_default();
+        let result = match vm_fingerprint(&self.vm_spec(rec)) {
+            Ok(fp) if fp == saved_for.trim() => self
+                .driver
+                .restore(&rec.id, &state)
+                .await
+                .map_err(|e| e.to_string()),
+            Ok(_) => Err("the sandbox's VM changed since it was saved".to_owned()),
+            Err(e) => Err(e.to_string()),
+        };
+        discard_saved(&dir);
+        match result {
+            Ok(()) => true,
+            Err(why) => {
+                info!(event = "sandbox.resume_skipped", sandbox = %rec.id, reason = %why, "booting instead");
+                false
+            }
+        }
+    }
+
+    /// Saves a running sandbox's VM for a fast resume and stops it.
+    async fn save(&self, id: &str) -> Result<()> {
+        let rec = self
+            .store
+            .get(id)
+            .ok_or_else(|| Error::NotFound(id.to_owned()))?;
+        let dir = self.paths.sandbox_dir(id);
+        let fp = vm_fingerprint(&self.vm_spec(&rec))?;
+        let state = dir.join(VM_STATE);
+        discard_saved(&dir);
+        // The disks must stand on their own: a saved state may never be
+        // resumed (a forced stop later, a changed VM, a failed restore).
+        guest::sync_disks(&self.driver, id, SYNC_TIMEOUT).await?;
+        if let Err(e) = self.driver.save(id, &state).await {
+            discard_saved(&dir);
+            return Err(e.into());
+        }
+        // Guest memory: the user's only. (The framework also encrypts it
+        // with a key tied to this Mac.)
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| write_private(&dir.join(VM_STATE_SPEC), fp.as_bytes()))
+            .map_err(|e| {
+                discard_saved(&dir);
+                io_err("recording the saved VM")(e)
+            })?;
+        Ok(())
     }
 
     pub async fn stop(&self, query: &str, force: bool) -> Result<View> {
@@ -687,6 +863,8 @@ impl Daemon {
         Ok(self.view(rec).await)
     }
 
+    /// Stops a sandbox: with `force`, pulls the plug; otherwise saves its VM
+    /// for a fast resume where the driver can, else shuts the guest down.
     async fn stop_locked(&self, id: &str, force: bool) -> Result<()> {
         let mode = if force {
             if self.driver.status(id).await? == VmStatus::Stopped {
@@ -694,6 +872,16 @@ impl Daemon {
             }
             self.driver.stop(id, StopMode::Force).await?;
             "force"
+        } else if self.driver.capabilities().save_state
+            && self.driver.status(id).await? == VmStatus::Running
+        {
+            match self.save(id).await {
+                Ok(()) => "saved",
+                Err(e) => {
+                    warn!(event = "sandbox.save_failed", sandbox = %id, error = %e, "shutting down instead");
+                    guest::power_off(&self.driver, id, SHUTDOWN_TIMEOUT).await?
+                }
+            }
         } else {
             guest::power_off(&self.driver, id, SHUTDOWN_TIMEOUT).await?
         };
@@ -729,11 +917,128 @@ impl Daemon {
             std::fs::remove_dir_all(&dir).map_err(io_err(format!("removing {}", dir.display())))?;
         }
         self.store.remove(&rec.id)?;
-        // Its own policy rules go with it.
+        // Its own policy rules and secrets go with it.
         self.policy.remove_sandbox(&rec.id)?;
+        self.remove_sandbox_secrets(&rec.id).await;
         self.connlog.remove_sandbox(&rec.id);
         info!(event = "sandbox.remove", sandbox = %rec.id);
         Ok(())
+    }
+
+    /// The scope a request names: global, or a sandbox by id or name.
+    fn secret_scope(&self, sandbox: &str) -> Result<(secrets::Scope, Option<Record>)> {
+        if sandbox.is_empty() {
+            return Ok((secrets::Scope::Global, None));
+        }
+        let rec = self.store.resolve(sandbox)?;
+        Ok((secrets::Scope::Sandbox(rec.id.clone()), Some(rec)))
+    }
+
+    /// Stores a secret. Refuses to replace one unless `force`. Returns
+    /// whether one was replaced.
+    pub async fn set_secret(
+        &self,
+        service: &str,
+        sandbox: &str,
+        value: String,
+        force: bool,
+    ) -> Result<bool> {
+        let svc = known_service(service)?;
+        secrets::validate(&value).map_err(|e| Error::Invalid(e.to_string()))?;
+        let (scope, _) = self.secret_scope(sandbox)?;
+        let store = self.secrets.clone();
+        let log_scope = scope.clone();
+        let replaced = tokio::task::spawn_blocking(move || {
+            let existing = store.get(&scope, svc.name)?;
+            if existing.is_some() && !force {
+                return Err(secrets::SecretError::Invalid(format!(
+                    "a {} secret is already stored here; pass --force to replace it",
+                    svc.name
+                )));
+            }
+            store.set(&scope, svc.name, &value)?;
+            Ok(existing.is_some())
+        })
+        .await
+        .map_err(|e| Error::Unavailable(e.to_string()))?
+        .map_err(secret_err)?;
+        info!(event = "secret.set", service = svc.name, scope = ?log_scope, replaced);
+        Ok(replaced)
+    }
+
+    pub async fn remove_secret(&self, service: &str, sandbox: &str) -> Result<()> {
+        let svc = known_service(service)?;
+        let (scope, _) = self.secret_scope(sandbox)?;
+        let store = self.secrets.clone();
+        let s2 = scope.clone();
+        let had = tokio::task::spawn_blocking(move || store.remove(&s2, svc.name))
+            .await
+            .map_err(|e| Error::Unavailable(e.to_string()))?
+            .map_err(secret_err)?;
+        if !had {
+            return Err(Error::NotFound(format!(
+                "no {} secret is stored {}",
+                svc.name,
+                match scope {
+                    secrets::Scope::Global => "globally".to_owned(),
+                    secrets::Scope::Sandbox(id) => format!("for sandbox {id}"),
+                }
+            )));
+        }
+        info!(event = "secret.remove", service = svc.name, scope = ?scope);
+        Ok(())
+    }
+
+    /// What is stored, as (sandbox record if not global, service).
+    pub async fn list_secrets(&self, sandbox: &str) -> Result<Vec<(Option<Record>, String)>> {
+        let only = if sandbox.is_empty() {
+            None
+        } else {
+            Some(self.store.resolve(sandbox)?.id)
+        };
+        let store = self.secrets.clone();
+        let all = tokio::task::spawn_blocking(move || store.list())
+            .await
+            .map_err(|e| Error::Unavailable(e.to_string()))?
+            .map_err(secret_err)?;
+        let mut out = Vec::new();
+        for (scope, service) in all {
+            match scope {
+                secrets::Scope::Global if only.is_none() => out.push((None, service)),
+                secrets::Scope::Global => {}
+                secrets::Scope::Sandbox(id) => {
+                    if only.as_ref().is_some_and(|o| *o != id) {
+                        continue;
+                    }
+                    // A secret left by a sandbox that no longer exists is
+                    // not shown (and is removed with `sbx rm` normally).
+                    if let Ok(rec) = self.store.resolve(&id) {
+                        out.push((Some(rec), service));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forgets the secrets stored for one sandbox only.
+    async fn remove_sandbox_secrets(&self, id: &str) {
+        let store = self.secrets.clone();
+        let id = id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            let scope = secrets::Scope::Sandbox(id.clone());
+            match store.list() {
+                Ok(all) => {
+                    for (s, service) in all.into_iter().filter(|(s, _)| *s == scope) {
+                        if let Err(e) = store.remove(&s, &service) {
+                            warn!(event = "secret.remove_failed", sandbox = %id, service, error = %e);
+                        }
+                    }
+                }
+                Err(e) => warn!(event = "secret.remove_failed", sandbox = %id, error = %e),
+            }
+        })
+        .await;
     }
 
     /// Stops every running VM; called on daemon shutdown.
@@ -767,6 +1072,45 @@ impl Daemon {
     }
 }
 
+/// Identifies everything a saved VM depends on: the spec (CPUs, memory,
+/// disks, shares, command line), the kernel file, and this sbxd. A saved
+/// state is only restored into an identical VM.
+fn vm_fingerprint(spec: &VmSpec) -> Result<String> {
+    let kernel = std::fs::metadata(&spec.kernel).map_err(io_err("reading the guest kernel"))?;
+    let modified = kernel
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let mut h = Sha256::new();
+    h.update(format!(
+        "sbxd {}\n{spec:?}\nkernel {} {modified}\n",
+        env!("CARGO_PKG_VERSION"),
+        kernel.len()
+    ));
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Deletes a saved VM, if any.
+fn discard_saved(dir: &Path) {
+    for f in [VM_STATE, VM_STATE_SPEC] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+}
+
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(data)?;
+    f.sync_all()
+}
+
 fn parse_ports(specs: &[String]) -> Result<Vec<Port>> {
     specs
         .iter()
@@ -780,6 +1124,35 @@ fn parse_ports(specs: &[String]) -> Result<Vec<Port>> {
 
 /// Listens on a published port's host address and hands each connection
 /// to the sandbox's gateway.
+fn known_service(name: &str) -> Result<&'static secrets::Service> {
+    secrets::service(name).ok_or_else(|| {
+        let names: Vec<&str> = secrets::SERVICES.iter().map(|s| s.name).collect();
+        Error::Invalid(format!(
+            "unknown service {name:?}; one of: {}",
+            names.join(", ")
+        ))
+    })
+}
+
+fn secret_err(e: secrets::SecretError) -> Error {
+    match e {
+        secrets::SecretError::Invalid(m) => Error::Precondition(m),
+        secrets::SecretError::Store(m) => Error::Unavailable(m),
+    }
+}
+
+/// TLS for re-encrypted requests: the host's own trust settings, so a
+/// corporate root the host trusts works, and nothing else does.
+fn platform_tls() -> Result<rustls::ClientConfig, rustls::Error> {
+    use rustls_platform_verifier::BuilderVerifierExt as _;
+    Ok(
+        rustls::ClientConfig::builder_with_provider(sbx_gateway::tls::provider())
+            .with_safe_default_protocol_versions()?
+            .with_platform_verifier()?
+            .with_no_client_auth(),
+    )
+}
+
 async fn listen(port: Port, dialer: Dialer, sandbox: &str) -> Listener {
     let state = match tokio::net::TcpListener::bind((port.host_ip, port.host_port)).await {
         Ok(l) => match l.local_addr() {

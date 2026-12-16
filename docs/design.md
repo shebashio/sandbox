@@ -125,6 +125,23 @@ dirs, vsock ports, one network device. The network device is **never** bridged,
 NAT'd by the OS, or given a host-routable address: it is a raw frame pipe whose
 only other end is our gateway (§7).
 
+**As built (M7): fast resume.** The trait has `save(id, path)` and
+`restore(id, path)` (default: unsupported) and `Caps.save_state`. `sbx stop`
+asks the guest to `sync` (the `SyncDisks` RPC, so the disks stand on their
+own), then the VZ driver pauses the VM, `saveMachineStateToURL`s it to
+`sandboxes/<id>/vm.state` (`0600`) and stops it; sbxd records a fingerprint
+of the VM (sbxd version, `VmSpec`, kernel size and mtime) beside it. `sbx
+start` restores and resumes only when the fingerprint matches, and deletes the
+state file whatever happens: a saved state is used once, since the disks move
+on as soon as the VM runs. A failed or skipped restore cold-boots from the
+disks (`sandbox.resume_skipped` says why). Restoring needs the same platform,
+so each sandbox keeps a `VZGenericMachineIdentifier` (`machine-id`) and a MAC
+derived from its id. `stop --force` saves nothing. Virtualization encrypts the
+state with a Secure Enclave key that works only while the user's session is
+unlocked, so a start while the screen is locked boots instead. The gateway
+starts fresh on resume: fake-IP DNS answers are reissued, open TCP
+connections through the gateway are reset.
+
 ## 5. Guest image and templates
 
 - **Kernel**: upstream LTS, minimal virtio-only config (arm64 first, x86_64 for
@@ -187,9 +204,23 @@ only other end is our gateway (§7).
     boundary. A non-root agent user arrives with workspace uid mapping (M3).
   - Provenance is SLSA Build Level 2; the build is not in an isolated
     reusable workflow (`sec-provenance` §3).
-- Agent CLIs are **installed at template build time from their official
-  sources**, never redistributed from a private copy; users bring their own
-  agent licence / API key.
+- Agent CLIs come **from their official sources**, never redistributed
+  from a private copy; users bring their own agent licence / API key.
+  *As built (M6):* one `agent` image (`templates/agent`: base plus Docker 29,
+  containerd, Node.js 26, Python 3.13, gh, ripgrep) behind the built-in
+  `claude`, `codex` and `gemini` templates (`crates/sbxd/src/agents.rs`).
+  apko cannot run `npm install`, and baking a vendor CLI into our published
+  image would redistribute it, so the CLI is installed **on first run**
+  instead of at build time: `sbx run <agent>` asks sbxd to start the agent,
+  and sbxd runs a small launcher that `npm install --prefix ~/.local`s the
+  vendor package (allowing only that package's install script) if the
+  command is missing, then execs it with the agent's own approval prompts
+  off and the user's arguments after `--`. `~/.local` is on the state disk.
+  The agent templates follow `ghcr.io/shebashio/sandbox/agent:latest`
+  (resolved and signature-checked per create, digest recorded), as Docker
+  Sandboxes' agent templates follow their tags; `base` stays pinned.
+  `sbxd --template NAME=REF` adds or redirects names (mirrors, local
+  builds) and `--insecure-registry HOST:PORT` allows a plain-HTTP registry.
 
 ## 6. Workspace
 
@@ -354,7 +385,7 @@ second smoltcp stack over a real socket pair.
 into one entry per (sandbox, verdict, host, port, rule, reason) with a count,
 first and last seen, the last SNI, and summed bytes and duration; at most
 4096 entries, the least recently seen dropped first. Memory only: it starts
-empty when sbxd restarts, which the hash-chained audit log of M7 replaces.
+empty when sbxd restarts; the audit log below keeps every event durably.
 A removed sandbox's entries go with it. API `Policies.Log` returns the blocked
 then the allowed entries, most recent first, `limit` each;
 `Policies.FollowLog` streams each event as it is recorded (a follower more
@@ -389,30 +420,91 @@ plus transparent path (TLS termination comes with credentials, M5); hard
 denies hold even under `allow-all`; the balanced list is published; no policy
 file in the project (rules are managed through the CLI, as in Docker).
 
+**Audit log (M7, as built)**: `sbx-audit`. sbxd's structured `tracing`
+events already name every security-relevant action (`event = "<kind>"`), so
+the audit log is a tracing layer with its own filter: INFO and above events
+whose kind is in `sbx_audit::AUDITED` (daemon start/stop and its risky
+flags, sandbox create/start/stop/remove/exec/agent, resume skips, secret
+set/remove, policy changes, template verification, published ports, and the
+gateway's connection, lookup, inbound, interception and secret events) are
+appended to `$SBX_HOME/audit/audit.jsonl` (`0600`, directory `0700`)
+whatever `--log` says. Each line is a JSON object with members in a fixed
+order (`seq`, `ts`, `kind`, `level`, `target`, `fields`, `prev`, `hash`);
+`hash` is the SHA-256 of the line with its trailing `,"hash":"…"` removed and
+`prev` the hash of the line before (64 zeros for the first). So any edit,
+insertion, removal or reordering breaks the chain at a reported line, and
+anyone can check it without our code. At 64 MiB the file is renamed
+`audit-<first seq>.jsonl` and the chain continues; sbxd never deletes old
+files. On start sbxd continues the chain from the last line, drops a line cut
+short by a crash (and logs `audit.truncated` with the byte count), and
+refuses to start if the last line fails its own hash. It claims the socket
+first, so only one sbxd writes a home's log. `sbx audit verify` checks the
+whole chain from the state directory (no daemon). Cutting lines off the end
+is not detectable locally: with `--otlp-endpoint URL` (or the standard
+`OTEL_EXPORTER_OTLP_*` variables) each record is also exported as an OTLP
+log record over HTTP/protobuf, with `audit.seq`, `audit.hash` and
+`audit.prev` attributes, so a collector holds a copy and can check the chain
+itself. Values of secrets are never in events; exec records the program, not
+its arguments.
+
 ## 8. Credentials
 
-Secrets **never enter the VM**.
+Secrets **never enter the VM**. As built (M5):
 
-1. Register once: `sbx secret set anthropic` (macOS Keychain locally via
-   `security-framework`; Secrets Manager / Vault for hosted). Values are read
-   from stdin and never printed.
-2. A template declares which hosts each credential is for, e.g.
-   `anthropic → api.anthropic.com, header x-api-key`.
-3. The guest gets a per-sandbox CA (`rcgen`) in its trust store and a
-   **placeholder** (`sbx-placeholder-anthropic`) in the env var the agent expects.
-4. For those named hosts only, the gateway terminates TLS (`rustls`), swaps the
-   placeholder for the real secret, and re-encrypts upstream. All other hosts
-   are passed through untouched — no interception.
-5. Every swap is an audit event (never the value). A sandbox can be revoked mid-run.
+1. Register once: `sbx secret set <service> [--sandbox S]`, read from a hidden
+   prompt or stdin, never printed. Stored in the macOS login keychain
+   (`security-framework`, service `dev.shebash.sbx`, account
+   `global/<svc>` or `sandbox/<id>/<svc>`), or a 0600 JSON file with
+   `SBX_SECRET_STORE=file` (the only store on Linux; Secrets Manager / Vault
+   for hosted). Sandbox scope beats global; sandbox secrets go with `sbx rm`.
+2. The service table (`crates/sbxd/src/secrets.rs`) fixes, per service, its
+   hosts, env vars and auth headers, as Docker Sandboxes does for its built-in
+   providers (anthropic, github, google, groq, mistral, openai, openrouter,
+   xai, …). Custom services are not supported yet.
+3. Each sandbox gets its own CA (`rcgen`, ECDSA P-256, `CN=sbx sandbox <id> CA`,
+   path length 0). sbx-init installs the certificate at `/etc/sbx/ca.pem` and
+   appends it to the system bundle; exec sets `SSL_CERT_FILE`,
+   `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+   `GIT_SSL_CAINFO`, and the service's env vars to a **placeholder** (shaped
+   like a real key where tools check the prefix, e.g. `sk-ant-…`, `gho_…`).
+4. The gateway intercepts a connection only when it is to a host name on port
+   443 and that name belongs to a service with a stored secret; this is
+   decided per connection, so `set`/`rm` act on running sandboxes. It
+   terminates TLS (`rustls`, ALPN `http/1.1`) with a leaf issued for that name,
+   and proxies HTTP/1.1 (`hyper`, upgrades passed through) over a fresh TLS
+   connection verified with the host trust store (`rustls-platform-verifier`).
+   In each request the placeholder is replaced in the service's auth headers
+   (raw, `Bearer`, or inside `Basic`); a placeholder anywhere else (URL, other
+   headers) gets a 403. All other connections are relayed byte for byte.
+5. Every swap is a `gateway.secret` log event and the connection's policy log
+   row lists the services used (never the value).
 
 An agent that dumps its environment or memory finds only placeholders; a
-compromised sandbox cannot exfiltrate a usable key.
+compromised sandbox cannot exfiltrate a usable key. Known gaps: responses are
+not scanned for an echoed value; no name constraints on the CA (it is trusted
+only inside its own VM); HTTP/2 to intercepted hosts is negotiated down.
 
 ## 9. Private Docker engine
 
 `dockerd` (Moby, Apache-2.0) runs inside the guest, supervised by `sbx-init`,
-storage on the state disk. The agent gets `DOCKER_HOST` pointing at it. Registry
-pulls go through the same egress policy. No host Docker socket is ever exposed.
+storage on the state disk. Registry pulls go through the same egress policy.
+No host Docker socket is ever exposed.
+
+*As built (M6):* in any template that has `/usr/bin/dockerd`, sbx-init starts
+it once per boot after the workspaces are prepared (the agent's group exists
+then), with `--group=<agent gid>` (std's `Command::uid` drops supplementary
+groups, so the socket goes to the agent's primary group rather than a
+`docker` group), `--ip6tables=false` (no IPv6 in the guest) and
+`--shutdown-timeout=5`; restarts it with backoff (1 s doubling to 30 s,
+reset after a minute up); and on `sbx stop` sends it SIGTERM and waits up to
+7 s before powering off (the host waits 10 s). The socket is the default
+`/var/run/docker.sock`, so no `DOCKER_HOST` is needed. Docker 29 uses the
+containerd image store (`overlayfs` snapshotter) on the ext4 state disk.
+The guest kernel gained namespaces, cgroup v2 controllers with cgroup BPF
+(runc's device filter), overlayfs, veth, bridge and netfilter (legacy
+xtables, which Wolfi's `iptables` drives, plus nf_tables). Container traffic
+is NATed to the guest's address and leaves through the sbxd gateway, so
+container DNS and connections obey the sandbox's policy.
 
 ## 10. CLI
 
@@ -495,6 +587,20 @@ the licence allowlist (no GPL/AGPL/SSPL in host binaries).
 - `sbxd` must be **codesigned with `com.apple.security.virtualization`** and
   notarized; distributed as a signed `.pkg` and a Homebrew tap.
 - Release builds attested with `actions/attest` (`sec-provenance`).
+- **As built (M7)**: `sbx daemon install|uninstall|status` writes and loads a
+  per-user LaunchAgent (`io.shebash.sbxd`, `RunAtLoad`, `KeepAlive` on
+  failure, `LimitLoadToSessionType = Aqua` because sbxd needs the GUI
+  session's keychain and the Secure Enclave key for saved VMs).
+  `scripts/package.sh` (`make pkg`) builds the release tarball, a
+  `productbuild` `.pkg` (arm64, macOS 14+, payload under `/usr/local`) and
+  the Homebrew formula from `packaging/`; sbxd finds the guest in
+  `<prefix>/share/sbx/guest` next to its binary when `$SBX_HOME/guest` does
+  not exist. `.github/workflows/release.yml` runs on `v*` tags: guest on
+  `ubuntu-24.04-arm`, binaries/pkg on `macos-15` with Developer ID signing
+  (hardened runtime) and notarization from secrets (required for a tag),
+  `actions/attest` over every file, `gh attestation verify` pinned to the
+  workflow, then a draft release. SLSA Build Level 2 (no isolated reusable
+  build workflow).
 - **CI caveat**: GitHub-hosted macOS runners cannot run nested VMs, so VM
   integration tests run on a self-hosted Apple Silicon runner; unit tests,
   `clippy`, `cargo-deny` and fuzz smoke runs everywhere.

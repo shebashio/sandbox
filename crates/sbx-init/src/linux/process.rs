@@ -109,7 +109,11 @@ fn run_as(user: &str) -> std::io::Result<RunAs> {
 
 fn base_env(tty: bool, who: &RunAs) -> HashMap<String, String> {
     let mut env = HashMap::from([
-        ("PATH".to_owned(), DEFAULT_PATH.to_owned()),
+        // Per-user installs (npm --prefix ~/.local, agent CLIs) come first.
+        (
+            "PATH".to_owned(),
+            format!("{}/.local/bin:{DEFAULT_PATH}", who.home),
+        ),
         ("HOME".to_owned(), who.home.clone()),
         ("USER".to_owned(), who.name.clone()),
         ("LOGNAME".to_owned(), who.name.clone()),

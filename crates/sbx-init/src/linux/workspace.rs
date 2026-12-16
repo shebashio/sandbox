@@ -46,6 +46,9 @@ pub fn prepare(req: &PrepareWorkspacesRequest) -> Result<(), String> {
         return Err("the agent user cannot have uid or gid 0".into());
     }
     check_mounts(&req.mounts)?;
+    if !req.ca_pem.is_empty() {
+        install_ca(&req.ca_pem)?;
+    }
     let mounts = if req.git_clone {
         match req.mounts.split_first() {
             Some((source, rest)) if source.read_only => {
@@ -71,6 +74,54 @@ pub fn prepare(req: &PrepareWorkspacesRequest) -> Result<(), String> {
         "workspaces ready"
     );
     Ok(())
+}
+
+/// Where the sandbox CA goes, and the system bundle it is added to.
+const CA_FILE: &str = "/etc/sbx/ca.pem";
+const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+/// Trusts the sandbox's CA: written on its own (for `NODE_EXTRA_CA_CERTS`)
+/// and added to the system bundle (for curl, git, Python, Go...).
+fn install_ca(pem: &str) -> Result<(), String> {
+    if !crate::trust::is_certificate(pem) {
+        return Err("the sandbox CA is not a PEM certificate".into());
+    }
+    write_public(CA_FILE, pem.as_bytes())?;
+    let bundle = match fs::read_to_string(CA_BUNDLE) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("reading {CA_BUNDLE}: {e}")),
+    };
+    let updated = crate::trust::with_ca(&bundle, pem);
+    if updated != bundle {
+        write_public(CA_BUNDLE, updated.as_bytes())?;
+        info!(bundle = CA_BUNDLE, "sandbox CA trusted");
+    }
+    Ok(())
+}
+
+/// Writes a world-readable file atomically, making its directory.
+fn write_public(path: &str, data: &[u8]) -> Result<(), String> {
+    let p = Path::new(path);
+    if let Some(dir) = p.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)
+            .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let tmp = p.with_extension("sbx-tmp");
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(&tmp)
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    f.write_all(data)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, p).map_err(|e| format!("replacing {path}: {e}"))
 }
 
 /// Mounts the host repository read-only, clones it onto the state disk the

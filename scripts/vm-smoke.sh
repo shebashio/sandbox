@@ -21,6 +21,8 @@ extra_rw="$(mktemp -d)"
 repo="$(mktemp -d)"
 log="${home}/sbxd.log"
 export SBX_HOME="${home}/h"
+# Secrets in a file in the throwaway home, never your login keychain.
+export SBX_SECRET_STORE=file
 cleanup() {
   [[ -n "${http_pid:-}" ]] && kill "${http_pid}" 2>/dev/null || true
   [[ -n "${pid:-}" ]] && kill "${pid}" 2>/dev/null && wait "${pid}" 2>/dev/null || true
@@ -29,6 +31,8 @@ cleanup() {
 trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; echo "--- sbxd log"; cat "${log}" >&2 || true; find "${SBX_HOME}" -name '*console.log' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; >&2; exit 1; }
+# Virtualization restores a saved VM only while the user's session is unlocked.
+session_locked() { [[ "$(ioreg -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]; }
 
 "${bin}/sbxd" --guest-dir "${guest}" --log-pretty >"${log}" 2>&1 &
 pid=$!
@@ -60,6 +64,7 @@ echo "    ${out} (in $(( $(date +%s) - start ))s)"
 [[ "${out}" == "Linux aarch64" ]] || fail "unexpected uname: ${out}"
 
 name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
+id="$(sbx ls | awk 'NR>1 {print $2; exit}')"
 
 echo "==> template"
 grep -q '"image.verified"' "${log}" || grep -q 'image.verified' "${log}" || fail "base was not signature-verified"
@@ -138,6 +143,48 @@ wait "${http_pid}" 2>/dev/null || true
 http_pid=
 sbx policy reset --force >/dev/null && sbx policy init balanced >/dev/null || fail "back to balanced"
 
+echo "==> secrets"
+placeholder=gho_sbxproxymanaged000000000000000000000
+fake=gho_notarealtoken0123456789abcdef012345
+[[ "$(sbx secret ls)" == "No secrets stored."* ]] || fail "secret ls is not empty"
+printf '%s\n' "${fake}" | sbx secret set github >/dev/null 2>&1 || fail "secret set github"
+set +e; printf 'other-value-123\n' | sbx secret set github >/dev/null 2>&1; code=$?; set -e
+[[ ${code} != 0 ]] || fail "a piped secret replaced the stored one without --force"
+sbx secret ls | grep -Eq '^\(global\) +github +\(stored\)' || fail "secret ls: $(sbx secret ls)"
+sbx secret ls --json | grep -q "${fake}" && fail "secret ls --json shows the value"
+# The sandbox holds the placeholder; the value is nowhere in it.
+[[ "$(sbx exec -T "${name}" -- sh -c 'echo $GH_TOKEN' < /dev/null)" == "${placeholder}" ]] \
+  || fail "GH_TOKEN in the sandbox is not the placeholder"
+sbx exec -T -u root "${name}" -- sh -c 'cat /proc/[0-9]*/environ; env' < /dev/null 2>/dev/null \
+  | tr '\0' '\n' | grep -q "${fake}" && fail "the secret value is inside the sandbox"
+# Only the service's own hosts are opened, with the sandbox's CA; others are not.
+issuer() { sbx exec -T "${name}" -- sh -c "curl -sv -m 10 -o /dev/null https://$1/ 2>&1 | grep -i 'issuer:'" < /dev/null || true; }
+[[ "$(issuer api.github.com)" == *"sbx sandbox ${id} CA"* ]] || fail "api.github.com not intercepted: $(issuer api.github.com)"
+[[ "$(issuer registry.npmjs.org)" != *"sbx sandbox"* ]] || fail "registry.npmjs.org was intercepted"
+# Re-encrypted to the real api.github.com, verified with the host's trust settings.
+[[ "$(gcurl https://api.github.com/zen)" == "200 0" ]] || fail "intercepted HTTPS to api.github.com failed"
+# The placeholder is swapped for the stored value: GitHub refuses the fake
+# token (401), and the log says the github secret went out.
+[[ "$(gcurl -H "Authorization: Bearer ${placeholder}" https://api.github.com/user)" == "401 0" ]] \
+  || fail "request with the placeholder did not reach GitHub"
+# A connection is logged once it closes, which can trail curl's exit.
+logged_secret() {
+  sbx policy log --json | python3 -c '
+import json, sys
+log = json.load(sys.stdin)
+sys.exit(0 if any(e["host"] == "api.github.com" and "github" in e["secrets"] for e in log["allowed"]) else 1)
+'
+}
+for _ in 1 2 3 4 5 6 7 8 9 10; do logged_secret && break; sleep 1; done
+logged_secret || fail "policy log does not record the github secret: $(sbx policy log --json)"
+# A placeholder outside its header is refused by the gateway.
+[[ "$(gcurl "https://api.github.com/user?access_token=${placeholder}")" == "403 0" ]] \
+  || fail "a placeholder in the URL was not refused"
+# Removing it takes effect at once.
+sbx secret rm github 2>/dev/null || fail "secret rm"
+[[ -z "$(sbx exec -T "${name}" -- sh -c 'echo $GH_TOKEN' < /dev/null)" ]] || fail "GH_TOKEN still set after rm"
+[[ "$(issuer api.github.com)" != *"sbx sandbox"* ]] || fail "api.github.com still intercepted after rm"
+
 echo "==> ports"
 # A server in the guest on 0.0.0.0 (the template has none: build a tiny one
 # and run it from the shared workspace), published on an OS-picked host port.
@@ -211,11 +258,37 @@ sbx exec -T -u root "${name}" -- sh -c 'echo kept > /root/marker && echo kept > 
 sbx exec -T "${name}" -- sh -c 'echo kept > ~/marker' < /dev/null || fail "write agent home"
 
 echo "==> stop / start / rm"
+# A plain stop saves the VM; start resumes it, memory (tmpfs) and all.
+sbx exec -T "${name}" -- sh -c 'echo resumed > /tmp/resume-marker' < /dev/null || fail "writing the tmpfs marker"
 sbx stop "${name}" | grep -q stopped || fail "stop"
+[[ -f "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "stop did not save the VM"
 [[ "$(sbx port ls "${name}")" == *"127.0.0.1:${fixed}->8080/tcp4  inactive"* ]] || fail "published port not kept (inactive) while stopped"
 set +e; curl -sS -m 5 -o /dev/null "http://127.0.0.1:${fixed}/" 2>/dev/null; code=$?; set -e
 [[ ${code} == 7 ]] || fail "a stopped sandbox's port still answers (curl exit ${code})"
 sbx start "${name}" >/dev/null || fail "restart"
+start_mode() { grep 'sandbox.start' "${log}" | tail -1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -o 'mode="[a-z]*"'; }
+if session_locked; then
+  # Virtualization decrypts a saved VM with a Secure Enclave key that only
+  # works while the session is unlocked: start falls back to a cold boot.
+  echo "    screen locked: checking the cold-boot fallback instead of a resume"
+  [[ "$(start_mode)" == 'mode="boot"' ]] || fail "start while locked: $(start_mode)"
+  grep -q 'sandbox.resume_skipped' "${log}" || fail "the skipped resume was not logged"
+  guest_server || fail "restarting the guest server"
+else
+  [[ "$(start_mode)" == 'mode="resume"' ]] || fail "start did not resume the saved VM: $(start_mode)"
+  [[ "$(sbx exec -T "${name}" -- cat /tmp/resume-marker < /dev/null)" == resumed ]] || fail "guest memory not restored"
+fi
+[[ ! -e "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "saved VM kept after resuming"
+# The guest server kept running through the save; the new gateway reaches it.
+[[ "$(hcurl "http://127.0.0.1:${fixed}/")" == from-guest-server ]] || fail "published port not back after resume"
+[[ "$(sbx exec -T "${name}" -- curl -sS -m 10 -o /dev/null -w '%{http_code}' https://github.com < /dev/null)" == 200 ]] \
+  || fail "no network after resume"
+# A forced stop saves nothing: the next start boots, from the disks only.
+sbx stop --force "${name}" >/dev/null || fail "stop --force"
+[[ ! -e "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "stop --force saved the VM"
+sbx start "${name}" >/dev/null || fail "restart after --force"
+[[ "$(start_mode)" == 'mode="boot"' ]] || fail "start after --force did not boot: $(start_mode)"
+sbx exec -T "${name}" -- test ! -e /tmp/resume-marker < /dev/null || fail "tmpfs survived a cold boot"
 guest_server || fail "restarting the guest server"
 [[ "$(hcurl "http://127.0.0.1:${fixed}/")" == from-guest-server ]] || fail "published port not back after restart"
 [[ "$(sbx exec -T -u root "${name}" -- cat /root/marker /var/lib/docker/marker /home/agent/marker < /dev/null)" == $'kept\nkept\nkept' ]] || fail "state did not survive stop/start"
@@ -255,5 +328,17 @@ sbx stop "${cname}" >/dev/null && sbx start "${cname}" >/dev/null || fail "resta
 [[ "$(sbx exec -T "${cname}" -- git log -1 --format=%s < /dev/null)" == two ]] || fail "clone did not survive stop/start"
 sbx rm --force "${cname}" >/dev/null || fail "rm clone"
 ! g config --get "remote.${remote}.url" >/dev/null || fail "rm left remote ${remote} behind"
+
+echo "==> audit"
+# Everything above went into the hash-chained audit log; the chain holds and
+# the stored secret's value never appears in it.
+sbx audit verify | grep -q '^audit log intact' || fail "audit verify: $(sbx audit verify 2>&1)"
+audit="${SBX_HOME}/audit/audit.jsonl"
+for kind in daemon.start policy.init sandbox.create image.verified sandbox.exec sandbox.stop \
+  sandbox.start secret.set secret.remove gateway.conn port.publish sandbox.remove; do
+  grep -q "\"kind\":\"${kind}\"" "${audit}" || fail "no ${kind} in the audit log"
+done
+grep -q "${fake}" "${audit}" && fail "the secret value is in the audit log"
+[[ "$(stat -f %Lp "${audit}")" == 600 ]] || fail "audit log is not owner-only"
 
 echo "PASS"

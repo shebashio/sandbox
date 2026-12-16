@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>SHE BASH Sandbox @VERSION@</title>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <domains enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="14.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="default">
+            <line choice="io.shebash.sbx"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="io.shebash.sbx" visible="false">
+        <pkg-ref id="io.shebash.sbx"/>
+    </choice>
+    <pkg-ref id="io.shebash.sbx" version="@VERSION@" onConclusion="none">sbx-component.pkg</pkg-ref>
+</installer-gui-script>
