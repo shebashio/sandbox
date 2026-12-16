@@ -29,6 +29,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Template signature verification against Sigstore (network)
+        run: cargo test -p sbx-image --test verify_live -- --ignored
       - name: Cross-build the guest init
         run: |
           cargo clippy -p sbx-init --target aarch64-unknown-linux-musl --all-targets -- -D warnings

@@ -6,9 +6,11 @@ disk, no path back to the host. CLI `sbx`, daemon `sbxd`. Rust throughout.
 Design: [docs/design.md](docs/design.md) · Plan: [tasks/todo.md](tasks/todo.md) ·
 Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 
-> Status: **M0 + M1** — daemon, API, CLI, fake driver, and a real
-> Virtualization.framework microVM on Apple Silicon with exec/shell over vsock.
-> No workspace sharing, network, templates or credentials yet (M2–M5).
+> Status: **M0 + M1 done, M2 in progress** — daemon, API, CLI, fake driver, a
+> real Virtualization.framework microVM on Apple Silicon with exec/shell over
+> vsock, and templates pulled from OCI registries and turned into disks in a
+> builder VM after their cosign signature is verified, plus a per-sandbox state
+> disk. No workspace sharing, network or credentials yet (M3–M5).
 
 ## Layout
 
@@ -19,8 +21,9 @@ Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 | `crates/sbx-proto` | Protobuf API (`sbx.v1`): host API + guest channel, compiled with `protox` (no `protoc` needed) |
 | `crates/sbx-driver` | `Driver` trait every backend implements, plus `FakeDriver` for tests |
 | `crates/driver-vz` | macOS backend on Apple Virtualization.framework (`objc2-virtualization`) |
+| `crates/sbx-image` | OCI pull (blobs verified by digest, size-capped) and layer flattening with whiteouts |
 | `crates/sbx-init` | PID 1 in the guest: mounts, reaping, PTY/pipe exec, `Guest` API on vsock |
-| `guest/` | Guest kernel config and the Docker build for the kernel and root disk |
+| `guest/` | Guest kernel config and the Docker build for the kernel, builder disk and `sbx-init` |
 
 ## How a session flows
 
@@ -31,15 +34,104 @@ sequenceDiagram
   participant V as VZ microVM
   participant I as sbx-init (PID 1)
   U->>D: Create (workspace, template)
-  D->>D: APFS-clone root.img
+  D->>D: template disk cached? else pull + build (below)
+  D->>D: APFS-clone the template disk
   U->>D: Start
   D->>V: boot kernel, root disk, vsock, console log
-  V->>I: init=/sbin/sbx-init
+  V->>I: init=/.sbx/sbx-init
   D->>I: Health over vsock (until ready)
   U->>D: Exec stream (stdin, resize, signals)
   D->>I: proxy stream over vsock
   I-->>U: stdout / stderr / exit status
 ```
+
+## Templates
+
+A template is an OCI image: `base` (Chainguard wolfi-base, pinned by digest)
+or any reference, e.g. `sbx run ghcr.io/acme/agent@sha256:… .`. The first use
+of an image:
+
+```mermaid
+flowchart TD
+  P[trust rule covers the repository?] -->|no| X[refused]
+  P -->|yes| R[resolve tag to one digest]
+  R --> V[cosign: valid Fulcio cert + Rekor bundle, signed over that digest, by the rule's identity]
+  V -->|no| X
+  V -->|yes| A[sbx-image: pull that digest's linux/arm64 manifest + layers]
+  A --> B[verify each blob's sha256 and size]
+  B --> C[flatten layers on the host in Rust: whiteouts, no '..', nothing written through a symlink]
+  C --> D[inject /.sbx/sbx-init; write one tar]
+  D --> E[builder VM: root read-only, tar read-only, empty 8 GiB sparse disk]
+  E --> F[mkfs.ext4, extract tar, e2fsck]
+  F --> G[templates/&lt;key&gt;.img, key = image digest + sbx-init digest + disk format]
+```
+
+### Trust policy
+
+Templates must be signed (Sigstore keyless / cosign) by an identity the trust
+policy names for their repository. Built in: `cgr.dev/chainguard/` signed by
+Chainguard's release workflow, and `ghcr.io/shebashio/sandbox/` (our official
+templates) signed by this repo's `templates.yml` workflow on `main`. Add your
+own in `$SBX_HOME/trust.json`:
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "repository": "ghcr.io/acme/",
+      "issuer": "https://token.actions.githubusercontent.com",
+      "identity": "https://github.com/acme/agent-images/.github/workflows/release.yml@refs/heads/main"
+    }
+  ]
+}
+```
+
+`repository` is exact (`ghcr.io/acme/agent`) or a prefix ending in `/`;
+`identity` is the certificate subject (a workflow URI, or an email for
+interactive signers). Any rule covering a repository is sufficient. sbxd reads
+the file at start and refuses to start if it is malformed. Images no rule
+covers are refused before any network request; `sbxd
+--allow-unverified-templates` admits them unverified for local testing (logged
+as `template.unverified`). Images a rule covers are always verified, flag or
+not. Verification happens when a disk is built: a disk already built from a
+digest is reused without re-checking, so delete `templates/` after removing
+trust in a signer.
+
+### Building the official templates
+
+Official templates live in `templates/<name>/`: an apko config that builds a
+Wolfi root filesystem (aarch64 and x86_64) and an `apko.lock.json` pinning
+every package version. `scripts/template.sh` runs apko, Trivy and cosign from
+container images pinned by digest, checking each tool image's cosign signature
+before use; it needs only Docker and jq.
+
+```bash
+make template-scan              # build every arch from the lockfile, fail on High/Critical
+make template-lock              # re-pin to the newest Wolfi packages (commit the lockfile)
+```
+
+`.github/workflows/templates.yml` scans on pull requests. On `main` it builds,
+scans and pushes `ghcr.io/shebashio/sandbox/<name>:sha-<commit>`, checks the
+pushed per-arch images are byte-for-byte the scanned ones (apko is
+reproducible from the lockfile), signs the index with cosign keyless,
+attests SLSA provenance and a per-arch SPDX SBOM with `actions/attest`,
+verifies the attestations and the signature (the latter with sbxd's own Rust
+verifier, anonymously), and only then tags it `latest`. Provenance is SLSA
+Build Level 2. The package must be public for sbxd to pull it anonymously.
+
+### State disk
+
+Each sandbox also gets a **state disk** (64 GiB sparse ext4, cloned from one
+empty disk the builder makes once). `sbx-init` mounts it at `/.sbx/state` and
+bind-mounts `/root` and `/var/lib/docker` from it, seeding `/root` from the
+image the first time. Both survive `sbx stop` / `sbx start`; `sbx rm` deletes
+them with the sandbox.
+
+Image contents are never unpacked onto the host, and `mkfs.ext4` (GPL) runs
+only inside the guest. A reference pinned by digest whose disk is already built
+needs no network. Tags are resolved on every create; the resolved manifest
+digest is recorded on the sandbox (`image`).
 
 ## Local development (macOS, Apple Silicon)
 
@@ -48,7 +140,7 @@ Prerequisites: Xcode command-line tools (for `codesign`), `rustup`, Docker
 `rust-toolchain.toml` and installs itself.
 
 ```bash
-make guest          # build guest kernel (Linux 6.18 LTS) + root disk into target/guest
+make guest          # build guest kernel (Linux 6.18 LTS), builder disk and sbx-init into target/guest
 make guest-install  # copy them into ~/Library/Application Support/sbx/guest
 make build          # build sbx and sbxd; sign sbxd with the virtualization entitlement
 ```
@@ -93,14 +185,15 @@ and works on Linux and in CI.
 make test    # unit + integration tests (fake driver, real unix socket)
 make lint    # fmt + clippy for host crates and the Linux guest target
 make deny    # licence policy (no copyleft), advisories, sources
-make smoke   # boots a real VM: exec, stdin, exit codes, hostname, no NIC, stop/start/rm
+make smoke   # boots real VMs: template build + cache, state disk persistence, exec, exit codes, no NIC, stop/start/rm
 ```
 
-`make smoke` needs Apple Silicon and the guest assets. GitHub-hosted macOS
+`make smoke` needs Apple Silicon, the guest assets and network access to
+`cgr.dev` (it pulls `base` into a throwaway `SBX_HOME`). GitHub-hosted macOS
 runners cannot run nested VMs, so CI runs it only on a self-hosted runner
 labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 
-## Security notes (M1)
+## Security notes
 
 - **Boundary**: each sandbox is a hardware-virtualized VM. The guest has no
   network device at all; its only channel to the host is vsock, and the guest
@@ -115,6 +208,15 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
   the program name only, never the arguments (they can carry secrets).
 - **Guest user**: processes in the guest run as root *inside the VM* in M1.
   Mapping to an unprivileged guest user arrives with workspace sharing (M3).
+- **Templates**: signature-verified with the Sigstore public-good trust root
+  (fetched over TUF) against the trust policy, over the exact digest that is
+  then pulled. Blobs are stored only under their verified sha256 (a registry
+  cannot choose file names); downloads stop at the size the manifest declared;
+  layer count and total size are capped.
+- **Advisory exception**: `RUSTSEC-2023-0071` (rsa, Marvin) is ignored in
+  `deny.toml` / `.cargo/audit.toml`: it reaches us only through sigstore's
+  unused interactive-signing dependency (`openidconnect`); sbxd does no RSA
+  private-key operations.
 - **Supply chain**: every crate vetted with Sonatype before it was added;
   `cargo deny` blocks copyleft licences and unknown sources; the kernel
   tarball is pinned to a sha256 from kernel.org's signed checksum list; the
@@ -125,10 +227,18 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 | Symptom | Look at |
 |---|---|
 | `guest did not become ready` | `$SBX_HOME/sandboxes/<id>/console.log` (kernel + sbx-init output) |
+| `cannot mount state disk` (sandbox powers off at boot) | sandbox `console.log`; the state disk is `sandboxes/<id>/state.img` |
+| `builder VM failed to make the disk` | `$SBX_HOME/templates/builds/<key>.console.log` (kept on failure) |
+| `no trust rule covers …` | add a rule to `$SBX_HOME/trust.json` and restart sbxd |
+| `refusing …: signature verification failed` | the message lists who did sign; check the image and your rule's `identity`/`issuer` |
+| `cannot pull …` | network or registry; private registries are not supported yet (anonymous pulls only) |
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
 | `sbxd is already running` | another daemon owns the socket; stop it or use `--home` |
 | Sandbox stuck after a crash | `sbx stop --force <name>`, then `sbx start` |
 
 State lives in `$SBX_HOME` (default `~/Library/Application Support/sbx`):
 `sandboxes.json` (records, `0600`), `sandboxes/<id>/` (root disk clone,
-console log), `guest/` (kernel and base root disk).
+console log, state disk `state.img`), `images/blobs/sha256/` (pulled layers),
+`templates/<key>.img` and `templates/state-<format>.img` (template disks and
+the empty state disk; safe to delete, rebuilt on next use), `guest/` (kernel,
+builder disk, sbx-init).

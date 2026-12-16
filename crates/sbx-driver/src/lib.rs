@@ -30,10 +30,35 @@ pub struct VmSpec {
     /// Uncompressed kernel image.
     pub kernel: PathBuf,
     pub cmdline: String,
-    /// Root disk (a copy-on-write clone owned by this sandbox).
-    pub root_disk: PathBuf,
+    /// Block devices in order: the first is the root (`/dev/vda`), the rest
+    /// appear as `/dev/vdb`, `/dev/vdc`, ….
+    pub disks: Vec<Disk>,
     /// File the guest console is written to.
     pub console_log: PathBuf,
+}
+
+/// A raw disk image attached as a virtio block device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disk {
+    pub path: PathBuf,
+    /// Attached read-only: the guest cannot change the file.
+    pub read_only: bool,
+}
+
+impl Disk {
+    pub fn read_write(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            read_only: false,
+        }
+    }
+
+    pub fn read_only(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            read_only: true,
+        }
+    }
 }
 
 /// What a driver reports about one VM.

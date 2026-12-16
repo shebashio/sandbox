@@ -129,21 +129,64 @@ only other end is our gateway (§7).
 
 - **Kernel**: upstream LTS, minimal virtio-only config (arm64 first, x86_64 for
   Linux hosts). We publish the config and a source offer (GPL-2.0).
-- **`sbx-init`** is baked into every root disk at `/sbin/sbx-init` and booted
-  with `init=/sbin/sbx-init`. No systemd in the guest.
+- **`sbx-init`** is injected into every root disk at `/.sbx/sbx-init` and booted
+  with `init=/.sbx/sbx-init`: a directory of its own, so no image layout
+  (merged `/usr`, a symlinked `/sbin`) can redirect it. No systemd in the guest.
 - **Templates are OCI images.** `sbxd` pulls and verifies them, then converts
   them to a content-addressed ext4 disk `templates/<digest>.img`. Conversion
   runs **inside a short-lived builder VM** booted from the base template (it has
   `mkfs.ext4` and tar). This keeps GPL filesystem tools off the host and needs
   no host packages; result is cached by digest.
+  *As built (M2 slice 2):* the host flattens the layers into one tar in Rust
+  (`sbx-image`: OCI whiteouts, `..` refused, entries under a symlink dropped,
+  owner names cleared so ids are numeric), injects `sbx-init`, and attaches the
+  tar read-only to a builder VM booted from `builder.img` with its root
+  read-only. The builder runs `mkfs.ext4`, `sbx-init mount`, busybox `tar -x`,
+  `e2fsck`. Disk key = sha256(disk format, image digest, sbx-init digest).
+  Wolfi's public `e2fsprogs` has no libarchive, so `mkfs.ext4 -d <tarball>`
+  (which would avoid the mount) is not available.
+- **Template trust** *(as built, M2 slice 4)*: a policy of rules (repository
+  or prefix → OIDC issuer + certificate identity); built-in rule for
+  `cgr.dev/chainguard/`, user rules in `$SBX_HOME/trust.json`. An uncovered
+  repository is refused before any network access unless sbxd runs with
+  `--allow-unverified-templates`. Otherwise the tag is resolved once, and that
+  digest must carry a cosign signature (legacy `.sig` tag or Sigstore bundle
+  referrer) whose certificate chains to Fulcio with a valid Rekor bundle, whose
+  signed payload names that digest, and whose subject and issuer match a rule;
+  only then is that digest pulled. Verification uses `sigstore-rs` with the
+  public-good trust root over TUF.
 - **Per-sandbox root** = copy-on-write clone of the template disk (APFS
   `clonefile` on macOS, reflink on Linux): instant and near-free.
 - **State disk** (`/var/lib/docker`, `$HOME`) persists for the sandbox's life so
   caches, tools and agent memory survive `stop`/`start`.
+  *As built (M2 slice 3):* one empty 64 GiB sparse ext4 is made once by the
+  builder VM and APFS-cloned per sandbox, attached as `/dev/vdb` and named on
+  the kernel command line (`sbx.state=`). `sbx-init` mounts it at `/.sbx/state`
+  and bind-mounts `root/` → `/root` (seeded from the image on first boot,
+  written to a temp dir and renamed so a crash cannot leave it half-seeded) and
+  `docker/` → `/var/lib/docker`. A configured state disk that fails to mount
+  powers the VM off rather than running without its state.
 - Template images are built **from Chainguard/Wolfi** with `apko`/`melange`,
   pinned by digest, scanned with Trivy, SBOM + cosign signature (standard
   `containers`). Official templates: `base`, `claude`, `codex`, `gemini`,
   `copilot`, `polyglot`. Customers can `FROM` a template to make their own.
+  *As built (M2 slice 4b):* `templates/base/apko.yaml` + `apko.lock.json`
+  (every package version pinned; `make template-lock` re-pins). Pipeline in
+  `.github/workflows/templates.yml` + `scripts/template.sh`: build per arch
+  from the lockfile, Trivy gate on High/Critical, push to
+  `ghcr.io/shebashio/sandbox/<name>`, check pushed == scanned digests, cosign
+  keyless sign, `actions/attest` provenance + per-arch SPDX SBOM, verify
+  (`gh attestation verify` with `--signer-workflow`, and sbxd's own verifier),
+  then tag `latest`. sbxd's built-in policy trusts `ghcr.io/shebashio/sandbox/`
+  signed by that workflow on `main`. Decisions and gaps:
+  - Packages come from the public Wolfi repository, not the org's Chainguard
+    registry: it needs no pull-token secret in CI, and the base template has
+    no FIPS variant to choose (`containers` §1.2 gap, recorded here).
+  - The template runs as root inside the guest: it is a VM root filesystem
+    booted by `sbx-init`, not a container image, and the microVM is the
+    boundary. A non-root agent user arrives with workspace uid mapping (M3).
+  - Provenance is SLSA Build Level 2; the build is not in an isolated
+    reusable workflow (`sec-provenance` §3).
 - Agent CLIs are **installed at template build time from their official
   sources**, never redistributed from a private copy; users bring their own
   agent licence / API key.

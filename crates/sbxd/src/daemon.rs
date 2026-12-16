@@ -6,18 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hyper_util::rt::TokioIo;
-use sbx_driver::{Driver, DriverError, StopMode, VmSpec, VmStatus};
-use sbx_proto::v1::{HealthRequest, ShutdownRequest, SyncClockRequest, guest_client::GuestClient};
+use sbx_driver::{Disk, Driver, DriverError, StopMode, VmSpec, VmStatus};
+use sbx_proto::v1::guest_client::GuestClient;
 use sha2::{Digest, Sha256};
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tracing::{info, warn};
 
+use crate::guest;
 use crate::paths::Paths;
 use crate::store::{Record, Store, StoreError};
-
-/// Templates the daemon can boot today. M2 replaces this with the OCI store.
-pub const TEMPLATES: &[&str] = &["base"];
+use crate::templates::Templates;
 
 pub const DEFAULT_CPUS: u32 = 2;
 pub const DEFAULT_MEMORY_MIB: u64 = 2048;
@@ -25,9 +23,12 @@ const MAX_CPUS: u32 = 64;
 const MIN_MEMORY_MIB: u64 = 256;
 const MAX_MEMORY_MIB: u64 = 64 * 1024;
 
+/// Per-sandbox disk files, inside the sandbox's directory.
+const ROOT_DISK: &str = "root.img";
+const STATE_DISK: &str = "state.img";
+
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -76,6 +77,7 @@ pub struct CreateSpec {
 pub struct Daemon {
     pub paths: Paths,
     pub driver: Arc<dyn Driver>,
+    pub templates: Arc<dyn Templates>,
     store: Store,
     /// Serialises lifecycle operations per sandbox id.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -124,6 +126,21 @@ fn slug(s: &str) -> String {
 
 /// Canonicalises and checks a workspace path. Refuses `/` and the home
 /// directory itself: a sandbox gets one project, never the whole machine.
+/// Short label for a template in default sandbox names: the name itself, or
+/// the last path part of an image reference without tag or digest.
+fn template_label(template: &str) -> String {
+    let last = template.rsplit('/').next().unwrap_or(template);
+    let last = last.split(['@', ':']).next().unwrap_or(last);
+    // Short enough that dir (40) + label + a 4-char suffix stays a DNS label.
+    let label: String = slug(last).chars().take(12).collect();
+    let label = label.trim_end_matches('-').to_owned();
+    if label.is_empty() {
+        "image".to_owned()
+    } else {
+        label
+    }
+}
+
 pub fn validate_workspace(raw: &str) -> Result<PathBuf> {
     if raw.is_empty() {
         return Err(Error::Invalid("workspace path is required".into()));
@@ -158,6 +175,16 @@ pub fn validate_workspace(raw: &str) -> Result<PathBuf> {
     Ok(canon)
 }
 
+/// Kernel command line for a guest. `rw` mounts the root read-write; the
+/// builder VM boots read-only so several builds can share its disk.
+pub fn cmdline(id: &str, hostname: &str, rw: bool) -> String {
+    format!(
+        "console=hvc0 root=/dev/vda {} rootfstype=ext4 init={} panic=-1 sbx.id={id} sbx.hostname={hostname}",
+        if rw { "rw" } else { "ro" },
+        sbx_proto::GUEST_INIT,
+    )
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -166,11 +193,16 @@ fn now_unix() -> i64 {
 }
 
 impl Daemon {
-    pub fn new(paths: Paths, driver: Arc<dyn Driver>) -> Result<Self> {
+    pub fn new(
+        paths: Paths,
+        driver: Arc<dyn Driver>,
+        templates: Arc<dyn Templates>,
+    ) -> Result<Self> {
         let store = Store::load(&paths.state_file)?;
         Ok(Self {
             paths,
             driver,
+            templates,
             store,
             locks: Mutex::new(HashMap::new()),
         })
@@ -197,17 +229,21 @@ impl Daemon {
 
     fn vm_spec(&self, rec: &Record) -> VmSpec {
         let dir = self.paths.sandbox_dir(&rec.id);
+        let mut cmdline = cmdline(&rec.id, &rec.name, true);
+        let mut disks = vec![Disk::read_write(dir.join(ROOT_DISK))];
+        // Sandboxes made before state disks existed have none.
+        let state = dir.join(STATE_DISK);
+        if state.is_file() {
+            disks.push(Disk::read_write(state));
+            cmdline.push_str(" sbx.state=/dev/vdb");
+        }
         VmSpec {
             id: rec.id.clone(),
             cpus: rec.cpus,
             memory_mib: rec.memory_mib,
             kernel: self.paths.kernel(),
-            cmdline: format!(
-                "console=hvc0 root=/dev/vda rw rootfstype=ext4 init=/sbin/sbx-init panic=-1 \
-                 sbx.id={} sbx.hostname={}",
-                rec.id, rec.name
-            ),
-            root_disk: dir.join("root.img"),
+            cmdline,
+            disks,
             console_log: dir.join("console.log"),
         }
     }
@@ -241,12 +277,7 @@ impl Daemon {
         } else {
             req.template
         };
-        if !TEMPLATES.contains(&template.as_str()) {
-            return Err(Error::Invalid(format!(
-                "unknown template {template:?} (available: {})",
-                TEMPLATES.join(", ")
-            )));
-        }
+        self.templates.validate(&template)?;
         let workspace = validate_workspace(&req.workspace)?;
         let id = sandbox_id(&workspace, &template);
 
@@ -280,7 +311,7 @@ impl Daemon {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let base = format!("{}-{template}", slug(&dir));
+            let base = format!("{}-{}", slug(&dir), template_label(&template));
             let base = base.trim_start_matches('-').to_owned();
             if self.store.name_taken(&base, &id) {
                 format!("{base}-{}", &id[..4])
@@ -301,19 +332,21 @@ impl Daemon {
             )));
         }
 
-        let base_disk = self.paths.base_root_disk();
-        if !base_disk.is_file() || !self.paths.kernel().is_file() {
+        if !self.paths.kernel().is_file() {
             return Err(Error::Precondition(format!(
-                "guest image not installed in {}; run `make guest-install`",
+                "guest kernel not installed in {}; run `make guest-install`",
                 self.paths.guest.display()
             )));
         }
+        let base = self.templates.disk(&template).await?;
+        let state = self.templates.state_disk().await?;
 
         let record = Record {
             id: id.clone(),
             name,
             workspace,
             template,
+            image: base.image,
             cpus,
             memory_mib,
             created_at_unix: now_unix(),
@@ -322,8 +355,10 @@ impl Daemon {
         let result = async {
             std::fs::create_dir_all(&dir).map_err(io_err(format!("creating {}", dir.display())))?;
             // On APFS, std::fs::copy clones the file: instant and copy-on-write.
-            let disk = dir.join("root.img");
-            std::fs::copy(&base_disk, &disk).map_err(io_err("cloning the base root disk"))?;
+            std::fs::copy(&base.path, dir.join(ROOT_DISK))
+                .map_err(io_err("cloning the template disk"))?;
+            std::fs::copy(&state, dir.join(STATE_DISK))
+                .map_err(io_err("cloning the empty state disk"))?;
             self.driver.create(&self.vm_spec(&record)).await?;
             self.store.insert(record.clone())?;
             Ok::<_, Error>(())
@@ -334,7 +369,7 @@ impl Daemon {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
-        info!(event = "sandbox.create", sandbox = %record.id, name = %record.name, template = %record.template);
+        info!(event = "sandbox.create", sandbox = %record.id, name = %record.name, template = %record.template, image = %record.image);
         Ok(self.view(record).await)
     }
 
@@ -357,7 +392,7 @@ impl Daemon {
         std::fs::write(&console, b"").map_err(io_err("resetting the console log"))?;
         self.driver.start(&rec.id).await?;
         info!(event = "sandbox.start", sandbox = %rec.id);
-        if let Err(e) = self.wait_healthy(&rec.id).await {
+        if let Err(e) = guest::wait_ready(&self.driver, &rec.id, BOOT_TIMEOUT).await {
             let _ = self.driver.stop(&rec.id, StopMode::Force).await;
             return Err(Error::Unavailable(format!(
                 "{e}; guest console log: {}",
@@ -365,54 +400,6 @@ impl Daemon {
             )));
         }
         Ok(self.view(rec).await)
-    }
-
-    async fn wait_healthy(&self, id: &str) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + BOOT_TIMEOUT;
-        let mut last = String::from("no answer");
-        while tokio::time::Instant::now() < deadline {
-            match self.driver.status(id).await? {
-                VmStatus::Stopped => {
-                    return Err(Error::Unavailable("VM stopped during boot".into()));
-                }
-                VmStatus::Error(e) => {
-                    return Err(Error::Unavailable(format!("VM failed during boot: {e}")));
-                }
-                _ => {}
-            }
-            match self.guest(id).await {
-                Ok(mut g) => {
-                    match tokio::time::timeout(Duration::from_secs(2), g.health(HealthRequest {}))
-                        .await
-                    {
-                        Ok(Ok(h)) => {
-                            let h = h.into_inner();
-                            info!(event = "sandbox.healthy", sandbox = %id, guest_version = %h.version, kernel = %h.kernel, uptime_ms = h.uptime_ms);
-                            let now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-                                .unwrap_or(0);
-                            g.sync_clock(SyncClockRequest { unix_nanos: now })
-                                .await
-                                .map_err(|s| {
-                                    Error::Unavailable(format!(
-                                        "cannot set the guest clock: {}",
-                                        s.message()
-                                    ))
-                                })?;
-                            return Ok(());
-                        }
-                        Ok(Err(s)) => last = s.message().to_owned(),
-                        Err(_) => last = "health check timed out".into(),
-                    }
-                }
-                Err(e) => last = e.to_string(),
-            }
-            tokio::time::sleep(POLL).await;
-        }
-        Err(Error::Unavailable(format!(
-            "guest did not become ready in {BOOT_TIMEOUT:?} ({last})"
-        )))
     }
 
     pub async fn stop(&self, query: &str, force: bool) -> Result<View> {
@@ -424,28 +411,18 @@ impl Daemon {
     }
 
     async fn stop_locked(&self, id: &str, force: bool) -> Result<()> {
-        if self.driver.status(id).await? == VmStatus::Stopped {
-            return Ok(());
-        }
-        if !force {
-            // Clean path: the guest syncs its disks and powers off.
-            if let Ok(mut g) = self.guest(id).await {
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(3), g.shutdown(ShutdownRequest {}))
-                        .await;
+        let mode = if force {
+            if self.driver.status(id).await? == VmStatus::Stopped {
+                return Ok(());
             }
-            let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
-            while tokio::time::Instant::now() < deadline {
-                if self.driver.status(id).await? == VmStatus::Stopped {
-                    info!(event = "sandbox.stop", sandbox = %id, mode = "clean");
-                    return Ok(());
-                }
-                tokio::time::sleep(POLL).await;
-            }
-            warn!(sandbox = %id, "guest did not power off in time; forcing");
+            self.driver.stop(id, StopMode::Force).await?;
+            "force"
+        } else {
+            guest::power_off(&self.driver, id, SHUTDOWN_TIMEOUT).await?
+        };
+        if mode != "already" {
+            info!(event = "sandbox.stop", sandbox = %id, mode);
         }
-        self.driver.stop(id, StopMode::Force).await?;
-        info!(event = "sandbox.stop", sandbox = %id, mode = "force");
         Ok(())
     }
 
@@ -488,28 +465,9 @@ impl Daemon {
         }
     }
 
-    /// A gRPC client for the guest channel of a running sandbox. The
-    /// connector dials vsock through the driver, so the guest is never
-    /// reachable over any network.
+    /// A gRPC client for the guest channel of a running sandbox.
     pub async fn guest(&self, id: &str) -> Result<GuestClient<Channel>> {
-        let driver = self.driver.clone();
-        let id = id.to_owned();
-        let channel = Endpoint::from_static("http://guest.sbx.invalid")
-            .connect_timeout(Duration::from_secs(2))
-            .connect_with_connector(tower::service_fn(move |_uri| {
-                let driver = driver.clone();
-                let id = id.clone();
-                async move {
-                    driver
-                        .connect(&id, sbx_proto::GUEST_PORT)
-                        .await
-                        .map(TokioIo::new)
-                        .map_err(std::io::Error::other)
-                }
-            }))
-            .await
-            .map_err(|e| Error::Unavailable(format!("cannot reach the guest: {e}")))?;
-        Ok(GuestClient::new(channel))
+        guest::client(&self.driver, id).await
     }
 
     /// Resolves a reference and checks the sandbox is running, for exec.
@@ -539,6 +497,13 @@ mod tests {
         assert_ne!(a, sandbox_id(Path::new("/w/proj"), "claude"));
         assert_ne!(a, sandbox_id(Path::new("/w/other"), "base"));
         assert_eq!(a.len(), 12);
+    }
+
+    #[test]
+    fn template_labels() {
+        assert_eq!(template_label("base"), "base");
+        assert_eq!(template_label("ghcr.io/acme/Agent-X:1.2"), "agent-x");
+        assert_eq!(template_label("reg.example/team/img@sha256:abc"), "img");
     }
 
     #[test]

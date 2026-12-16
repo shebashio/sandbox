@@ -13,6 +13,11 @@ pub mod v1 {
 /// vsock port `sbx-init` listens on inside the guest.
 pub const GUEST_PORT: u32 = 1024;
 
+/// Where `sbx-init` lives in every guest root disk; booted with `init=`.
+/// A directory of its own, so no image layout (merged `/usr`, symlinked
+/// `/sbin`) can redirect it.
+pub const GUEST_INIT: &str = "/.sbx/sbx-init";
+
 /// Where the local daemon lives. Shared by `sbx` and `sbxd` so they always
 /// agree on the socket path.
 pub mod local {

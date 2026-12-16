@@ -1,11 +1,18 @@
 mod process;
 mod reaper;
 mod server;
+mod state;
 mod system;
+mod tools;
 
 use tracing::{error, info};
 
 pub fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = tools::run(&args) {
+        std::process::exit(code);
+    }
+
     // Logs go to the console, which the host captures to console.log.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -21,6 +28,7 @@ pub fn main() {
     if pid1 {
         if let Err(e) = system::setup() {
             error!(error = %e, "system setup failed");
+            system::fatal();
         }
     } else if let Err(e) = nix::sys::prctl::set_child_subreaper(true) {
         // Outside a VM (tests), become the reaper for our own subtree.

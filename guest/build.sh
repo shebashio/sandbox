@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the guest kernel (Image) and root disk (root.img) into target/guest.
+# Builds the guest kernel (Image), the builder VM disk (builder.img) and the
+# guest init (sbx-init) into target/guest.
 #
 # The kernel source is fetched from kernel.org and checked against a pinned
 # sha256 (taken from kernel.org's signed sha256sums.asc). The build runs in
@@ -37,7 +38,7 @@ echo "==> building sbx-init (aarch64-unknown-linux-musl)"
 cp "${root}/target/aarch64-unknown-linux-musl/release/sbx-init" "${ctx}/sbx-init"
 cp -R "${root}/guest/kernel" "${ctx}/"
 
-echo "==> building kernel and root disk in Docker"
+echo "==> building kernel and builder disk in Docker"
 docker buildx build \
   --platform linux/arm64 \
   --file "${root}/guest/Dockerfile" \
@@ -47,4 +48,4 @@ docker buildx build \
   "${ctx}"
 
 echo "==> guest assets in ${out}"
-ls -lh "${out}/Image" "${out}/root.img"
+ls -lh "${out}/Image" "${out}/builder.img" "${out}/sbx-init"

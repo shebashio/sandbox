@@ -7,6 +7,17 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
+# Each exception names the path that pulls the crate in and why the advisory
+# cannot be reached. Review on every dependency update; mirrored in
+# .cargo/audit.toml for `cargo audit`.
+ignore = [
+  # rsa (Marvin timing attack) arrives only via sigstore -> openidconnect,
+  # which serves sigstore's interactive signing login. sbxd only verifies
+  # signatures and never calls openidconnect; the attack needs an RSA
+  # private-key decryption oracle, which sbxd does not have. No fixed rsa
+  # release exists. Added 2026-12-15 (LAB-6).
+  { id = "RUSTSEC-2023-0071", reason = "rsa via sigstore->openidconnect; unused signing path, no private-key RSA operations in sbxd" },
+]
 
 [licenses]
 version = 2
