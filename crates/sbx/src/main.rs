@@ -119,6 +119,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: sbx::secrets::SecretCmd,
     },
+    /// Run sbxd as a launchd agent (starts at login, restarts on crash).
+    Daemon {
+        #[command(subcommand)]
+        cmd: sbx::launchd::DaemonCmd,
+    },
     /// The daemon's tamper-evident audit log.
     Audit {
         #[command(subcommand)]
@@ -228,8 +233,12 @@ fn unlink_clone(s: &Sandbox) {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
-    if let Cmd::Audit { cmd } = cli.cmd {
-        return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
+    match cli.cmd {
+        Cmd::Audit { cmd } => {
+            return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
+        }
+        Cmd::Daemon { cmd } => return sbx::launchd::run(cli.home.as_deref(), cmd),
+        _ => {}
     }
     let socket = socket_for(cli.home.as_deref())?;
     if let Cmd::Doctor = cli.cmd {
@@ -366,7 +375,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Port { cmd } => sbx::ports::run(&mut c, cmd).await,
         Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
         Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
-        Cmd::Doctor | Cmd::Audit { .. } => unreachable!("handled above"),
+        Cmd::Doctor | Cmd::Audit { .. } | Cmd::Daemon { .. } => unreachable!("handled above"),
     }
 }
 

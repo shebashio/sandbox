@@ -7,7 +7,7 @@ BIN := target/$(PROFILE)
 SBX_HOME ?= $(HOME)/Library/Application Support/sbx
 ENTITLEMENTS := crates/sbxd/sbxd.entitlements
 
-.PHONY: help build sbx sbxd guest guest-install test lint deny smoke smoke-agent fuzz clean-guest template-lock template-scan
+.PHONY: help build sbx sbxd pkg guest guest-install test lint deny smoke smoke-agent fuzz clean-guest template-lock template-scan
 
 help: ## Show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -22,6 +22,9 @@ sbxd: ## Build sbxd and sign it with the virtualization entitlement (ad hoc)
 	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(BIN)/sbxd
 	@codesign -d --entitlements - $(BIN)/sbxd 2>/dev/null | grep -q com.apple.security.virtualization \
 	  && echo "sbxd signed with com.apple.security.virtualization"
+
+pkg: ## Release tarball, .pkg and Homebrew formula into target/dist (needs `make guest`)
+	scripts/package.sh
 
 guest: ## Build the guest kernel and root disk (Docker) into target/guest
 	guest/build.sh

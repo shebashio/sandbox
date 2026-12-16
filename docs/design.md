@@ -587,6 +587,20 @@ the licence allowlist (no GPL/AGPL/SSPL in host binaries).
 - `sbxd` must be **codesigned with `com.apple.security.virtualization`** and
   notarized; distributed as a signed `.pkg` and a Homebrew tap.
 - Release builds attested with `actions/attest` (`sec-provenance`).
+- **As built (M7)**: `sbx daemon install|uninstall|status` writes and loads a
+  per-user LaunchAgent (`io.shebash.sbxd`, `RunAtLoad`, `KeepAlive` on
+  failure, `LimitLoadToSessionType = Aqua` because sbxd needs the GUI
+  session's keychain and the Secure Enclave key for saved VMs).
+  `scripts/package.sh` (`make pkg`) builds the release tarball, a
+  `productbuild` `.pkg` (arm64, macOS 14+, payload under `/usr/local`) and
+  the Homebrew formula from `packaging/`; sbxd finds the guest in
+  `<prefix>/share/sbx/guest` next to its binary when `$SBX_HOME/guest` does
+  not exist. `.github/workflows/release.yml` runs on `v*` tags: guest on
+  `ubuntu-24.04-arm`, binaries/pkg on `macos-15` with Developer ID signing
+  (hardened runtime) and notarization from secrets (required for a tag),
+  `actions/attest` over every file, `gh attestation verify` pinned to the
+  workflow, then a draft release. SLSA Build Level 2 (no isolated reusable
+  build workflow).
 - **CI caveat**: GitHub-hosted macOS runners cannot run nested VMs, so VM
   integration tests run on a self-hosted Apple Silicon runner; unit tests,
   `clippy`, `cargo-deny` and fuzz smoke runs everywhere.

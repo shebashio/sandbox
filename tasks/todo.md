@@ -125,8 +125,12 @@ Later (not M6): pin the agent image by digest if we stop following `latest`; `co
   - `stop` syncs guest disks, saves (`vm.state`, `0600`, fingerprinted), stops; `start` restores once, else cold-boots; `stop --force` saves nothing
   - persistent machine identifier + MAC per sandbox; restore needs the session unlocked (Secure Enclave key)
   - verified: resume 283 ms with tmpfs kept (unlocked); smokes check the cold-boot fallback while locked
-- [ ] launchd agent, signed + notarized `.pkg`, Homebrew tap
-- [ ] Attested release pipeline (`sec-provenance`)
+- [x] launchd agent, signed + notarized `.pkg`, Homebrew tap
+  - `sbx daemon install|uninstall|status [--print]` (per-user LaunchAgent, Aqua session); plist checked with `plutil` in tests, not loaded
+  - `make pkg`: tarball + `.pkg` + formula + SHA256SUMS; ad hoc locally, Developer ID + notarization from env; packaged binaries boot a VM from an unpacked prefix
+  - needs from Austin: Developer ID Application/Installer certs + notary credentials as secrets; a `shebashio/homebrew-tap` repo
+- [x] Attested release pipeline (`sec-provenance`)
+  - `release.yml` on `v*` tags: guest (ubuntu-24.04-arm) → package (macos-15, signing required for tags) → `actions/attest` → verify → draft release; actionlint clean; not run yet (no tag pushed)
 - [x] Hash-chained audit log + OTel export
   - `sbx-audit`: tracing layer with its own filter → `$SBX_HOME/audit/audit.jsonl` (SHA-256 chain, fixed member order, rotation at 64 MiB, torn-tail recovery, corrupt tail refused); `sbx audit verify [--json]`
   - OTLP logs over HTTP/protobuf (`--otlp-endpoint` / `OTEL_EXPORTER_OTLP_*`) with seq/hash/prev attributes; opentelemetry 0.33.1 vetted with Sonatype

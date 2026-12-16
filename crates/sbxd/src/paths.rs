@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -44,6 +44,21 @@ pub fn default_home() -> Result<PathBuf> {
     sbx_proto::local::default_home().context("cannot find the user data directory; set SBX_HOME")
 }
 
+/// The guest directory when `--guest-dir` is not given: `<home>/guest` if it
+/// exists (`make guest-install`), else the one installed beside sbxd
+/// (`<prefix>/share/sbx/guest` for `<prefix>/bin/sbxd`, as the `.pkg` and
+/// Homebrew install it), else `<home>/guest`.
+fn default_guest(home: &Path, exe: Option<&Path>) -> PathBuf {
+    let own = home.join("guest");
+    if own.is_dir() {
+        return own;
+    }
+    exe.and_then(|e| std::fs::canonicalize(e).ok())
+        .and_then(|e| Some(e.parent()?.parent()?.join("share/sbx/guest")))
+        .filter(|d| d.is_dir())
+        .unwrap_or(own)
+}
+
 impl Paths {
     pub fn new(home: PathBuf, guest: Option<PathBuf>) -> Self {
         Self {
@@ -57,7 +72,8 @@ impl Paths {
             policy_file: home.join("policy.json"),
             secrets_file: home.join("secrets.json"),
             audit: home.join("audit"),
-            guest: guest.unwrap_or_else(|| home.join("guest")),
+            guest: guest
+                .unwrap_or_else(|| default_guest(&home, std::env::current_exe().ok().as_deref())),
             home,
         }
     }
@@ -125,6 +141,25 @@ mod tests {
         let mode = fs::metadata(&p.home).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         assert!(p.sandboxes.is_dir());
+    }
+
+    #[test]
+    fn guest_dir_prefers_home_then_the_installed_one() {
+        let t = tempfile::tempdir().unwrap();
+        let (home, prefix) = (t.path().join("h"), t.path().join("prefix"));
+        let exe = prefix.join("bin/sbxd");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "").unwrap();
+        assert_eq!(default_guest(&home, Some(&exe)), home.join("guest"));
+        let installed = prefix.join("share/sbx/guest");
+        fs::create_dir_all(&installed).unwrap();
+        assert_eq!(
+            default_guest(&home, Some(&exe)),
+            installed.canonicalize().unwrap()
+        );
+        fs::create_dir_all(home.join("guest")).unwrap();
+        assert_eq!(default_guest(&home, Some(&exe)), home.join("guest"));
+        assert_eq!(default_guest(&home, None), home.join("guest"));
     }
 
     #[test]

@@ -13,14 +13,16 @@ Tracking: digin project LAB (design page 698, milestones LAB-3…LAB-10).
 > disk, workspaces shared live at their host paths (or cloned with `--clone`)
 > with commands running as an unprivileged `agent` user, a guest network that
 > is only a userspace gateway enforcing the egress policy, published ports,
-> credentials that stay on the host, and agent templates (`claude`, `codex`,
-> `gemini`) with a private Docker engine in the VM.
+> credentials that stay on the host, agent templates (`claude`, `codex`,
+> `gemini`) with a private Docker engine in the VM, fast resume of stopped
+> sandboxes, a hash-chained audit log with OTLP export, a launchd agent, and
+> an attested release pipeline (`.pkg`, Homebrew).
 
 ## Layout
 
 | Crate | What |
 |---|---|
-| `crates/sbx` | CLI (`sbx run / ls / exec / shell / start / stop / rm / doctor`) and client library |
+| `crates/sbx` | CLI (`sbx run / ls / exec / shell / start / stop / rm / port / policy / secret / audit / daemon / doctor`) and client library |
 | `crates/sbxd` | Daemon: sandbox records, disks, lifecycle, gRPC API on a unix socket |
 | `crates/sbx-proto` | Protobuf API (`sbx.v1`): host API + guest channel, compiled with `protox` (no `protoc` needed) |
 | `crates/sbx-driver` | `Driver` trait every backend implements, plus `FakeDriver` for tests |
@@ -201,6 +203,27 @@ Secure Enclave key is usable only while you are logged in and unlocked).
 Before saving, the guest flushes its disks, so nothing on disk depends on the
 saved state. `sbx stop --force` pulls the plug and saves nothing. After a
 resume, connections that went through the gateway are reset.
+
+## Install (macOS 14+, Apple Silicon)
+
+From a release: the signed, notarized `sbx-<version>-darwin-arm64.pkg`
+installs `sbx` and `sbxd` into `/usr/local/bin` and the guest into
+`/usr/local/share/sbx/guest`; or, from the Homebrew tap, `brew install
+shebashio/tap/sbx`. Then start the daemon at login and check the machine:
+
+```bash
+sbx daemon install    # launchd agent ~/Library/LaunchAgents/io.shebash.sbxd.plist; logs in ~/Library/Logs/sbx/
+sbx daemon status
+sbx doctor
+```
+
+`sbx daemon install --print` shows the agent's plist without installing it;
+`sbx daemon uninstall` stops and removes it (`brew services start sbx` is the
+Homebrew equivalent). The agent runs only in your logged-in GUI session,
+where sbxd can use your keychain and resume saved VMs. To remove the `.pkg`:
+`sbx daemon uninstall`, then `sudo rm /usr/local/bin/sbx /usr/local/bin/sbxd`,
+`sudo rm -r /usr/local/share/sbx` and `sudo pkgutil --forget io.shebash.sbx`.
+Your sandboxes stay in `~/Library/Application Support/sbx` until you delete it.
 
 ## Local development (macOS, Apple Silicon)
 
@@ -431,6 +454,34 @@ CI runs every target for 30 seconds on a pinned nightly.
 runners cannot run nested VMs, so CI runs it only on a self-hosted runner
 labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 
+## Releasing
+
+`make pkg` (needs `make guest`) builds everything a release ships into
+`target/dist`: the tarball (`bin/`, `share/sbx/guest/`) Homebrew installs,
+the `.pkg`, the rendered formula `sbx.rb` and `SHA256SUMS`. Without signing
+variables the binaries are signed ad hoc (fine on this Mac only); with
+`SBX_SIGN_IDENTITY` / `SBX_INSTALLER_IDENTITY` (Developer ID Application /
+Installer) they get the hardened runtime and a secure timestamp, and with
+`SBX_NOTARY_PROFILE` (a `notarytool store-credentials` profile) the `.pkg` is
+notarized and stapled.
+
+Pushing a tag `v<version>` matching the workspace version runs
+`.github/workflows/release.yml`: the guest is built on a Linux arm64 runner,
+the rest on macOS; the job refuses to release without the Developer ID
+secrets listed in the workflow. Every file gets a GitHub artifact
+attestation (`actions/attest`, SLSA Build Level 2), which is verified
+(`gh attestation verify --signer-workflow …/release.yml`) before a **draft**
+release is created; publishing it, and copying `sbx.rb` into the
+`shebashio/homebrew-tap` repository, are done by a person. Check a download
+with:
+
+```bash
+gh attestation verify sbx-0.1.0-darwin-arm64.pkg --repo shebashio/sandbox
+```
+
+While this repository is private, Homebrew can only fetch the tarball with a
+`HOMEBREW_GITHUB_API_TOKEN` that can read it.
+
 ## Security notes
 
 - **Boundary**: each sandbox is a hardware-virtualized VM. Its channels to
@@ -497,6 +548,7 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 | `docker: Cannot connect to the Docker daemon` | engine still starting (a few seconds after boot) or crashing: `/var/log/dockerd.log` in the sandbox (as root) |
 | `sbx run claude` stops at `installing … failed` | `sbx policy log` (registry.npmjs.org must be allowed); the npm output is printed above the error |
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
+| `sbx daemon status` says loaded but not running | `~/Library/Logs/sbx/sbxd.log`; launchd restarts a crashed sbxd every 10 s at most |
 | `sbxd is already running` | another daemon owns the socket; stop it or use `--home` |
 | Sandbox stuck after a crash | `sbx stop --force <name>`, then `sbx start` |
 | `sbxd: audit log … run sbx audit verify` at start | the last audit line fails its hash: `sbx audit verify` shows where; keep the file as evidence and move it aside (`audit/audit.jsonl`) to start a new chain |

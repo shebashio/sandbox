@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod exec;
 pub mod git;
+pub mod launchd;
 pub mod mounts;
 pub mod policy;
 pub mod ports;
