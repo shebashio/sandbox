@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package sbx.v1;
+
+// Exec streams are shared by the host API (sbx -> sbxd) and the guest
+// channel (sbxd -> sbx-init). The first ExecInput on a stream must be `start`.
+
+message ExecStart {
+  // Sandbox id or name. Required on the host API, ignored by the guest.
+  string sandbox = 1;
+  // Program and arguments. Empty means the guest's login shell.
+  repeated string argv = 2;
+  map<string, string> env = 3;
+  // Working directory inside the guest. Empty means the user's home.
+  string cwd = 4;
+  // Allocate a pseudo-terminal. stdout carries the merged tty output.
+  bool tty = 5;
+  WindowSize size = 6;
+}
+
+message WindowSize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+
+message ExecInput {
+  oneof input {
+    ExecStart start = 1;
+    bytes stdin = 2;
+    WindowSize resize = 3;
+    // POSIX signal number to deliver to the process (group, when tty).
+    int32 signal = 4;
+    // Close the process's stdin.
+    bool stdin_eof = 5;
+  }
+}
+
+message ExecStarted {
+  uint32 pid = 1;
+}
+
+message ExecExited {
+  // Exit status when the process exited normally.
+  int32 code = 1;
+  // Terminating signal number, 0 when it exited normally.
+  int32 signal = 2;
+}
+
+message ExecOutput {
+  oneof output {
+    ExecStarted started = 1;
+    bytes stdout = 2;
+    bytes stderr = 3;
+    ExecExited exited = 4;
+  }
+}

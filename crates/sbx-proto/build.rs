@@ -1,0 +1,19 @@
+//! Compiles the protobuf API with `protox` (pure Rust), so building needs no
+//! `protoc` on the machine.
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let protos = [
+        "proto/sbx/v1/exec.proto",
+        "proto/sbx/v1/sandbox.proto",
+        "proto/sbx/v1/guest.proto",
+    ];
+    for p in &protos {
+        println!("cargo:rerun-if-changed={p}");
+    }
+    let fds = protox::compile(protos, ["proto"])?;
+    tonic_prost_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .compile_fds(fds)?;
+    Ok(())
+}

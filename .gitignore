@@ -1,0 +1,6 @@
+/target
+.env
+.env.*
+*.img
+*.log
+.DS_Store

@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package sbx.v1;
+
+import "sbx/v1/exec.proto";
+
+// Host API: served by sbxd on a local unix socket, and later by the hosted
+// control plane over HTTPS. The CLI speaks only this API.
+service Sandboxes {
+  // Create a sandbox, or return the existing one with the same identity.
+  rpc Create(CreateRequest) returns (Sandbox);
+  rpc Get(GetRequest) returns (Sandbox);
+  rpc List(ListRequest) returns (ListResponse);
+  rpc Start(StartRequest) returns (Sandbox);
+  rpc Stop(StopRequest) returns (Sandbox);
+  rpc Remove(RemoveRequest) returns (RemoveResponse);
+  // Run a process in a running sandbox. First input must be `start`.
+  rpc Exec(stream ExecInput) returns (stream ExecOutput);
+}
+
+service System {
+  rpc Info(InfoRequest) returns (InfoResponse);
+}
+
+enum State {
+  STATE_UNSPECIFIED = 0;
+  STATE_CREATED = 1;
+  STATE_STARTING = 2;
+  STATE_RUNNING = 3;
+  STATE_STOPPING = 4;
+  STATE_STOPPED = 5;
+  STATE_ERROR = 6;
+}
+
+message Sandbox {
+  string id = 1;
+  string name = 2;
+  // Absolute host path of the workspace this sandbox belongs to.
+  string workspace = 3;
+  string template = 4;
+  State state = 5;
+  uint32 cpus = 6;
+  uint64 memory_mib = 7;
+  string driver = 8;
+  int64 created_at_unix = 9;
+  // Human-readable reason when state is STATE_ERROR.
+  string error = 10;
+}
+
+message CreateRequest {
+  // Optional display name; defaults to "<workspace dir>-<template>".
+  string name = 1;
+  string workspace = 2;
+  string template = 3;
+  // 0 means the daemon default.
+  uint32 cpus = 4;
+  uint64 memory_mib = 5;
+}
+
+message GetRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+}
+
+message ListRequest {}
+
+message ListResponse {
+  repeated Sandbox sandboxes = 1;
+}
+
+message StartRequest {
+  string sandbox = 1;
+}
+
+message StopRequest {
+  string sandbox = 1;
+  // Skip the guest's clean shutdown and stop the VM immediately.
+  bool force = 2;
+}
+
+message RemoveRequest {
+  string sandbox = 1;
+  // Stop the sandbox first if it is running.
+  bool force = 2;
+}
+
+message RemoveResponse {}
+
+message InfoRequest {}
+
+message InfoResponse {
+  string version = 1;
+  string driver = 2;
+  // Host checks for `sbx doctor`.
+  repeated Check checks = 3;
+}
+
+message Check {
+  string name = 1;
+  bool ok = 2;
+  string detail = 3;
+}

@@ -1,0 +1,50 @@
+[package]
+name = "driver-vz"
+description = "SHE BASH Sandbox driver for Apple Virtualization.framework (macOS)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+async-trait.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSError", "NSFileHandle", "NSString", "NSURL", "NSObject", "block2"] }
+objc2-virtualization = { workspace = true, features = [
+  "block2",
+  "dispatch2",
+  "objc2-core-foundation",
+  "VZBootLoader",
+  "VZLinuxBootLoader",
+  "VZVirtualMachine",
+  "VZVirtualMachineConfiguration",
+  "VZPlatformConfiguration",
+  "VZGenericPlatformConfiguration",
+  "VZStorageDeviceAttachment",
+  "VZDiskImageStorageDeviceAttachment",
+  "VZStorageDeviceConfiguration",
+  "VZVirtioBlockDeviceConfiguration",
+  "VZSerialPortConfiguration",
+  "VZVirtioConsoleDeviceSerialPortConfiguration",
+  "VZSerialPortAttachment",
+  "VZFileHandleSerialPortAttachment",
+  "VZSocketDevice",
+  "VZSocketDeviceConfiguration",
+  "VZVirtioSocketDevice",
+  "VZVirtioSocketDeviceConfiguration",
+  "VZVirtioSocketConnection",
+  "VZEntropyDeviceConfiguration",
+  "VZVirtioEntropyDeviceConfiguration",
+  "VZMemoryBalloonDeviceConfiguration",
+  "VZVirtioTraditionalMemoryBalloonDeviceConfiguration",
+] }
+sbx-driver.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

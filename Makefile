@@ -1,0 +1,50 @@
+# SHE BASH Sandbox developer targets. `make help` lists them.
+
+SHELL := /bin/bash
+PROFILE ?= debug
+CARGO_PROFILE_FLAG := $(if $(filter release,$(PROFILE)),--release,)
+BIN := target/$(PROFILE)
+SBX_HOME ?= $(HOME)/Library/Application Support/sbx
+ENTITLEMENTS := crates/sbxd/sbxd.entitlements
+
+.PHONY: help build sbx sbxd guest guest-install test lint deny smoke clean-guest
+
+help: ## Show targets
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
+
+build: sbx sbxd ## Build sbx and a signed sbxd
+
+sbx: ## Build the CLI
+	cargo build $(CARGO_PROFILE_FLAG) -p sbx
+
+sbxd: ## Build sbxd and sign it with the virtualization entitlement (ad hoc)
+	cargo build $(CARGO_PROFILE_FLAG) -p sbxd
+	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(BIN)/sbxd
+	@codesign -d --entitlements - $(BIN)/sbxd 2>/dev/null | grep -q com.apple.security.virtualization \
+	  && echo "sbxd signed with com.apple.security.virtualization"
+
+guest: ## Build the guest kernel and root disk (Docker) into target/guest
+	guest/build.sh
+
+guest-install: ## Copy the guest kernel and root disk into $SBX_HOME/guest
+	install -d -m 700 "$(SBX_HOME)" "$(SBX_HOME)/guest"
+	install -m 600 target/guest/Image target/guest/root.img "$(SBX_HOME)/guest/"
+	@echo "installed guest into $(SBX_HOME)/guest"
+
+test: ## Unit and integration tests (no VM)
+	cargo test --workspace
+
+lint: ## fmt, clippy (host and guest targets)
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy -p sbx-init --target aarch64-unknown-linux-musl --all-targets -- -D warnings
+
+deny: ## Licences, advisories, sources
+	cargo deny check advisories bans licenses sources
+	cargo audit
+
+smoke: build ## Boot a real VM and run commands in it (needs `make guest`)
+	scripts/vm-smoke.sh
+
+clean-guest: ## Remove built guest assets
+	rm -rf target/guest

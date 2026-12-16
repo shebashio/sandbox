@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package sbx.v1;
+
+import "sbx/v1/exec.proto";
+
+// Guest channel: served by sbx-init inside the VM on vsock port 1024.
+// Only sbxd connects to it.
+service Guest {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc Exec(stream ExecInput) returns (stream ExecOutput);
+  // Set the guest's wall clock. VMs have no battery-backed clock, so the
+  // host sets it after boot (and after resume).
+  rpc SyncClock(SyncClockRequest) returns (SyncClockResponse);
+  // Sync filesystems and power the VM off.
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string version = 1;
+  string kernel = 2;
+  uint64 uptime_ms = 3;
+}
+
+message ShutdownRequest {}
+
+message ShutdownResponse {}
+
+message SyncClockRequest {
+  // Host wall-clock time, nanoseconds since the Unix epoch.
+  int64 unix_nanos = 1;
+}
+
+message SyncClockResponse {}
