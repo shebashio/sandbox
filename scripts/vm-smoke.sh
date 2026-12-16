@@ -71,7 +71,8 @@ disks=("${SBX_HOME}"/templates/[0-9a-f]*.img)
 [[ ${#disks[@]} == 1 && -f "${disks[0]}" ]] || fail "want one template disk, got: ${disks[*]}"
 [[ -z "$(ls -A "${SBX_HOME}/templates/builds")" ]] || fail "builder left files behind"
 [[ "$(sbx exec -T "${name}" -- sh -c '. /etc/os-release && echo $ID' < /dev/null)" == "wolfi" ]] || fail "root is not the wolfi image"
-sbx exec -T "${name}" -- sh -c 'command -v bash git curl jq ssh' < /dev/null >/dev/null || fail "base template tools missing"
+sbx exec -T "${name}" -- sh -c 'command -v bash git curl jq ssh sudo' < /dev/null >/dev/null || fail "base template tools missing"
+[[ "$(sbx exec -T "${name}" -- sudo -n id -u < /dev/null)" == 0 ]] || fail "agent cannot sudo without a password"
 [[ "$(sbx exec -T "${name}" -- cat /proc/1/comm < /dev/null)" == "sbx-init" ]] || fail "PID 1 is not sbx-init"
 start=$(date +%s)
 sbx run base "${work2}" -- true < /dev/null || fail "second run"

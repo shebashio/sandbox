@@ -27,7 +27,7 @@ use crate::paths::Paths;
 /// `base` is built from `templates/base` by `.github/workflows/templates.yml`.
 pub const BUILTIN: &[(&str, &str)] = &[(
     "base",
-    "ghcr.io/shebashio/sandbox/base@sha256:494dbf3b2a2457741e228438faa15ba2f950c4bfe87a369638bc4e764a4a364d",
+    "ghcr.io/shebashio/sandbox/base@sha256:5e7256083e0b2ddf03e623f822df7fbfb0e8e3f8c745ee531928616913f20c2b",
 )];
 
 /// Bumped whenever the disk layout below changes, so old disks are rebuilt.
