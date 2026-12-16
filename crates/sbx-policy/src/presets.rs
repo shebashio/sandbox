@@ -29,6 +29,20 @@ pub const BALANCED: &[&str] = &[
     "generativelanguage.googleapis.com",
     "api.mistral.ai",
     "openrouter.ai",
+    // Agent sign-in and account services, for the agents' own accounts
+    // (not an API key). Claude Code: the hosts its network docs list for the
+    // CLI (platform.claude.com does every OAuth token exchange and refresh).
+    "claude.ai",
+    "claude.com",
+    "platform.claude.com",
+    "mcp-proxy.anthropic.com",
+    "code.claude.com",
+    // Codex with a ChatGPT sign-in.
+    "auth.openai.com",
+    "chatgpt.com",
+    // Gemini CLI with a Google sign-in (token exchange, Code Assist API).
+    "oauth2.googleapis.com",
+    "cloudcode-pa.googleapis.com",
     // Code hosts
     "github.com",
     "api.github.com",
@@ -135,6 +149,27 @@ mod tests {
         assert_eq!(Preset::Balanced.rules().len(), BALANCED.len());
         assert_eq!(Preset::AllowAll.rules().len(), 1);
         assert!(Preset::DenyAll.rules().is_empty());
+    }
+
+    /// Each agent template must start and sign in under `balanced`: Claude
+    /// Code refuses to start when its setup check cannot reach
+    /// platform.claude.com.
+    #[test]
+    fn balanced_lets_every_agent_sign_in() {
+        let p = crate::Policy::init(Preset::Balanced);
+        for host in [
+            "api.anthropic.com",
+            "platform.claude.com",
+            "claude.ai",
+            "api.openai.com",
+            "auth.openai.com",
+            "chatgpt.com",
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+        ] {
+            assert!(p.resolves(host, None), "{host} is not allowed by balanced");
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ When something goes wrong, start here.
 | TLS errors to an AI API in the sandbox | the tool must trust `/etc/sbx/ca.pem` (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` are set); sbxd log `gateway.intercept` |
 | `docker: Cannot connect to the Docker daemon` | engine still starting (a few seconds after boot) or crashing: `/var/log/dockerd.log` in the sandbox (as root) |
 | `sbx run claude` stops at `installing … failed` | `sbx policy log` (registry.npmjs.org must be allowed); the npm output is printed above the error |
+| Claude Code: "Unable to connect to Anthropic services … ENOTFOUND" | `sbx policy log`: a sign-in host is blocked (policy made before these were in `balanced`); allow it, see [Agents](guide.md#agents) |
 | `invalid VM configuration … entitlement` | `sbxd` not signed: `make sbxd` |
 | `sbx daemon status` says loaded but not running | `~/Library/Logs/sbx/sbxd.log`; launchd restarts a crashed sbxd every 10 s at most |
 | `sbxd is already running` | another daemon owns the socket; stop it or use `--home` |
