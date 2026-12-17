@@ -169,6 +169,9 @@ pub struct CreateSpec {
     /// Ports to publish, as `[[HOST_IP:]HOST_PORT:]SANDBOX_PORT[/PROTOCOL]`.
     /// Applied when the sandbox is created; ignored when it already exists.
     pub publish: Vec<String>,
+    /// The egress policy to give it; empty for the default. Ignored when
+    /// it already exists.
+    pub policy: String,
 }
 
 #[derive(Debug)]
@@ -656,6 +659,19 @@ impl Daemon {
         }
         let id = sandbox_id(&workspace, &template);
         let ports = parse_ports(&req.publish)?;
+        // Refused before anything is built; empty means the default, which
+        // may be none yet (then the sandbox has no network until one is
+        // chosen).
+        let policy = if req.policy.is_empty() {
+            self.policy.policy_of(None)
+        } else if self.policy.get().exists(&req.policy) {
+            Some(req.policy.clone())
+        } else {
+            return Err(Error::Invalid(format!(
+                "no policy called {} (see `sbx policy show`)",
+                req.policy
+            )));
+        };
 
         let lock = self.lock_for(&id);
         let _guard = lock.lock().await;
@@ -756,16 +772,20 @@ impl Daemon {
             std::fs::copy(&state, dir.join(STATE_DISK))
                 .map_err(io_err("cloning the empty state disk"))?;
             self.driver.create(&self.vm_spec(&record)).await?;
+            if let Some(policy) = &policy {
+                self.policy.assign(&id, policy)?;
+            }
             self.store.insert(record.clone())?;
             Ok::<_, Error>(())
         }
         .await;
         if let Err(e) = result {
+            let _ = self.policy.remove_sandbox(&id);
             let _ = self.driver.delete(&id).await;
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
-        info!(event = "sandbox.create", sandbox = %record.id, name = %record.name, template = %record.template, image = %record.image);
+        info!(event = "sandbox.create", sandbox = %record.id, name = %record.name, template = %record.template, image = %record.image, policy = policy.as_deref().unwrap_or(""));
         Ok(self.view(record).await)
     }
 

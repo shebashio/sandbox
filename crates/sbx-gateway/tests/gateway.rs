@@ -15,7 +15,7 @@ use sbx_gateway::{
     Binding, Config, Conn, ConnEvent, Credentials, Dialer, EventSink, GATEWAY_IP, GUEST_IP,
     Gateway, HOST_ALIAS, Interception, PolicySource, Upstream,
 };
-use sbx_policy::{Decision, Policy, Preset};
+use sbx_policy::{Decision, Policy, Preset, Scope};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
@@ -440,9 +440,12 @@ impl Guest {
 }
 
 fn policy(preset: Preset, rules: &[(Decision, &str)]) -> Arc<LivePolicy> {
+    // An editable copy of the preset, as the default.
     let mut p = Policy::init(preset);
+    p.create("test", &preset.to_string()).unwrap();
+    p.set_default("test").unwrap();
     for (d, r) in rules {
-        p.add(*d, r.parse().unwrap(), None).unwrap();
+        p.add(*d, r.parse().unwrap(), &Scope::Default).unwrap();
     }
     LivePolicy::new(p)
 }
@@ -463,8 +466,12 @@ async fn dns_answers_allowed_names_only() {
     assert_eq!(g.resolve(HOST_ALIAS).await, GATEWAY_IP);
     // Policy changes apply to the next query.
     p.change(|p| {
-        p.add(Decision::Allow, "example.com".parse().unwrap(), None)
-            .unwrap();
+        p.add(
+            Decision::Allow,
+            "example.com".parse().unwrap(),
+            &Scope::Default,
+        )
+        .unwrap();
     });
     assert!(matches!(
         g.lookup("example.com", 1).await,
@@ -520,8 +527,12 @@ async fn refuses_what_the_policy_does_not_allow() {
     // A deny added while running applies to the next connection.
     assert!(g.connect(ip, 443).await.is_ok());
     p.change(|p| {
-        p.add(Decision::Deny, "github.com".parse().unwrap(), None)
-            .unwrap();
+        p.add(
+            Decision::Deny,
+            "github.com".parse().unwrap(),
+            &Scope::Default,
+        )
+        .unwrap();
     });
     assert_eq!(g.connect(ip, 443).await, Err(tcp::State::Closed));
 }
@@ -566,8 +577,12 @@ async fn the_host_needs_a_localhost_rule() {
     let host = g.resolve(HOST_ALIAS).await;
     assert_eq!(g.connect(host, 8080).await, Err(tcp::State::Closed));
     p.change(|p| {
-        p.add(Decision::Allow, "localhost:8080".parse().unwrap(), None)
-            .unwrap();
+        p.add(
+            Decision::Allow,
+            "localhost:8080".parse().unwrap(),
+            &Scope::Default,
+        )
+        .unwrap();
     });
     let h = g.connect(host, 8080).await.expect("host port allowed");
     assert_eq!(g.recv(h, 6).await, b"hello\n");

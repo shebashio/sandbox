@@ -285,20 +285,36 @@ Modelled on Docker Sandboxes' network policy (sbx 0.56). Plan and slices:
   and DNS server, and opens every upstream connection itself, so every flow
   passes the policy check.
 
-**Policy (as built, slice 1).** `sbx-policy` is pure Rust (no I/O); sbxd keeps
-one policy in `$SBX_HOME/policy.json` (0600, written atomically before a change
-takes effect) and serves it over the `Policies` API.
+**Policy (as built, slice 1; named policies, LAB-17).** `sbx-policy` is pure
+Rust (no I/O); sbxd keeps everything in `$SBX_HOME/policy.json` (0600,
+`version` 1, written atomically before a change takes effect) and serves it
+over the `Policies` API.
 
-- **Presets**: `allow-all` (`**`), `balanced` (the list in
+- **Named policies**: built-ins `allow-all` (`**`), `balanced` (the list in
   `crates/sbx-policy/src/presets.rs`: AI APIs, code hosts, language and OS
-  package repositories, container registries, certificate status), `deny-all`.
-  No preset means **no network**; `sbx run` asks for one on a terminal and
-  refuses otherwise.
-- **Rules**: `sbx policy allow|deny network [--sandbox S] RES[,RES]`.
-  Resources: `host`, `*.one-level`, `**.any-depth` (wildcards never cover the
-  apex), `host:port`, IPv4/IPv6 CIDR (`[v6]:port`), `**`. Case-insensitive; a
-  bare `*` is refused. Global unless `--sandbox`; a sandbox's rules are
-  removed with it.
+  package repositories, container registries, certificate status) and
+  `deny-all` are generated from the code, never stored, read-only, with rule
+  ids `balanced:N`. Custom policies (`create NAME --from P`) are snapshots:
+  every rule of P at that moment, stored under `custom` with their own `rN`
+  rules; `from` is kept only for display.
+- **Assignment**: `default` names the policy new sandboxes get and that
+  sandboxes never given one use; `assigned` maps a sandbox id to its policy
+  (set at create with `--policy`, swapped with `use`, dropped when the
+  sandbox is removed). No policy for a sandbox means **no network**;
+  `sbx run` without `--policy` asks for a default on a terminal and refuses
+  otherwise. A custom policy cannot be deleted while it is the default or
+  assigned.
+- **Rules**: `sbx policy allow|deny network [--policy P | --sandbox S]
+  RES[,RES]`. Resources: `host`, `*.one-level`, `**.any-depth` (wildcards
+  never cover the apex), `host:port`, IPv4/IPv6 CIDR (`[v6]:port`), `**`.
+  Case-insensitive; a bare `*` is refused. With neither flag the rule goes
+  into the default policy, refused when that is a built-in. A sandbox's own
+  rules sit on top of its policy and are removed with it.
+- **Migration**: a version-0 file (`preset` plus global and sandbox rules) is
+  converted on load and written back. An untouched preset becomes the
+  built-in default; otherwise the global rules become custom policy `custom`
+  (from the preset), the default. Sandbox rules are unchanged, so every
+  verdict is the same before and after.
 - **Evaluation**: deny beats allow from any scope; otherwise the first allow
   that matches; otherwise "no matching allow rule (default deny)". The same
   resource cannot be allowed and denied in one scope.
@@ -526,7 +542,7 @@ sbx exec [-u U] [-w D] <sbx> -- <cmd>  run a command (as agent; -u root)
 sbx shell [-u U] [-w D] <sbx>   interactive shell
 sbx stop|start|rm <sbx>         lifecycle (stop saves state for fast resume)
 sbx logs <sbx> [-f]             agent + system logs
-sbx policy init|reset|allow|deny|rm|ls|check|log  egress policy
+sbx policy init|reset|create|delete|use|show|allow|deny|rm|ls|check|log  egress policies
 sbx port publish|unpublish|ls <sbx> [spec...]   host ports into a sandbox (-p on run)
 sbx secret set|set-custom|ls|rm credentials (values never printed)
 sbx sync pull|push <sbx>        copy/git workspace modes

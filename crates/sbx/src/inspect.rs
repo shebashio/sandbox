@@ -6,7 +6,7 @@ use sbx_proto::v1::{
     GetPolicyRequest, GetRequest, ListSecretsRequest, Policy, PolicyRule, Sandbox, StoredSecret,
 };
 
-use crate::policy::decision_name;
+use crate::policy::{decision_name, kind_of};
 use crate::ports::{display as port_display, port_json};
 use crate::tui::ui::{age, bytes};
 use crate::{Client, state_name, status_error};
@@ -16,12 +16,16 @@ use crate::{Client, state_name, status_error};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inspection {
     pub sandbox: Sandbox,
-    /// The global preset; empty when none has been chosen.
-    pub preset: String,
-    /// Rules scoped to this sandbox.
+    /// The policy it uses; empty when there is none.
+    pub policy: String,
+    /// Whether that policy is a built-in (read-only).
+    pub builtin: bool,
+    /// For a custom policy: what it was copied from.
+    pub from: String,
+    /// Rules scoped to this sandbox, on top of its policy.
     pub own_rules: Vec<PolicyRule>,
-    /// Rules for every sandbox, from the preset or added.
-    pub global_rules: Vec<PolicyRule>,
+    /// Its policy's rules.
+    pub policy_rules: Vec<PolicyRule>,
     pub secrets: Vec<ScopedSecret>,
 }
 
@@ -48,17 +52,14 @@ impl ScopedSecret {
 }
 
 impl Inspection {
-    /// Splits `rules` (those in force for the sandbox) and keeps only the
-    /// secrets that apply to it.
-    pub fn new(
-        sandbox: Sandbox,
-        preset: String,
-        rules: Vec<PolicyRule>,
-        secrets: Vec<StoredSecret>,
-    ) -> Self {
+    /// Splits the policy in force for the sandbox into its policy's rules
+    /// and its own, and keeps only the secrets that apply to it.
+    pub fn new(sandbox: Sandbox, policy: Policy, secrets: Vec<StoredSecret>) -> Self {
         let id = sandbox.id.clone();
-        let (own_rules, global_rules): (Vec<_>, Vec<_>) =
-            rules.into_iter().partition(|r| !r.sandbox_id.is_empty());
+        let (own_rules, policy_rules): (Vec<_>, Vec<_>) = policy
+            .rules
+            .into_iter()
+            .partition(|r| !r.sandbox_id.is_empty());
         let own_rules = own_rules
             .into_iter()
             .filter(|r| r.sandbox_id == id)
@@ -79,9 +80,11 @@ impl Inspection {
         });
         Self {
             sandbox,
-            preset,
+            policy: policy.name,
+            builtin: policy.builtin,
+            from: policy.from,
             own_rules,
-            global_rules,
+            policy_rules,
             secrets: scoped,
         }
     }
@@ -102,6 +105,7 @@ pub async fn fetch(c: &mut Client, sandbox: &str) -> Result<(Sandbox, Policy)> {
         .policies
         .get(GetPolicyRequest {
             sandbox: s.id.clone(),
+            policy: String::new(),
         })
         .await
         .map_err(status_error)?
@@ -119,7 +123,7 @@ pub async fn gather(c: &mut Client, sandbox: &str) -> Result<Inspection> {
         .map_err(status_error)?
         .into_inner()
         .secrets;
-    Ok(Inspection::new(s, policy.preset, policy.rules, secrets))
+    Ok(Inspection::new(s, policy, secrets))
 }
 
 /// Whether a section can be changed after the sandbox is made, and how.
@@ -278,28 +282,32 @@ pub fn sections(i: &Inspection, now: i64) -> Vec<Section> {
     };
 
     let added = i
-        .global_rules
+        .policy_rules
         .iter()
         .filter(|r| r.origin == "added")
         .count();
-    let mut net = vec![
-        row(
-            "Preset",
-            if i.preset.is_empty() {
-                "none chosen; no network until `sbx policy init`".into()
+    let mut net = vec![row(
+        "Policy",
+        if i.policy.is_empty() {
+            "none; no network until `sbx policy init`".into()
+        } else {
+            format!("{} ({})", i.policy, kind_of(i.builtin, &i.from))
+        },
+    )];
+    if !i.policy.is_empty() {
+        net.push(row(
+            "Policy rules",
+            if i.builtin {
+                format!("{} (read-only)", i.policy_rules.len())
             } else {
-                format!("{} (global, every sandbox)", i.preset)
+                format!(
+                    "{} ({} copied, {added} added)",
+                    i.policy_rules.len(),
+                    i.policy_rules.len() - added
+                )
             },
-        ),
-        row(
-            "Global rules",
-            format!(
-                "{} ({} from the preset, {added} added)",
-                i.global_rules.len(),
-                i.global_rules.len() - added
-            ),
-        ),
-    ];
+        ));
+    }
     if i.own_rules.is_empty() {
         net.push(row("Own rules", "none".into()));
     }
@@ -310,10 +318,10 @@ pub fn sections(i: &Inspection, now: i64) -> Vec<Section> {
         title: "Network",
         change: Change::With {
             cli: format!(
-                "`sbx policy allow|deny network --sandbox {} HOST`; the preset, for every sandbox, with `sbx policy init`",
+                "`sbx policy use NAME --sandbox {0}`; its own rules with `sbx policy allow|deny network --sandbox {0} HOST`",
                 s.name
             ),
-            dashboard: "Network tab (a / b)",
+            dashboard: "P to swap the policy; Network tab (a / b)",
         },
         rows: net,
     };
@@ -417,9 +425,11 @@ pub fn json(i: &Inspection) -> serde_json::Value {
         })).collect::<Vec<_>>(),
         "ports": s.ports.iter().map(port_json).collect::<Vec<_>>(),
         "network": {
-            "preset": null_if_empty(&i.preset),
+            "policy": null_if_empty(&i.policy),
+            "builtin": i.builtin,
+            "from": null_if_empty(&i.from),
             "rules": i.own_rules.iter().map(rule_json).collect::<Vec<_>>(),
-            "global_rules": i.global_rules.iter().map(rule_json).collect::<Vec<_>>(),
+            "policy_rules": i.policy_rules.iter().map(rule_json).collect::<Vec<_>>(),
         },
         "secrets": i.secrets.iter().map(|x| serde_json::json!({
             "service": x.secret.service,
@@ -456,6 +466,7 @@ mod tests {
             sandbox_id: sandbox_id.into(),
             sandbox_name: String::new(),
             origin: origin.into(),
+            policy: if sandbox_id.is_empty() { "mine" } else { "" }.into(),
         }
     }
 
@@ -491,12 +502,16 @@ mod tests {
     fn inspection() -> Inspection {
         Inspection::new(
             sandbox(),
-            "balanced".into(),
-            vec![
-                rule("r1", "", "github.com", "default"),
-                rule("r2", "", "example.com", "added"),
-                rule("r3", "abc123def456", "internal.test", "added"),
-            ],
+            Policy {
+                name: "mine".into(),
+                from: "balanced".into(),
+                rules: vec![
+                    rule("r1", "", "github.com", "default"),
+                    rule("r2", "", "example.com", "added"),
+                    rule("r3", "abc123def456", "internal.test", "added"),
+                ],
+                ..Default::default()
+            },
             vec![
                 secret("", "github"),
                 secret("", "anthropic"),
@@ -525,11 +540,12 @@ mod tests {
     }
 
     #[test]
-    fn rules_split_into_own_and_global() {
+    fn rules_split_into_own_and_the_policys() {
         let i = inspection();
         assert_eq!(i.own_rules.len(), 1);
         assert_eq!(i.own_rules[0].resource, "internal.test");
-        assert_eq!(i.global_rules.len(), 2);
+        assert_eq!(i.policy_rules.len(), 2);
+        assert_eq!(i.policy, "mine");
     }
 
     #[test]
@@ -565,8 +581,9 @@ mod tests {
             "Image         —",
             "/data → /mnt/data (read-only)",
             "127.0.0.1:8080->3000/tcp4  active",
-            "balanced (global, every sandbox)",
-            "2 (1 from the preset, 1 added)",
+            "Policy        mine (custom, from balanced)",
+            "2 (1 copied, 1 added)",
+            "`sbx policy use NAME --sandbox app-claude`",
             "allow internal.test",
             "change with `sbx secret set SERVICE --sandbox app-claude`",
         ] {
@@ -586,7 +603,9 @@ mod tests {
     #[test]
     fn json_carries_no_secret_value() {
         let v = json(&inspection());
-        assert_eq!(v["network"]["preset"], "balanced");
+        assert_eq!(v["network"]["policy"], "mine");
+        assert_eq!(v["network"]["from"], "balanced");
+        assert_eq!(v["network"]["policy_rules"].as_array().unwrap().len(), 2);
         assert_eq!(v["image"], serde_json::Value::Null);
         for s in v["secrets"].as_array().unwrap() {
             let keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
