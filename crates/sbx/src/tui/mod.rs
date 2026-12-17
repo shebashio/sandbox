@@ -22,7 +22,8 @@ use ratatui::DefaultTerminal;
 use sbx_proto::v1::{
     AddRulesRequest, Decision, GetRequest, GuestStats, ListRequest, ListSecretsRequest,
     ListSecretsResponse, LogEntry, LogRequest, RemoveRequest, RemoveSecretRequest, Sandbox,
-    SandboxStatsRequest, SetSecretRequest, StartRequest, State, StopRequest,
+    SandboxStatsRequest, SetCustomSecretRequest, SetSecretRequest, StartRequest, State,
+    StopRequest,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -322,6 +323,55 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
                         "Stored"
                     };
                     format!("{verb} the {service} secret for {scope}")
+                }),
+            )
+        }
+        Action::SetCustomSecret {
+            env,
+            hosts,
+            headers,
+            sandbox,
+            value,
+            replace,
+        } => {
+            let r = client
+                .secrets
+                .clone()
+                .set_custom(SetCustomSecretRequest {
+                    hosts,
+                    env: env.clone(),
+                    headers,
+                    sandbox: sandbox.clone(),
+                    value: value.expose().to_owned(),
+                    force: replace,
+                })
+                .await;
+            drop(value);
+            if let Err(e) = &r
+                && e.code() == tonic::Code::FailedPrecondition
+                && !replace
+            {
+                let _ = tx
+                    .send(Msg::Done {
+                        id: None,
+                        result: Err(format!(
+                            "A custom secret for {env} is already stored there; nothing \
+                             changed. Select it and press enter to replace it."
+                        )),
+                    })
+                    .await;
+                return;
+            }
+            (
+                None,
+                r.map(|r| {
+                    let r = r.into_inner();
+                    let verb = if r.replaced { "Replaced" } else { "Stored" };
+                    format!(
+                        "{verb} {}: sandboxes see a placeholder in {env}, sent as the value only to {}",
+                        r.name,
+                        r.hosts.join(", ")
+                    )
                 }),
             )
         }

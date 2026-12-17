@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState, Wrap,
 };
-use sbx_proto::v1::{Sandbox, State};
+use sbx_proto::v1::{Sandbox, State, StoredSecret};
 
 use super::app::{
     App, CreateForm, Field, Modal, Panel, SecretField, SecretForm, TEMPLATES, Usage, scope_label,
@@ -358,7 +358,8 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
                 Line::from(""),
                 Line::from("No secrets stored.").style(Style::new().fg(Color::White)),
                 Line::from(""),
-                Line::from("Press n to store an API key for one sandbox or for all of them."),
+                Line::from("Press n to store an API key for one sandbox or for all of them,"),
+                Line::from("for a known service or for any other API (custom)."),
                 Line::from("Sandboxes only ever see a placeholder; the gateway on this Mac sends the value."),
             ])
             .alignment(Alignment::Center)
@@ -367,6 +368,14 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    // Wide enough for `custom:SOME_LONG_NAME`, never narrower than before.
+    let service_width = app
+        .secrets
+        .iter()
+        .map(|s| s.service.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(12, 32) as u16;
     let rows = app.secrets.iter().map(|s| {
         Row::new(vec![
             Line::from(scope_label(s)),
@@ -376,14 +385,14 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
             )),
             Line::from("•••••• stored"),
             Line::from(s.env.join(", ")),
-            Line::from(s.hosts.join(", ")).style(Style::new().fg(MUTED)),
+            Line::from(sent_to(s)).style(Style::new().fg(MUTED)),
         ])
     });
     let table = Table::new(
         rows,
         [
             Constraint::Length(24),
-            Constraint::Length(12),
+            Constraint::Length(service_width + 1),
             Constraint::Length(14),
             Constraint::Length(28),
             Constraint::Min(20),
@@ -410,8 +419,20 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(table, area, &mut state);
 }
 
+/// Where a secret's value goes: its hosts and, for a custom secret whose
+/// headers are not the defaults, the headers it is sent in.
+fn sent_to(s: &StoredSecret) -> String {
+    let hosts = s.hosts.join(", ");
+    if s.custom && !s.default_headers && !s.headers.is_empty() {
+        format!("{hosts}  (in {})", s.headers.join(", "))
+    } else {
+        hosts
+    }
+}
+
 fn secret_form(f: &mut Frame, area: Rect, form: &SecretForm) {
-    let inner = popup(f, area, 68, 12, "Store a secret");
+    let custom = form.is_custom();
+    let inner = popup(f, area, 72, if custom { 15 } else { 12 }, "Store a secret");
     let row = |which: SecretField, label: &str, value: Vec<Span<'static>>| {
         let on = form.field == which;
         let mut spans = vec![
@@ -449,17 +470,63 @@ fn secret_form(f: &mut Frame, area: Rect, form: &SecretForm) {
         };
         vec![Span::raw(format!("{dots}{cursor}"))]
     };
-    let lines = vec![
+    let text = |which: SecretField, typed: &str, hint: &'static str| {
+        let on = form.field == which;
+        if typed.is_empty() && !on {
+            vec![Span::styled(hint, Style::new().fg(MUTED))]
+        } else {
+            vec![Span::raw(format!("{typed}{}", if on { "▏" } else { "" }))]
+        }
+    };
+    let service = if custom {
+        "other API (custom)".to_owned()
+    } else {
+        form.service().to_owned()
+    };
+    let mut lines = vec![
         row(
             SecretField::Service,
             "Service",
-            choice(format!(" {} ", form.service())),
+            choice(format!(" {service} ")),
         ),
         row(
             SecretField::Scope,
             "For",
             choice(format!(" {} ", form.scope().1)),
         ),
+    ];
+    if custom {
+        lines.extend([
+            row(
+                SecretField::Env,
+                "Env",
+                text(
+                    SecretField::Env,
+                    &form.env,
+                    "(variable in the sandbox, e.g. MY_API_KEY)",
+                ),
+            ),
+            row(
+                SecretField::Hosts,
+                "Hosts",
+                text(
+                    SecretField::Hosts,
+                    &form.hosts,
+                    "(api.example.com, *.example.org)",
+                ),
+            ),
+            row(
+                SecretField::Headers,
+                "Headers",
+                text(
+                    SecretField::Headers,
+                    &form.headers,
+                    "(blank: authorization, x-api-key and the usual key headers)",
+                ),
+            ),
+        ]);
+    }
+    lines.extend([
         row(SecretField::Value, "Value", value),
         Line::from(""),
         Line::from(Span::styled(
@@ -467,10 +534,14 @@ fn secret_form(f: &mut Frame, area: Rect, form: &SecretForm) {
             Style::new().fg(MUTED),
         )),
         Line::from(Span::styled(
-            "swapped for the value only on requests to the service's hosts.",
+            if custom {
+                "swapped for the value only in those headers, over HTTPS to those hosts."
+            } else {
+                "swapped for the value only on requests to the service's hosts."
+            },
             Style::new().fg(MUTED),
         )),
-    ];
+    ]);
     f.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -479,7 +550,7 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
         (Modal::Secret(_), _) => &[
             ("tab", "next"),
             ("←→", "change"),
-            ("ctrl-u", "clear value"),
+            ("ctrl-u", "clear field"),
             ("enter", "store"),
             ("esc", "cancel"),
         ],
@@ -574,7 +645,8 @@ fn help(f: &mut Frame, area: Rect) {
         ("  ↑↓ / jk", "select a connection"),
         ("  a / b", "allow or block its host for every sandbox"),
         ("Secrets", ""),
-        ("  n", "store an API key for one sandbox or all"),
+        ("  n", "store a key for one sandbox or all"),
+        ("  ", "  a known service, or any API (custom)"),
         ("  enter", "replace the selected secret's value"),
         ("  r", "remove the selected secret"),
         ("Anywhere", ""),
@@ -858,6 +930,7 @@ mod tests {
                 service: "github".into(),
                 env: vec!["GH_TOKEN".into()],
                 hosts: vec!["api.github.com".into()],
+                ..Default::default()
             }],
             services: vec![ServiceInfo {
                 name: "github".into(),
@@ -874,6 +947,9 @@ mod tests {
             service: 0,
             scopes: vec![("1".into(), "web".into())],
             scope: 0,
+            env: String::new(),
+            hosts: String::new(),
+            headers: String::new(),
             value: Default::default(),
             field: super::super::app::SecretField::Value,
             editing: None,
@@ -890,6 +966,73 @@ mod tests {
         let out = render(&app, 140, 30);
         assert!(!out.contains("TOPSECRET"), "{out}");
         assert!(out.contains("•••••••••••••"), "{out}");
+    }
+
+    #[test]
+    fn custom_secrets_show_their_hosts_headers_and_fields_never_the_value() {
+        use super::super::app::{CUSTOM_SERVICE, SecretField, SecretForm};
+        use sbx_proto::v1::{ListSecretsResponse, StoredSecret};
+        let mut app = App::new("/".into());
+        app.panel = Panel::Secrets;
+        let custom = |env: &str, headers: &[&str], default_headers: bool| StoredSecret {
+            service: format!("custom:{env}"),
+            env: vec![env.into()],
+            hosts: vec!["api.example.com".into(), "*.example.org".into()],
+            headers: headers.iter().map(|h| (*h).into()).collect(),
+            custom: true,
+            default_headers,
+            ..Default::default()
+        };
+        app.set_secrets(ListSecretsResponse {
+            secrets: vec![
+                custom("EXAMPLE_API_TOKEN", &["x-api-key"], false),
+                custom("PLAIN", &["authorization", "x-api-key"], true),
+            ],
+            services: vec![],
+        });
+        let out = render(&app, 160, 12);
+        assert!(out.contains("custom:EXAMPLE_API_TOKEN"), "{out}");
+        assert!(
+            out.contains("api.example.com, *.example.org  (in x-api-key)"),
+            "{out}"
+        );
+        // The default headers are not spelled out on every row.
+        let plain = out.lines().find(|l| l.contains("custom:PLAIN")).unwrap();
+        assert!(!plain.contains("(in "), "{plain}");
+
+        app.modal = Modal::Secret(SecretForm {
+            services: vec![CUSTOM_SERVICE.into()],
+            service: 0,
+            scopes: vec![(String::new(), "all sandboxes".into())],
+            scope: 0,
+            env: "EXAMPLE_API_TOKEN".into(),
+            hosts: "api.example.com".into(),
+            headers: String::new(),
+            value: Default::default(),
+            field: SecretField::Value,
+            editing: None,
+        });
+        for c in "TOPSECRET-123".chars() {
+            app.on_key(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(c),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                Instant::now(),
+            );
+        }
+        let out = render(&app, 140, 30);
+        assert!(!out.contains("TOPSECRET"), "{out}");
+        for want in [
+            "other API (custom)",
+            "Env",
+            "EXAMPLE_API_TOKEN",
+            "api.example.com",
+            "(blank: authorization",
+            "•••••••••••••",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
     }
 
     #[test]

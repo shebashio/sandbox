@@ -48,7 +48,8 @@ starting it first if it is stopped.
 Each sandbox is a card showing its state, live CPU and memory, workspace,
 published ports and age. A second panel shows the network log as it happens.
 A third panel holds secrets ([below](#secrets)): what is stored, for which
-sandbox, and the env vars and hosts each one covers. Values are never shown.
+sandbox, and the env vars and hosts each one covers (for a custom secret, also
+its headers when they are not the defaults). Values are never shown.
 
 | Key | Sandboxes | Network | Secrets |
 |---|---|---|---|
@@ -66,8 +67,16 @@ sandbox, and the env vars and hosts each one covers. Values are never shown.
 
 `n` asks for the service, the scope and the value. The scope starts at the
 sandbox selected on the Sandboxes panel; ←→ changes it, with "all sandboxes"
-as the last choice. The value shows only as dots. `ctrl-u` clears it, and
-`esc` drops it.
+as the last choice. The value shows only as dots. `ctrl-u` clears the field
+the cursor is on, and `esc` drops the whole form.
+
+The last service choice, "other API (custom)", stores a
+[custom secret](#custom-secrets), like `sbx secret set-custom`. It adds three
+fields: the variable the sandbox sees (Env), the hosts the value is sent to,
+separated by commas or spaces, and the headers to send it in (leave Headers
+blank for the defaults). `enter` on a custom secret opens it with its hosts and
+headers filled in. Storing it again needs the value again, and keeps the
+placeholder the sandbox already has.
 
 When you attach, open a shell or create a sandbox, the dashboard hands the
 terminal over. You get exactly what `sbx attach`, `sbx shell` or `sbx run`

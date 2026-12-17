@@ -60,25 +60,41 @@ impl SecretValue {
     }
 }
 
-/// The secret form's fields, in tab order.
+/// The secret form's fields, in tab order. Env, Hosts and Headers are
+/// shown only for a custom secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretField {
     Service,
     Scope,
+    Env,
+    Hosts,
+    Headers,
     Value,
 }
 
 impl SecretField {
-    fn step(self, forward: bool) -> Self {
-        const ORDER: [SecretField; 3] =
-            [SecretField::Service, SecretField::Scope, SecretField::Value];
-        let i = ORDER.iter().position(|f| *f == self).unwrap_or(0);
-        ORDER[if forward { (i + 1) % 3 } else { (i + 2) % 3 }]
-    }
+    const BUILT_IN: [SecretField; 3] =
+        [SecretField::Service, SecretField::Scope, SecretField::Value];
+    const CUSTOM: [SecretField; 6] = [
+        SecretField::Service,
+        SecretField::Scope,
+        SecretField::Env,
+        SecretField::Hosts,
+        SecretField::Headers,
+        SecretField::Value,
+    ];
 }
 
+/// The last choice on the form's service list: a custom secret for any
+/// API (`sbx secret set-custom`), sent to the hosts and headers given.
+pub const CUSTOM_SERVICE: &str = "custom";
+
+/// What `sbx secret ls` calls a custom secret: `custom:ENV`.
+const CUSTOM_PREFIX: &str = "custom:";
+
 /// Storing a secret: which service, for which sandbox (or all), and the
-/// value, which is shown only as dots.
+/// value, which is shown only as dots. A custom secret also names its
+/// variable, the hosts it is sent to and, optionally, the headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretForm {
     pub services: Vec<String>,
@@ -86,6 +102,12 @@ pub struct SecretForm {
     /// (sandbox id, label); an empty id is every sandbox.
     pub scopes: Vec<(String, String)>,
     pub scope: usize,
+    /// A custom secret's variable in the sandbox.
+    pub env: String,
+    /// A custom secret's hosts, separated by commas or spaces.
+    pub hosts: String,
+    /// A custom secret's headers, as for hosts; empty for the defaults.
+    pub headers: String,
     pub value: SecretValue,
     pub field: SecretField,
     /// The (service, sandbox id) opened with enter to replace its value.
@@ -94,9 +116,61 @@ pub struct SecretForm {
     pub editing: Option<(String, String)>,
 }
 
+/// "a, b c" -> ["a", "b", "c"].
+fn split_list(s: &str) -> Vec<String> {
+    s.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 impl SecretForm {
     pub fn service(&self) -> &str {
         self.services.get(self.service).map_or("", String::as_str)
+    }
+
+    /// Whether the custom choice is picked.
+    pub fn is_custom(&self) -> bool {
+        self.service() == CUSTOM_SERVICE
+    }
+
+    /// The fields shown, in tab order.
+    pub fn fields(&self) -> &'static [SecretField] {
+        if self.is_custom() {
+            &SecretField::CUSTOM
+        } else {
+            &SecretField::BUILT_IN
+        }
+    }
+
+    fn step(&mut self, forward: bool) {
+        let order = self.fields();
+        let n = order.len();
+        let i = order.iter().position(|f| *f == self.field).unwrap_or(0);
+        self.field = order[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }];
+    }
+
+    /// The text field being typed in, if the cursor is on one.
+    fn text_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            SecretField::Env => Some(&mut self.env),
+            SecretField::Hosts => Some(&mut self.hosts),
+            SecretField::Headers => Some(&mut self.headers),
+            SecretField::Service | SecretField::Scope | SecretField::Value => None,
+        }
+    }
+
+    /// The name the stored secret goes by: the service, or `custom:ENV`.
+    fn stored_name(&self) -> String {
+        if self.is_custom() {
+            format!("{CUSTOM_PREFIX}{}", self.env.trim())
+        } else {
+            self.service().to_owned()
+        }
     }
 
     pub fn scope(&self) -> (&str, &str) {
@@ -221,6 +295,16 @@ pub enum Action {
     /// one is already stored there.
     SetSecret {
         service: String,
+        sandbox: String,
+        value: SecretValue,
+        replace: bool,
+    },
+    /// Store a custom secret (`sbx secret set-custom`): `env` in the
+    /// sandbox, sent to `hosts` in `headers` (empty for the defaults).
+    SetCustomSecret {
+        env: String,
+        hosts: Vec<String>,
+        headers: Vec<String>,
         sandbox: String,
         value: SecretValue,
         replace: bool,
@@ -397,13 +481,14 @@ impl App {
     /// can never fall back to another service or to every sandbox.
     fn secret_form(&self, edit: Option<&StoredSecret>) -> SecretForm {
         let mut services: Vec<String> = self.services.iter().map(|s| s.name.clone()).collect();
+        let custom = edit.and_then(|e| e.service.strip_prefix(CUSTOM_PREFIX));
         let mut scopes: Vec<(String, String)> = self
             .sandboxes
             .iter()
             .map(|s| (s.id.clone(), s.name.clone()))
             .collect();
         if let Some(e) = edit {
-            if !services.contains(&e.service) {
+            if custom.is_none() && !services.contains(&e.service) {
                 services.push(e.service.clone());
             }
             if !e.sandbox_id.is_empty() && !scopes.iter().any(|(id, _)| *id == e.sandbox_id) {
@@ -416,9 +501,14 @@ impl App {
             }
         }
         scopes.push((String::new(), "all sandboxes".into()));
+        services.push(CUSTOM_SERVICE.into());
         let (service, scope) = match edit {
             Some(e) => (
-                services.iter().position(|s| *s == e.service).unwrap_or(0),
+                if custom.is_some() {
+                    services.len() - 1
+                } else {
+                    services.iter().position(|s| *s == e.service).unwrap_or(0)
+                },
                 scopes
                     .iter()
                     .position(|(id, _)| *id == e.sandbox_id)
@@ -431,11 +521,25 @@ impl App {
                     .unwrap_or(scopes.len() - 1),
             ),
         };
+        let (hosts, headers) = match edit {
+            Some(e) if custom.is_some() => (
+                e.hosts.join(", "),
+                if e.default_headers {
+                    String::new()
+                } else {
+                    e.headers.join(", ")
+                },
+            ),
+            _ => (String::new(), String::new()),
+        };
         SecretForm {
             services,
             service,
             scopes,
             scope,
+            env: custom.unwrap_or_default().to_owned(),
+            hosts,
+            headers,
             value: SecretValue::default(),
             field: if edit.is_some() {
                 SecretField::Value
@@ -757,26 +861,42 @@ impl App {
         };
         match (k.code, f.field) {
             (KeyCode::Enter, _) => {
-                if f.value.is_empty() {
+                let custom = f.is_custom();
+                if custom && f.env.trim().is_empty() {
+                    f.field = SecretField::Env;
+                } else if custom && split_list(&f.hosts).is_empty() {
+                    f.field = SecretField::Hosts;
+                } else if f.value.is_empty() {
                     f.field = SecretField::Value;
                 } else if f.service().is_empty() || f.scopes.get(f.scope).is_none() {
                     self.fail("Choose a service and who it is for", now);
                 } else {
-                    let service = f.service().to_owned();
+                    let service = f.stored_name();
                     let (sandbox, label) = f.scope();
                     let (sandbox, label) = (sandbox.to_owned(), label.to_owned());
                     let replace = f.editing.as_ref() == Some(&(service.clone(), sandbox.clone()));
                     self.notify(format!("Storing the {service} secret for {label}…"), now);
-                    return Action::SetSecret {
-                        service,
-                        sandbox,
-                        value: f.value,
-                        replace,
+                    return if custom {
+                        Action::SetCustomSecret {
+                            env: f.env.trim().to_owned(),
+                            hosts: split_list(&f.hosts),
+                            headers: split_list(&f.headers),
+                            sandbox,
+                            value: f.value,
+                            replace,
+                        }
+                    } else {
+                        Action::SetSecret {
+                            service,
+                            sandbox,
+                            value: f.value,
+                            replace,
+                        }
                     };
                 }
             }
-            (KeyCode::Tab | KeyCode::Down, _) => f.field = f.field.step(true),
-            (KeyCode::BackTab | KeyCode::Up, _) => f.field = f.field.step(false),
+            (KeyCode::Tab | KeyCode::Down, _) => f.step(true),
+            (KeyCode::BackTab | KeyCode::Up, _) => f.step(false),
             (KeyCode::Left | KeyCode::Right, SecretField::Service) => {
                 f.service = cycle(f.service, f.services.len(), k.code == KeyCode::Right);
             }
@@ -788,6 +908,21 @@ impl App {
             }
             (KeyCode::Char('u'), SecretField::Value) if ctrl => f.value = SecretValue::default(),
             (KeyCode::Char(c), SecretField::Value) if !ctrl && !c.is_control() => f.value.0.push(c),
+            (KeyCode::Backspace, _) => {
+                if let Some(t) = f.text_mut() {
+                    t.pop();
+                }
+            }
+            (KeyCode::Char('u'), _) if ctrl => {
+                if let Some(t) = f.text_mut() {
+                    t.clear();
+                }
+            }
+            (KeyCode::Char(c), _) if !ctrl && !c.is_control() => {
+                if let Some(t) = f.text_mut() {
+                    t.push(c);
+                }
+            }
             _ => {}
         }
         self.modal = Modal::Secret(f);
@@ -1402,6 +1537,131 @@ mod tests {
                 sandbox: "1".into()
             }
         );
+    }
+
+    #[test]
+    fn a_custom_secret_names_its_variable_hosts_and_headers() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Char('n')), now);
+        // The custom choice is last; ← wraps to it.
+        a.on_key(key(KeyCode::Left), now);
+        let Modal::Secret(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert!(f.is_custom());
+        assert_eq!(f.fields().len(), 6);
+        // Enter with nothing filled in goes to the first missing field.
+        a.on_key(key(KeyCode::Enter), now);
+        let Modal::Secret(f) = &a.modal else { panic!() };
+        assert_eq!(f.field, SecretField::Env);
+        type_str(&mut a, "EXAMPLE_KEYX", now);
+        a.on_key(key(KeyCode::Backspace), now);
+        a.on_key(key(KeyCode::Enter), now);
+        let Modal::Secret(f) = &a.modal else { panic!() };
+        assert_eq!(
+            (f.env.as_str(), f.field),
+            ("EXAMPLE_KEY", SecretField::Hosts)
+        );
+        type_str(&mut a, "api.example.com, *.example.org", now);
+        a.on_key(key(KeyCode::Tab), now);
+        type_str(&mut a, "x-api-key", now);
+        a.on_key(key(KeyCode::Tab), now);
+        type_str(&mut a, "value-1234", now);
+        let action = a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(
+            action,
+            Action::SetCustomSecret {
+                env: "EXAMPLE_KEY".into(),
+                hosts: vec!["api.example.com".into(), "*.example.org".into()],
+                headers: vec!["x-api-key".into()],
+                sandbox: "2".into(),
+                value: SecretValue("value-1234".into()),
+                replace: false,
+            }
+        );
+        assert!(
+            !format!("{action:?}").contains("value-1234"),
+            "value in Debug"
+        );
+    }
+
+    #[test]
+    fn a_built_in_service_skips_the_custom_fields() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Char('n')), now);
+        a.on_key(key(KeyCode::Left), now); // custom
+        a.on_key(key(KeyCode::Right), now); // back to anthropic
+        let Modal::Secret(f) = &a.modal else { panic!() };
+        assert_eq!(f.service(), "anthropic");
+        a.on_key(key(KeyCode::Tab), now);
+        a.on_key(key(KeyCode::Tab), now);
+        let Modal::Secret(f) = &a.modal else { panic!() };
+        assert_eq!(f.field, SecretField::Value);
+    }
+
+    #[test]
+    fn enter_on_a_custom_secret_reopens_it_and_r_removes_it() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.set_secrets(ListSecretsResponse {
+            secrets: vec![StoredSecret {
+                service: "custom:EXAMPLE_KEY".into(),
+                env: vec!["EXAMPLE_KEY".into()],
+                hosts: vec!["api.example.com".into()],
+                headers: vec!["x-api-key".into()],
+                custom: true,
+                ..Default::default()
+            }],
+            services: a.services.clone(),
+        });
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        let Modal::Secret(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert!(f.is_custom());
+        assert_eq!(
+            (f.env.as_str(), f.hosts.as_str(), f.headers.as_str()),
+            ("EXAMPLE_KEY", "api.example.com", "x-api-key")
+        );
+        assert_eq!((f.scope().0, f.field), ("", SecretField::Value));
+        type_str(&mut a, "value-5678", now);
+        assert!(matches!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::SetCustomSecret { replace: true, ref sandbox, .. } if sandbox.is_empty()
+        ));
+
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::RemoveSecret {
+                service: "custom:EXAMPLE_KEY".into(),
+                sandbox: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn a_custom_secret_with_the_default_headers_reopens_with_them_blank() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.set_secrets(ListSecretsResponse {
+            secrets: vec![StoredSecret {
+                service: "custom:EXAMPLE_KEY".into(),
+                hosts: vec!["api.example.com".into()],
+                headers: vec!["authorization".into(), "x-api-key".into()],
+                custom: true,
+                default_headers: true,
+                ..Default::default()
+            }],
+            services: a.services.clone(),
+        });
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        let Modal::Secret(f) = &a.modal else { panic!() };
+        assert!(f.headers.is_empty(), "{:?}", f.headers);
     }
 
     #[test]
