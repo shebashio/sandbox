@@ -460,7 +460,14 @@ Secrets **never enter the VM**. As built (M5):
 2. The service table (`crates/sbxd/src/secrets.rs`) fixes, per service, its
    hosts, env vars and auth headers, as Docker Sandboxes does for its built-in
    providers (anthropic, github, google, groq, mistral, openai, openrouter,
-   xai, …). Custom services are not supported yet.
+   xai, …). Custom secrets (`sbx secret set-custom`,
+   `crates/sbxd/src/custom_secrets.rs`) let the user name them instead: host
+   patterns parsed by `sbx_policy` (never `**`, a top-level domain or an
+   address), one env var (not a service's or a CA variable), and headers
+   (default: Docker's `secret.custom.defaultHeaders`; `Host` and other
+   framing headers refused, also by the gateway itself). The value is stored
+   like a service's under `custom:<ENV>`; the record, with a random
+   `sbx-cs-…` placeholder, is in `$SBX_HOME/custom-secrets.json`.
 3. Each sandbox gets its own CA (`rcgen`, ECDSA P-256, `CN=sbx sandbox <id> CA`,
    path length 0). sbx-init installs the certificate at `/etc/sbx/ca.pem` and
    appends it to the system bundle; exec sets `SSL_CERT_FILE`,
@@ -468,7 +475,8 @@ Secrets **never enter the VM**. As built (M5):
    `GIT_SSL_CAINFO`, and the service's env vars to a **placeholder** (shaped
    like a real key where tools check the prefix, e.g. `sk-ant-…`, `gho_…`).
 4. The gateway intercepts a connection only when it is to a host name on port
-   443 and that name belongs to a service with a stored secret; this is
+   443 and that name belongs to a service or matches a custom secret with a
+   stored value; this is
    decided per connection, so `set`/`rm` act on running sandboxes. It
    terminates TLS (`rustls`, ALPN `http/1.1`) with a leaf issued for that name,
    and proxies HTTP/1.1 (`hyper`, upgrades passed through) over a fresh TLS
@@ -520,7 +528,7 @@ sbx stop|start|rm <sbx>         lifecycle (stop saves state for fast resume)
 sbx logs <sbx> [-f]             agent + system logs
 sbx policy init|reset|allow|deny|rm|ls|check|log  egress policy
 sbx port publish|unpublish|ls <sbx> [spec...]   host ports into a sandbox (-p on run)
-sbx secret set|ls|rm <name>     credentials (values never printed)
+sbx secret set|set-custom|ls|rm credentials (values never printed)
 sbx sync pull|push <sbx>        copy/git workspace modes
 sbx template ls|pull|build      templates
 sbx context ls|use|login        local daemon vs hosted endpoints

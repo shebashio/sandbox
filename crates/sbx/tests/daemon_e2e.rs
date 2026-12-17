@@ -61,6 +61,7 @@ fn daemon_with(paths: &sbxd::paths::Paths, driver: Arc<FakeDriver>) -> sbxd::dae
 
 struct Harness {
     client: sbx::Client,
+    daemon: Arc<sbxd::daemon::Daemon>,
     driver: Arc<FakeDriver>,
     paths: sbxd::paths::Paths,
     workspace: tempfile::TempDir,
@@ -87,12 +88,13 @@ async fn harness_with(driver: FakeDriver) -> Harness {
     daemon.restore().await.unwrap();
     let listener = sbxd::bind_socket(&paths.socket).await.unwrap();
     let (tx, rx) = oneshot::channel::<()>();
-    let server = tokio::spawn(sbxd::serve(daemon, listener, async {
+    let server = tokio::spawn(sbxd::serve(daemon.clone(), listener, async {
         let _ = rx.await;
     }));
     let client = sbx::connect(&paths.socket).await.unwrap();
     Harness {
         client,
+        daemon,
         driver,
         paths,
         workspace: tempfile::tempdir().unwrap(),
@@ -1346,6 +1348,385 @@ async fn secrets_stay_on_the_host() {
         .unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
     assert_eq!(err.message(), "no anthropic secret is stored globally");
+
+    h.shutdown().await;
+}
+
+/// Every file under `dir`, read as bytes.
+fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push((p.clone(), std::fs::read(&p).unwrap()));
+        }
+    }
+    out
+}
+
+/// What the gateway would send upstream for one request from `sandbox` to
+/// `host`, with the daemon's own credentials: the headers after the swap,
+/// or why the request was refused.
+fn through_gateway(
+    d: &sbxd::daemon::Daemon,
+    sandbox: &str,
+    host: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> Result<Vec<(String, String)>, String> {
+    use tonic::codegen::http;
+    let bindings = d.credentials().bindings(sandbox, host);
+    let mut b = http::Request::builder().uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let mut parts = b.body(()).unwrap().into_parts().0;
+    sbx_gateway::swap(&mut parts, &bindings)?;
+    Ok(parts
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+        .collect())
+}
+
+#[tokio::test]
+async fn custom_secrets_go_only_to_their_hosts_and_headers() {
+    use sbx_proto::v1::{
+        ListSecretsRequest, RemoveSecretRequest, SetCustomSecretRequest, SetSecretRequest,
+    };
+    const VALUE: &str = "real-custom-value-0001";
+    const MINE: &str = "real-sandbox-value-0002";
+    let mut h = harness().await;
+    let custom = |hosts: &[&str], env: &str, headers: &[&str], sandbox: &str, value: &str| {
+        SetCustomSecretRequest {
+            hosts: hosts.iter().map(|s| (*s).to_owned()).collect(),
+            env: env.into(),
+            headers: headers.iter().map(|s| (*s).to_owned()).collect(),
+            sandbox: sandbox.into(),
+            value: value.into(),
+            force: false,
+        }
+    };
+    let sec = &mut h.client.secrets;
+
+    // Bad requests are refused before anything is stored.
+    for (req, want) in [
+        (custom(&["**"], "API_KEY", &[], "", VALUE), "every host"),
+        (custom(&["**.com"], "API_KEY", &[], "", VALUE), "top-level"),
+        (
+            custom(&["10.0.0.0/8"], "API_KEY", &[], "", VALUE),
+            "address",
+        ),
+        (
+            custom(&["api.example.com:80"], "API_KEY", &[], "", VALUE),
+            "HTTPS",
+        ),
+        (custom(&[], "API_KEY", &[], "", VALUE), "--host"),
+        (
+            custom(&["api.example.com"], "GH_TOKEN", &[], "", VALUE),
+            "github",
+        ),
+        (
+            custom(&["api.example.com"], "NODE_EXTRA_CA_CERTS", &[], "", VALUE),
+            "CA",
+        ),
+        (
+            custom(&["api.example.com"], "1BAD", &[], "", VALUE),
+            "variable name",
+        ),
+        (
+            custom(&["api.example.com"], "API_KEY", &["Host"], "", VALUE),
+            "controls",
+        ),
+        (
+            custom(&["api.example.com"], "API_KEY", &[], "", "short"),
+            "at least 8",
+        ),
+    ] {
+        let err = sec.set_custom(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+        assert!(err.message().contains(want), "{want}: {}", err.message());
+    }
+    let err = sec
+        .set(SetSecretRequest {
+            service: "custom:API_KEY".into(),
+            value: VALUE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("set-custom"), "{}", err.message());
+    assert!(
+        sec.list(ListSecretsRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
+
+    // Stored once; replaced only with force, keeping the placeholder.
+    let r = sec
+        .set_custom(custom(
+            &["API.example.com", "**.svc.example.org"],
+            "EXAMPLE_KEY",
+            &["X-Api-Key"],
+            "",
+            VALUE,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!r.replaced);
+    assert_eq!(r.name, "custom:EXAMPLE_KEY");
+    assert_eq!(r.hosts, ["api.example.com", "**.svc.example.org"]);
+    assert_eq!(r.headers, ["x-api-key"]);
+    let placeholder = r.placeholder.clone();
+    assert!(placeholder.starts_with("sbx-cs-"), "{placeholder}");
+    let again = custom(
+        &["api.example.com", "**.svc.example.org"],
+        "EXAMPLE_KEY",
+        &["X-Api-Key"],
+        "",
+        VALUE,
+    );
+    let err = sec.set_custom(again.clone()).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("--force"), "{}", err.message());
+    let r = sec
+        .set_custom(SetCustomSecretRequest {
+            force: true,
+            ..again
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r.replaced);
+    assert_eq!(r.placeholder, placeholder);
+
+    // The sandbox sees the placeholder in the variable, never the value.
+    let s = h
+        .client
+        .sandboxes
+        .create(h.create_req())
+        .await
+        .unwrap()
+        .into_inner();
+    h.client
+        .sandboxes
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap();
+    let (out, code) = exec_once(
+        &mut h.client.sandboxes,
+        ExecStart {
+            sandbox: s.name.clone(),
+            argv: vec!["env".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+    assert!(
+        out.contains(&format!("EXAMPLE_KEY={placeholder}\n")),
+        "{out}"
+    );
+    assert!(!out.contains(VALUE), "{out}");
+    let prepared = h.driver.prepared(&s.id).unwrap();
+    assert!(!format!("{prepared:?}").contains(VALUE));
+    for (path, bytes) in files_under(&h.paths.sandbox_dir(&s.id)) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(VALUE),
+            "{}",
+            path.display()
+        );
+    }
+    // The record file holds no value; the host's store does.
+    let records = std::fs::read_to_string(&h.paths.custom_secrets_file).unwrap();
+    assert!(records.contains(&placeholder) && !records.contains(VALUE));
+    assert!(
+        std::fs::read_to_string(&h.paths.secrets_file)
+            .unwrap()
+            .contains(VALUE)
+    );
+
+    // The gateway sends it to the bound hosts, in the bound header only.
+    let d = h.daemon.clone();
+    for host in ["api.example.com", "a.b.svc.example.org"] {
+        let sent = through_gateway(
+            &d,
+            &s.id,
+            host,
+            "/v1/things",
+            &[("x-api-key", &placeholder), ("user-agent", "test")],
+        )
+        .unwrap();
+        assert!(
+            sent.contains(&("x-api-key".to_owned(), VALUE.to_owned())),
+            "{host}: {sent:?}"
+        );
+        assert!(sent.contains(&("user-agent".to_owned(), "test".to_owned())));
+    }
+    for host in ["example.com", "svc.example.org", "api.example.com.evil.net"] {
+        let sent = through_gateway(&d, &s.id, host, "/", &[("x-api-key", &placeholder)]).unwrap();
+        assert!(
+            sent.contains(&("x-api-key".to_owned(), placeholder.clone())),
+            "{host}: {sent:?}"
+        );
+        assert!(d.credentials().bindings(&s.id, host).is_empty(), "{host}");
+    }
+    let bearer = format!("Bearer {placeholder}");
+    let err = through_gateway(
+        &d,
+        &s.id,
+        "api.example.com",
+        "/",
+        &[("authorization", &bearer)],
+    )
+    .unwrap_err();
+    assert!(err.contains("custom:EXAMPLE_KEY"), "{err}");
+    assert!(err.contains("authorization header"), "{err}");
+    let err = through_gateway(
+        &d,
+        &s.id,
+        "api.example.com",
+        &format!("/?key={placeholder}"),
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.contains("URL"), "{err}");
+
+    // One for this sandbox alone, with the default headers.
+    let sec = &mut h.client.secrets;
+    sec.set_custom(custom(
+        &["other.example.net"],
+        "OTHER_TOKEN",
+        &[],
+        &s.name,
+        MINE,
+    ))
+    .await
+    .unwrap();
+    let mine = sec
+        .list(ListSecretsRequest {
+            sandbox: s.name.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].service, "custom:OTHER_TOKEN");
+    assert_eq!(mine[0].sandbox_name, s.name);
+    assert!(mine[0].custom && mine[0].default_headers);
+    assert!(mine[0].headers.contains(&"authorization".to_owned()));
+    let other = mine[0].placeholder.clone();
+    let sent = through_gateway(
+        &d,
+        &s.id,
+        "other.example.net",
+        "/",
+        &[("authorization", &format!("Bearer {other}"))],
+    )
+    .unwrap();
+    assert!(
+        sent.contains(&("authorization".to_owned(), format!("Bearer {MINE}"))),
+        "{sent:?}"
+    );
+
+    // ls shows both, never a value; --host and --env-name filter.
+    let list = |host: &str, env_name: &str| ListSecretsRequest {
+        host: host.into(),
+        env_name: env_name.into(),
+        ..Default::default()
+    };
+    let all = sec.list(list("", "")).await.unwrap().into_inner().secrets;
+    let names: Vec<(&str, &str)> = all
+        .iter()
+        .map(|x| (x.sandbox_name.as_str(), x.service.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("", "custom:EXAMPLE_KEY"),
+            (s.name.as_str(), "custom:OTHER_TOKEN")
+        ]
+    );
+    assert!(!format!("{all:?}").contains(VALUE) && !format!("{all:?}").contains(MINE));
+    assert_eq!(all[0].hosts, ["api.example.com", "**.svc.example.org"]);
+    assert_eq!(all[0].headers, ["x-api-key"]);
+    assert_eq!(all[0].placeholder, placeholder);
+    let by_host = sec
+        .list(list("deep.svc.example.org", ""))
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(by_host.len(), 1);
+    assert_eq!(by_host[0].service, "custom:EXAMPLE_KEY");
+    let by_env = sec
+        .list(list("", "OTHER_TOKEN"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(by_env.len(), 1);
+    assert_eq!(by_env[0].service, "custom:OTHER_TOKEN");
+    assert!(
+        sec.list(list("api.github.com", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
+
+    // Removing the sandbox removes its own, not the global one.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let stored = std::fs::read_to_string(&h.paths.secrets_file).unwrap();
+    assert!(!stored.contains(MINE) && stored.contains(VALUE), "{stored}");
+    let records = std::fs::read_to_string(&h.paths.custom_secrets_file).unwrap();
+    assert!(!records.contains("OTHER_TOKEN") && records.contains("EXAMPLE_KEY"));
+
+    // Removed by the name ls shows.
+    let sec = &mut h.client.secrets;
+    let rm = || RemoveSecretRequest {
+        service: "custom:EXAMPLE_KEY".into(),
+        sandbox: String::new(),
+    };
+    sec.remove(rm()).await.unwrap();
+    let err = sec.remove(rm()).await.unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(
+        err.message(),
+        "no custom:EXAMPLE_KEY secret is stored globally"
+    );
+    assert!(
+        !std::fs::read_to_string(&h.paths.secrets_file)
+            .unwrap()
+            .contains(VALUE)
+    );
+    assert!(
+        sec.list(ListSecretsRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
 
     h.shutdown().await;
 }

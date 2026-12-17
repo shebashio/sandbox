@@ -302,9 +302,52 @@ cannot be bounced into a query string or a header the service echoes.
 `sbx policy log` shows which secrets each connection used (names only), and
 `set`/`rm` apply to the next request in running sandboxes.
 
+### Custom secrets
+
+For any other API, `sbx secret set-custom` stores a secret bound to the hosts,
+variable and headers you name (experimental, as in Docker Sandboxes):
+
+```bash
+printf '%s' "$API_KEY" | sbx secret set-custom \
+    --host api.example.com --host uploads.example.com \
+    --env API_KEY --header X-Api-Key --value-stdin
+sbx secret set-custom --sandbox myproject-base \
+    --host npm.pkg.github.com --env NODE_AUTH_TOKEN   # prompts, input hidden
+sbx secret ls --host api.example.com     # also --env-name API_KEY, --sandbox
+sbx secret rm custom:API_KEY             # the name `ls` shows
+```
+
+- `--host` (repeatable) takes the network-rule host syntax: `api.example.com`,
+  `*.example.com` (one label), `**.example.com` (any depth). A bare `**`, a
+  whole top-level domain (`*.com`), IP addresses and ports other than 443 are
+  refused: the value is sent by host name over HTTPS only.
+- `--env` is the variable that holds the placeholder (`sbx-cs-` and 32 random
+  hex digits) in the sandbox. It cannot be a built-in service's variable
+  (`GH_TOKEN`, `OPENAI_API_KEY`, …; use `sbx secret set` for those) or one of
+  the CA variables.
+- `--header` (repeatable) names the request headers the value may be sent in.
+  Without it: `Authorization`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`,
+  `Private-Token`, `X-Goog-Api-Key`, `DD-API-KEY` (Docker's default list).
+  Headers HTTP or the gateway control (`Host`, `Content-Length`, …) are
+  refused.
+- The value comes from `--value-stdin` or a hidden prompt, and must be at
+  least 8 characters. There is no `--value`: it would land in shell history.
+- One custom secret per variable and scope. Setting it again needs `--force`
+  and keeps the placeholder, so running processes go on working; change its
+  hosts or headers that way too. A sandbox's own wins over a global one for the
+  same variable.
+
+The placeholder is replaced in the bound headers (raw, after `Bearer`, or
+inside `Basic`) of requests to the bound hosts only; anywhere else it is
+refused with a 403, as for services. The value is kept like a service's
+(keychain account `global/custom:API_KEY`); the record (hosts, variable,
+headers, placeholder, never the value) is `$SBX_HOME/custom-secrets.json`
+(0600). Not supported yet: Docker's `--ref`/`--command` sources, changing
+headers without re-entering the value (`--placeholder`), and plaintext HTTP
+(`secret.allowPlaintextHTTP`).
+
 The CA's key is `$SBX_HOME/sandboxes/<id>/ca.key` (0600) and never leaves the
-host. Not covered yet: secrets for services outside the list, responses that
-echo the real value back, and HTTP/2 to intercepted hosts (ALPN offers
+host. Not covered yet: responses that echo the real value back, and HTTP/2 to intercepted hosts (ALPN offers
 HTTP/1.1 only, which every listed API accepts).
 
 ## Audit log
