@@ -74,6 +74,29 @@ impl fmt::Debug for Interception {
 /// The only port injection happens on: credentials go over HTTPS only.
 pub const HTTPS_PORT: u16 = 443;
 
+/// Headers the gateway and HTTP itself control: a secret is never put in
+/// one, whatever a binding says.
+const PROXY_CONTROLLED: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+];
+
+/// Whether a secret may be sent in `name`: any request header except the
+/// ones that frame the message or steer the connection.
+pub fn injectable(name: &HeaderName) -> bool {
+    !PROXY_CONTROLLED.contains(&name.as_str())
+}
+
 /// One intercepted connection's context.
 #[derive(Debug, Clone)]
 pub(crate) struct Job {
@@ -265,7 +288,7 @@ pub fn swap(parts: &mut http::request::Parts, bindings: &[Binding]) -> Result<Ve
         }
         let mut hit = false;
         for (name, value) in &mut parts.headers {
-            let bound = b.headers.contains(name);
+            let bound = b.headers.contains(name) && injectable(name);
             let bytes = value.as_bytes();
             if contains(bytes, needle) {
                 if !bound {
@@ -444,6 +467,20 @@ mod tests {
         )];
         let mut p = parts("/", &[("authorization", "Bearer sbx-ph-openai")]);
         assert!(swap(&mut p, &b).is_err());
+    }
+
+    #[test]
+    fn proxy_controlled_headers_are_never_bound() {
+        assert!(!injectable(&http::header::HOST));
+        assert!(!injectable(&http::header::CONTENT_LENGTH));
+        assert!(injectable(&AUTHORIZATION));
+        assert!(injectable(&HeaderName::from_static("x-api-key")));
+        // Even a binding that names one does not open it.
+        let b = [binding("custom:X", "sbx-cs-0123", &["host"], "real-value")];
+        let mut p = parts("/", &[("host", "sbx-cs-0123.example.com")]);
+        let err = swap(&mut p, &b).unwrap_err();
+        assert!(err.contains("host header"), "{err}");
+        assert_eq!(p.headers["host"], "sbx-cs-0123.example.com");
     }
 
     #[test]
