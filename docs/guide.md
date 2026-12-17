@@ -332,6 +332,11 @@ sbx secret rm custom:API_KEY             # the name `ls` shows
   refused.
 - The value comes from `--value-stdin` or a hidden prompt, and must be at
   least 8 characters. There is no `--value`: it would land in shell history.
+- A secret never opens a host. Sandboxes still reach only what the
+  [egress policy](#egress-policy) allows, so a secret for a blocked host is
+  never used. `set-custom` warns when the policy blocks any of its hosts for
+  the secret's scope, and prints the `sbx policy allow network` command that
+  would allow them. A wildcard is checked with one host under it.
 - One custom secret per variable and scope. Setting it again needs `--force`
   and keeps the placeholder, so running processes go on working; change its
   hosts or headers that way too. A sandbox's own wins over a global one for the
