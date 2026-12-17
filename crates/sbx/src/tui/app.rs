@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use sbx_proto::v1::{
-    GuestStats, ListSecretsResponse, LogEntry, Sandbox, ServiceInfo, State, StoredSecret,
+    Decision, GuestStats, ListSecretsResponse, LogEntry, Policy, PolicyRule, Sandbox, ServiceInfo,
+    State, StoredSecret,
 };
 
 /// Templates the create form offers, agents first.
@@ -22,14 +23,56 @@ const ERROR_FOR: Duration = Duration::from_secs(10);
 pub enum Panel {
     Sandboxes,
     Network,
+    Policy,
     Secrets,
 }
 
 impl Panel {
+    const ORDER: [Panel; 4] = [
+        Panel::Sandboxes,
+        Panel::Network,
+        Panel::Policy,
+        Panel::Secrets,
+    ];
+
     fn next(self, forward: bool) -> Self {
-        const ORDER: [Panel; 3] = [Panel::Sandboxes, Panel::Network, Panel::Secrets];
-        let i = ORDER.iter().position(|p| *p == self).unwrap_or(0);
-        ORDER[if forward { (i + 1) % 3 } else { (i + 2) % 3 }]
+        let n = Self::ORDER.len();
+        let i = Self::ORDER.iter().position(|p| *p == self).unwrap_or(0);
+        Self::ORDER[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }]
+    }
+}
+
+/// The rule form's fields, in tab order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleField {
+    Resource,
+    Scope,
+}
+
+/// Adding allow or deny rules on the Policy panel: what they cover, as
+/// `sbx policy allow|deny network` takes it, and for which sandbox (or all).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleForm {
+    pub allow: bool,
+    /// One or more resources, separated by commas or spaces.
+    pub resources: String,
+    /// (sandbox id, label); an empty id is every sandbox.
+    pub scopes: Vec<(String, String)>,
+    pub scope: usize,
+    pub field: RuleField,
+}
+
+impl RuleForm {
+    pub fn scope(&self) -> (&str, &str) {
+        self.scopes
+            .get(self.scope)
+            .map_or(("", GLOBAL_SCOPE), |(id, label)| {
+                (id.as_str(), label.as_str())
+            })
     }
 }
 
@@ -270,6 +313,12 @@ pub enum Modal {
         sandbox: String,
         label: String,
     },
+    Rule(RuleForm),
+    /// Removing one policy rule, shown in full first.
+    ConfirmRemoveRule {
+        id: String,
+        summary: String,
+    },
     /// A global allow or deny rule for one literal destination, shown in
     /// full before it is saved.
     ConfirmRule {
@@ -317,6 +366,13 @@ pub enum Action {
         service: String,
         sandbox: String,
     },
+    /// Add rules from the Policy panel; `sandbox` empty for every sandbox.
+    AddRules {
+        decision: Decision,
+        resources: Vec<String>,
+        sandbox: String,
+    },
+    RemoveRule(String),
     Quit,
 }
 
@@ -382,6 +438,11 @@ pub struct App {
     pub services: Vec<ServiceInfo>,
     /// The selected secret, by identity, for the same reason as `log_pick`.
     secret_pick: Option<SecretKey>,
+    /// The egress policy, once fetched; its preset is empty when none has
+    /// been chosen.
+    pub policy: Option<Policy>,
+    /// The selected rule, by id.
+    rule_pick: Option<String>,
     cwd: String,
 }
 
@@ -403,6 +464,8 @@ impl App {
             secrets: Vec::new(),
             services: Vec::new(),
             secret_pick: None,
+            policy: None,
+            rule_pick: None,
             cwd,
         }
     }
@@ -466,6 +529,43 @@ impl App {
         {
             self.secret_pick = None;
         }
+    }
+
+    /// The policy, as the daemon has it now.
+    pub fn set_policy(&mut self, p: Policy) {
+        if let Some(pick) = &self.rule_pick
+            && !p.rules.iter().any(|r| &r.id == pick)
+        {
+            self.rule_pick = None;
+        }
+        self.policy = Some(p);
+    }
+
+    pub fn rules(&self) -> &[PolicyRule] {
+        self.policy.as_ref().map_or(&[], |p| p.rules.as_slice())
+    }
+
+    /// Where the selected rule is in the list, if one is selected.
+    pub fn rule_selected(&self) -> Option<usize> {
+        let pick = self.rule_pick.as_ref()?;
+        self.rules().iter().position(|r| &r.id == pick)
+    }
+
+    /// The scopes a form offers: every sandbox, then every sandbox at once
+    /// last. A new entry starts at the sandbox selected on the Sandboxes
+    /// panel, the narrowest choice.
+    fn scope_choices(&self) -> (Vec<(String, String)>, usize) {
+        let mut scopes: Vec<(String, String)> = self
+            .sandboxes
+            .iter()
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect();
+        scopes.push((String::new(), GLOBAL_SCOPE.into()));
+        let at = self
+            .selected()
+            .and_then(|sel| scopes.iter().position(|(id, _)| *id == sel.id))
+            .unwrap_or(scopes.len() - 1);
+        (scopes, at)
     }
 
     /// Where the selected secret is in the list, if one is selected.
@@ -687,6 +787,14 @@ impl App {
                 }
                 return Action::None;
             }
+            Modal::Rule(form) => return self.on_rule_form_key(form, k, ctrl_c, now),
+            Modal::ConfirmRemoveRule { id, summary } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Removing rule {summary}…"), now);
+                    return Action::RemoveRule(id);
+                }
+                return Action::None;
+            }
         }
         if ctrl_c || k.code == KeyCode::Char('q') {
             self.modal = Modal::ConfirmQuit;
@@ -704,6 +812,7 @@ impl App {
             _ => match self.panel {
                 Panel::Sandboxes => self.on_sandbox_key(k.code, now),
                 Panel::Network => self.on_network_key(k.code, now),
+                Panel::Policy => self.on_policy_key(k.code, now),
                 Panel::Secrets => self.on_secrets_key(k.code, now),
             },
         }
@@ -807,6 +916,104 @@ impl App {
                 now,
             ),
         }
+        Action::None
+    }
+
+    fn on_policy_key(&mut self, code: KeyCode, now: Instant) -> Action {
+        if let Some(i) = step(code, self.rule_selected(), self.rules().len()) {
+            self.rule_pick = self.rules().get(i).map(|r| r.id.clone());
+            return Action::None;
+        }
+        match code {
+            KeyCode::Char(c @ ('a' | 'b')) => {
+                if self.policy.as_ref().is_none_or(|p| p.preset.is_empty()) {
+                    self.fail(
+                        "No egress policy yet; start one with `sbx policy init balanced`",
+                        now,
+                    );
+                    return Action::None;
+                }
+                let (scopes, scope) = self.scope_choices();
+                self.modal = Modal::Rule(RuleForm {
+                    allow: c == 'a',
+                    resources: String::new(),
+                    scopes,
+                    scope,
+                    field: RuleField::Resource,
+                });
+            }
+            KeyCode::Char('r') => {
+                if let Some(r) = self.rule_selected().and_then(|i| self.rules().get(i)) {
+                    self.modal = Modal::ConfirmRemoveRule {
+                        id: r.id.clone(),
+                        summary: rule_summary(r),
+                    };
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_rule_form_key(
+        &mut self,
+        mut f: RuleForm,
+        k: KeyEvent,
+        ctrl_c: bool,
+        now: Instant,
+    ) -> Action {
+        if ctrl_c || k.code == KeyCode::Esc {
+            return Action::None;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match (k.code, f.field) {
+            (KeyCode::Enter, _) => {
+                let resources = split_list(&f.resources);
+                if resources.is_empty() {
+                    f.field = RuleField::Resource;
+                } else {
+                    let (sandbox, label) = f.scope();
+                    let (sandbox, label) = (sandbox.to_owned(), label.to_owned());
+                    let kind = if f.allow { "allow" } else { "deny" };
+                    self.notify(
+                        format!("Saving {kind} {} for {label}…", resources.join(", ")),
+                        now,
+                    );
+                    return Action::AddRules {
+                        decision: if f.allow {
+                            Decision::Allow
+                        } else {
+                            Decision::Deny
+                        },
+                        resources,
+                        sandbox,
+                    };
+                }
+            }
+            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up, _) => {
+                f.field = match f.field {
+                    RuleField::Resource => RuleField::Scope,
+                    RuleField::Scope => RuleField::Resource,
+                };
+            }
+            (KeyCode::Left | KeyCode::Right, RuleField::Scope) => {
+                let n = f.scopes.len().max(1);
+                f.scope = if k.code == KeyCode::Right {
+                    (f.scope + 1) % n
+                } else {
+                    (f.scope + n - 1) % n
+                };
+            }
+            (KeyCode::Backspace, RuleField::Resource) => {
+                f.resources.pop();
+            }
+            (KeyCode::Char('u'), RuleField::Resource) if ctrl => f.resources.clear(),
+            (KeyCode::Char(c), RuleField::Resource) if !ctrl && !c.is_control() => {
+                f.resources.push(c);
+            }
+            _ => {}
+        }
+        self.modal = Modal::Rule(f);
         Action::None
     }
 
@@ -968,6 +1175,27 @@ impl App {
         }
         self.modal = Modal::Create(f);
         Action::None
+    }
+}
+
+/// "r7: allow api.example.com for web": a rule as the confirm shows it.
+pub fn rule_summary(r: &PolicyRule) -> String {
+    let kind = if r.decision == i32::from(Decision::Deny) {
+        "deny"
+    } else {
+        "allow"
+    };
+    format!("{}: {kind} {} for {}", r.id, r.resource, rule_scope(r))
+}
+
+/// [`GLOBAL_SCOPE`], or the sandbox a rule is limited to.
+pub fn rule_scope(r: &PolicyRule) -> String {
+    if r.sandbox_id.is_empty() {
+        GLOBAL_SCOPE.into()
+    } else if r.sandbox_name.is_empty() {
+        r.sandbox_id.clone()
+    } else {
+        r.sandbox_name.clone()
     }
 }
 
@@ -1463,15 +1691,130 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_three_panels() {
+    fn tab_cycles_four_panels() {
         let now = Instant::now();
         let mut a = app_with(vec![]);
-        for want in [Panel::Network, Panel::Secrets, Panel::Sandboxes] {
+        for want in [
+            Panel::Network,
+            Panel::Policy,
+            Panel::Secrets,
+            Panel::Sandboxes,
+        ] {
             a.on_key(key(KeyCode::Tab), now);
             assert_eq!(a.panel, want);
         }
         a.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), now);
         assert_eq!(a.panel, Panel::Secrets);
+    }
+
+    fn rule(id: &str, decision: Decision, resource: &str, sandbox: &str) -> PolicyRule {
+        PolicyRule {
+            id: id.into(),
+            decision: decision.into(),
+            resource: resource.into(),
+            sandbox_id: sandbox.into(),
+            sandbox_name: if sandbox.is_empty() {
+                String::new()
+            } else {
+                "web".into()
+            },
+            origin: "added".into(),
+        }
+    }
+
+    fn policy_app() -> App {
+        let mut a = app_with(vec![
+            sb("1", "web", State::Running),
+            sb("2", "api", State::Stopped),
+        ]);
+        a.set_policy(Policy {
+            preset: "balanced".into(),
+            rules: vec![
+                rule("r1", Decision::Allow, "api.anthropic.com", ""),
+                rule("r2", Decision::Deny, "evil.test", "1"),
+            ],
+        });
+        a.panel = Panel::Policy;
+        a
+    }
+
+    #[test]
+    fn a_and_b_on_the_policy_panel_add_rules_for_typed_hosts() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        a.on_key(key(KeyCode::Char('a')), now);
+        let Modal::Rule(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert!(f.allow);
+        // "api" sorts first, so it is the selected sandbox.
+        assert_eq!(f.scope(), ("2", "api"));
+        assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None, "no hosts");
+        type_str(&mut a, "digin.shebash.dev, *.example.orgX", now);
+        a.on_key(key(KeyCode::Backspace), now);
+        a.on_key(key(KeyCode::Tab), now);
+        a.on_key(key(KeyCode::Right), now); // web
+        a.on_key(key(KeyCode::Right), now); // global
+        // Letters on the scope field go nowhere.
+        type_str(&mut a, "zz", now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::AddRules {
+                decision: Decision::Allow,
+                resources: vec!["digin.shebash.dev".into(), "*.example.org".into()],
+                sandbox: String::new(),
+            }
+        );
+        a.on_key(key(KeyCode::Char('b')), now);
+        type_str(&mut a, "bad.test", now);
+        assert!(matches!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::AddRules { decision: Decision::Deny, ref sandbox, .. } if sandbox == "2"
+        ));
+    }
+
+    #[test]
+    fn r_on_the_policy_panel_removes_the_selected_rule_after_a_yes() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(a.modal, Modal::None, "nothing selected yet");
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(
+            a.modal,
+            Modal::ConfirmRemoveRule {
+                id: "r2".into(),
+                summary: "r2: deny evil.test for web".into(),
+            }
+        );
+        assert_eq!(a.on_key(key(KeyCode::Char('n')), now), Action::None);
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::RemoveRule("r2".into())
+        );
+        // A rule that goes away drops the selection.
+        a.set_policy(Policy {
+            preset: "balanced".into(),
+            rules: vec![rule("r1", Decision::Allow, "api.anthropic.com", "")],
+        });
+        assert_eq!(a.rule_selected(), None);
+    }
+
+    #[test]
+    fn rules_cannot_be_added_before_there_is_a_policy() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        a.set_policy(Policy::default());
+        a.on_key(key(KeyCode::Char('a')), now);
+        assert_eq!(a.modal, Modal::None);
+        assert!(
+            a.toast
+                .as_ref()
+                .is_some_and(|t| t.error && t.text.contains("policy init"))
+        );
     }
 
     #[test]

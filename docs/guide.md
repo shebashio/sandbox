@@ -47,23 +47,31 @@ starting it first if it is stopped.
 `sbx` with no command, in a terminal, opens a live dashboard. So does `sbx tui`.
 Each sandbox is a card showing its state, live CPU and memory, workspace,
 published ports and age. A second panel shows the network log as it happens.
-A third panel holds secrets ([below](#secrets)): what is stored, for which
+A third shows the [egress policy](#egress-policy): its preset and every rule
+(id, allow or deny, resource, default or added, and scope). A fourth holds
+secrets ([below](#secrets)): what is stored, for which
 sandbox, and the env vars and hosts each one covers (for a custom secret, also
 its headers when they are not the defaults). Values are never shown.
 
-| Key | Sandboxes | Network | Secrets |
-|---|---|---|---|
-| `←↑↓→` / `hjkl` | select a sandbox | select a connection | select a secret |
-| `enter` | attach to its agent (starts it if needed) | | replace its value |
-| `x` | open a shell (starts it if needed) | | |
-| `s` | start or stop it | | |
-| `c` | create a sandbox (agent, workspace, name, clone), then attach | | |
-| `n` | | | store a secret |
-| `r` | remove it, after a yes (stops it first) | | remove it, after a yes |
-| `a` / `b` | | allow / block that host for every sandbox | |
-| `tab` | next panel | next panel | next panel |
-| `?` | every key | every key | every key |
-| `q`, `ctrl-c` | quit after a yes; sandboxes keep running | | |
+| Key | Sandboxes | Network | Policy | Secrets |
+|---|---|---|---|---|
+| `←↑↓→` / `hjkl` | select a sandbox | select a connection | select a rule | select a secret |
+| `enter` | attach to its agent (starts it if needed) | | | replace its value |
+| `x` | open a shell (starts it if needed) | | | |
+| `s` | start or stop it | | | |
+| `c` | create a sandbox (agent, workspace, name, clone), then attach | | | |
+| `n` | | | | store a secret |
+| `r` | remove it, after a yes (stops it first) | | remove the rule, after a yes | remove it, after a yes |
+| `a` / `b` | | allow / block that host for every sandbox | allow / block hosts you type | |
+| `tab` | next panel | next panel | next panel | next panel |
+| `?` | every key | every key | every key | every key |
+| `q`, `ctrl-c` | quit after a yes; sandboxes keep running | | | |
+
+On the Policy panel, `a` and `b` ask for hosts, in the syntax
+`sbx policy allow network` takes (several at once, separated by commas or
+spaces), and a scope: the sandbox selected on the Sandboxes panel first, or
+"global (all sandboxes)". The panel cannot start or reset a policy; use
+`sbx policy init` and `sbx policy reset` for that.
 
 `n` asks for the service, the scope and the value. The scope starts at the
 sandbox selected on the Sandboxes panel; ←→ changes it, with "all sandboxes"

@@ -20,10 +20,10 @@ use crossterm::event::{Event, EventStream};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use sbx_proto::v1::{
-    AddRulesRequest, Decision, GetRequest, GuestStats, ListRequest, ListSecretsRequest,
-    ListSecretsResponse, LogEntry, LogRequest, RemoveRequest, RemoveSecretRequest, Sandbox,
-    SandboxStatsRequest, SetCustomSecretRequest, SetSecretRequest, StartRequest, State,
-    StopRequest,
+    AddRulesRequest, Decision, GetPolicyRequest, GetRequest, GuestStats, ListRequest,
+    ListSecretsRequest, ListSecretsResponse, LogEntry, LogRequest, Policy, RemoveRequest,
+    RemoveRulesRequest, RemoveSecretRequest, Sandbox, SandboxStatsRequest, SetCustomSecretRequest,
+    SetSecretRequest, StartRequest, State, StopRequest, remove_rules_request,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -39,6 +39,7 @@ const REDRAW: Duration = Duration::from_millis(500);
 enum Msg {
     Snapshot(Vec<Sandbox>, Vec<(String, GuestStats)>),
     Secrets(ListSecretsResponse),
+    Policy(Policy),
     Offline(String),
     /// The aggregated log, on (re)connecting.
     LogSnapshot(Vec<LogEntry>),
@@ -143,6 +144,7 @@ async fn event_loop(
                     app.set_stats(stats);
                 }
                 Msg::Secrets(r) => app.set_secrets(r),
+                Msg::Policy(p) => app.set_policy(p),
                 Msg::Offline(why) => app.offline = Some(why),
                 Msg::LogSnapshot(entries) => app.replace_log(entries),
                 Msg::Log(e) => app.merge_log(e),
@@ -400,6 +402,45 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
             let _ = tx.send(Msg::Done { id: None, result }).await;
             return;
         }
+        Action::AddRules {
+            decision,
+            resources,
+            sandbox,
+        } => {
+            let r = client
+                .policies
+                .clone()
+                .add_rules(AddRulesRequest {
+                    decision: decision.into(),
+                    resources,
+                    sandbox,
+                })
+                .await;
+            (
+                None,
+                r.map(|r| {
+                    let rules = r.into_inner().rules;
+                    let ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
+                    match rules.first() {
+                        Some(first) => {
+                            format!("Saved {} for {}", ids.join(", "), app::rule_scope(first))
+                        }
+                        None => "Saved".into(),
+                    }
+                }),
+            )
+        }
+        Action::RemoveRule(id) => {
+            let r = client
+                .policies
+                .clone()
+                .remove_rules(RemoveRulesRequest {
+                    by: Some(remove_rules_request::By::Id(id.clone())),
+                    sandbox: String::new(),
+                })
+                .await;
+            (None, r.map(|_| format!("Removed rule {id}")))
+        }
         Action::RemoveSecret { service, sandbox } => {
             let r = client
                 .secrets
@@ -481,6 +522,7 @@ async fn add_rule(
 async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
     let mut sandboxes = client.sandboxes.clone();
     let mut secrets = client.secrets.clone();
+    let mut policies = client.policies.clone();
     let mut tick: u32 = 0;
     let mut woken = true;
     loop {
@@ -510,6 +552,11 @@ async fn poll(client: Client, tx: mpsc::Sender<Msg>, now: Arc<Notify>) {
         if (woken || tick.is_multiple_of(SECRETS_EVERY))
             && let Ok(r) = secrets.list(ListSecretsRequest::default()).await
             && tx.send(Msg::Secrets(r.into_inner())).await.is_err()
+        {
+            return;
+        }
+        if let Ok(p) = policies.get(GetPolicyRequest::default()).await
+            && tx.send(Msg::Policy(p.into_inner())).await.is_err()
         {
             return;
         }

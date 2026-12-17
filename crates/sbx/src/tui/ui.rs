@@ -11,11 +11,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState, Wrap,
 };
-use sbx_proto::v1::{Sandbox, State, StoredSecret};
+use sbx_proto::v1::{Decision, Sandbox, State, StoredSecret};
 
 use super::app::{
-    App, CreateForm, Field, Modal, Panel, SecretField, SecretForm, TEMPLATES, Usage, scope_label,
-    target,
+    App, CreateForm, Field, Modal, Panel, RuleField, RuleForm, SecretField, SecretForm, TEMPLATES,
+    Usage, rule_scope, scope_label, target,
 };
 
 const GREEN: Color = Color::Rgb(0x73, 0xef, 0x4b);
@@ -50,6 +50,7 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     match app.panel {
         Panel::Sandboxes => sandboxes(f, app, body),
         Panel::Network => network(f, app, body),
+        Panel::Policy => policy(f, app, body),
         Panel::Secrets => secrets(f, app, body),
     }
     if let Some(t) = app.toast(now) {
@@ -104,6 +105,15 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
                 if *allow { "allow" } else { "deny" }
             ),
         ),
+        Modal::Rule(form) => rule_form(f, area, form),
+        Modal::ConfirmRemoveRule { summary, .. } => confirm(
+            f,
+            area,
+            "Remove rule",
+            &format!(
+                "Remove {summary}? Sandboxes it covered fall back to the other rules at once.  y / n"
+            ),
+        ),
         Modal::ConfirmRemoveSecret { service, label, .. } => confirm(
             f,
             area,
@@ -142,6 +152,8 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         tab("Sandboxes", app.panel == Panel::Sandboxes),
         Span::raw(" "),
         tab("Network", app.panel == Panel::Network),
+        Span::raw(" "),
+        tab("Policy", app.panel == Panel::Policy),
         Span::raw(" "),
         tab("Secrets", app.panel == Panel::Secrets),
     ]);
@@ -351,6 +363,154 @@ fn network(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(table, area, &mut state);
 }
 
+fn policy(f: &mut Frame, app: &App, area: Rect) {
+    let preset = app.policy.as_ref().map(|p| p.preset.as_str());
+    if preset.is_none_or(str::is_empty) {
+        let first = if preset.is_none() {
+            "Reading the egress policy…"
+        } else {
+            "No egress policy: sandboxes have no network."
+        };
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(first).style(Style::new().fg(Color::White)),
+                Line::from(""),
+                Line::from("Start one with `sbx policy init balanced` (or allow-all, deny-all)."),
+            ])
+            .alignment(Alignment::Center)
+            .style(Style::new().fg(MUTED)),
+            area,
+        );
+        return;
+    }
+    let rules = app.rules();
+    let [top, table_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    let added = rules.iter().filter(|r| r.origin != "default").count();
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Preset ", Style::new().fg(MUTED)),
+            Span::styled(
+                preset.unwrap_or_default().to_owned(),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "   {} rules, {added} added.  Deny wins over allow; anything no rule allows is blocked.",
+                    rules.len()
+                ),
+                Style::new().fg(MUTED),
+            ),
+        ])),
+        top,
+    );
+    let rows = rules.iter().map(|r| {
+        let deny = r.decision == i32::from(Decision::Deny);
+        Row::new(vec![
+            Line::from(r.id.clone()).style(Style::new().fg(MUTED)),
+            Line::from(Span::styled(
+                if deny { "deny" } else { "allow" },
+                Style::new().fg(if deny { RED } else { GREEN }),
+            )),
+            Line::from(Span::styled(
+                r.resource.clone(),
+                Style::new().fg(Color::White),
+            )),
+            Line::from(r.origin.clone()).style(Style::new().fg(MUTED)),
+            Line::from(rule_scope(r)),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(6),
+            Constraint::Length(7),
+            Constraint::Min(30),
+            Constraint::Length(9),
+            Constraint::Length(24),
+        ],
+    )
+    .header(
+        Row::new(["ID", "RULE", "RESOURCE", "ORIGIN", "SCOPE"])
+            .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
+    )
+    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
+    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
+    .block(
+        Block::new()
+            .borders(Borders::TOP)
+            .border_style(Style::new().fg(DARK_GREY)),
+    );
+    let mut state = TableState::new().with_selected(app.rule_selected());
+    f.render_stateful_widget(table, table_area, &mut state);
+}
+
+fn rule_form(f: &mut Frame, area: Rect, form: &RuleForm) {
+    let title = if form.allow {
+        "Allow network"
+    } else {
+        "Block network"
+    };
+    let inner = popup(f, area, 72, 11, title);
+    let label = |on: bool, text: &str| {
+        vec![
+            if on {
+                Span::styled("› ", Style::new().fg(GREEN))
+            } else {
+                Span::raw("  ")
+            },
+            Span::styled(
+                format!("{text:<9}"),
+                Style::new().fg(if on { Color::White } else { MUTED }),
+            ),
+        ]
+    };
+    let on_resource = form.field == RuleField::Resource;
+    let mut resource = label(on_resource, "Hosts");
+    resource.push(if form.resources.is_empty() && !on_resource {
+        Span::styled(
+            "(api.example.com, *.example.org, 10.0.0.0/8:443)",
+            Style::new().fg(MUTED),
+        )
+    } else {
+        Span::raw(format!(
+            "{}{}",
+            form.resources,
+            if on_resource { "▏" } else { "" }
+        ))
+    });
+    let mut scope = label(form.field == RuleField::Scope, "For");
+    scope.extend([
+        Span::styled("‹ ", Style::new().fg(MUTED)),
+        Span::styled(
+            format!(" {} ", form.scope().1),
+            Style::new().fg(Color::Black).bg(Color::White),
+        ),
+        Span::styled(" ›", Style::new().fg(MUTED)),
+    ]);
+    let note = if form.allow {
+        "Sandboxes may then connect there, unless a deny rule covers it."
+    } else {
+        "A deny rule wins over every allow rule that covers the same host."
+    };
+    let lines = vec![
+        Line::from(resource),
+        Line::from(scope),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Same syntax as `sbx policy allow network`: host, *.host (one label),",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            "**.host (any depth), CIDR, optional :port; commas or spaces between.",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(Span::styled(note, Style::new().fg(MUTED))),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn secrets(f: &mut Frame, app: &App, area: Rect) {
     if app.secrets.is_empty() {
         f.render_widget(
@@ -554,6 +714,13 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("enter", "store"),
             ("esc", "cancel"),
         ],
+        (Modal::Rule(_), _) => &[
+            ("tab", "next"),
+            ("←→", "change"),
+            ("ctrl-u", "clear"),
+            ("enter", "save"),
+            ("esc", "cancel"),
+        ],
         (Modal::Create(_), _) => &[
             ("tab", "next"),
             ("←→", "change"),
@@ -570,6 +737,15 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("?", "help"),
             ("q", "quit"),
         ],
+        (_, Panel::Policy) => &[
+            ("↑↓", "select"),
+            ("a", "allow"),
+            ("b", "block"),
+            ("r", "remove rule"),
+            ("tab", "secrets"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
         (_, Panel::Secrets) => &[
             ("↑↓", "select"),
             ("n", "new secret"),
@@ -583,7 +759,7 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("↑↓", "select"),
             ("a", "allow host"),
             ("b", "block host"),
-            ("tab", "secrets"),
+            ("tab", "policy"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -644,13 +820,17 @@ fn help(f: &mut Frame, area: Rect) {
         ("Network", ""),
         ("  ↑↓ / jk", "select a connection"),
         ("  a / b", "allow or block its host for every sandbox"),
+        ("Policy", ""),
+        ("  ↑↓ / jk", "select a rule"),
+        ("  a / b", "allow or block hosts you type"),
+        ("  r", "remove the selected rule"),
         ("Secrets", ""),
         ("  n", "store a key for one sandbox or all"),
         ("  ", "  a known service, or any API (custom)"),
         ("  enter", "replace the selected secret's value"),
         ("  r", "remove the selected secret"),
         ("Anywhere", ""),
-        ("  tab", "next panel: Sandboxes, Network, Secrets"),
+        ("  tab", "next: Sandboxes, Network, Policy, Secrets"),
         ("  ?", "this help"),
         ("  q, ctrl-c", "quit (sandboxes keep running)"),
     ];
@@ -1031,6 +1211,54 @@ mod tests {
             "api.example.com",
             "(blank: authorization",
             "•••••••••••••",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+    }
+
+    #[test]
+    fn policy_panel_lists_the_preset_and_every_rule() {
+        use sbx_proto::v1::{Decision, Policy, PolicyRule};
+        let mut app = App::new("/".into());
+        app.panel = Panel::Policy;
+        let out = render(&app, 140, 12);
+        assert!(out.contains("Reading the egress policy"), "{out}");
+        app.set_policy(Policy::default());
+        let out = render(&app, 140, 12);
+        assert!(out.contains("No egress policy"), "{out}");
+        app.set_policy(Policy {
+            preset: "balanced".into(),
+            rules: vec![
+                PolicyRule {
+                    id: "r1".into(),
+                    decision: Decision::Allow.into(),
+                    resource: "api.anthropic.com".into(),
+                    origin: "default".into(),
+                    ..Default::default()
+                },
+                PolicyRule {
+                    id: "r50".into(),
+                    decision: Decision::Deny.into(),
+                    resource: "**.evil.test".into(),
+                    sandbox_id: "1".into(),
+                    sandbox_name: "web".into(),
+                    origin: "added".into(),
+                },
+            ],
+        });
+        let out = render(&app, 140, 12);
+        for want in [
+            "Policy",
+            "balanced",
+            "2 rules, 1 added",
+            "r1",
+            "allow",
+            "api.anthropic.com",
+            "global (all sandboxes)",
+            "r50",
+            "deny",
+            "**.evil.test",
+            "web",
         ] {
             assert!(out.contains(want), "{want}: {out}");
         }
