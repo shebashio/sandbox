@@ -24,7 +24,8 @@ use sbx_proto::v1::{
 };
 use sbx_proto::v1::{
     ListSecretsRequest, ListSecretsResponse, RemoveSecretRequest, RemoveSecretResponse,
-    ServiceInfo, SetSecretRequest, SetSecretResponse, StoredSecret, secrets_server::Secrets,
+    ServiceInfo, SetCustomSecretRequest, SetCustomSecretResponse, SetSecretRequest,
+    SetSecretResponse, StoredSecret, secrets_server::Secrets,
 };
 use tokio::sync::broadcast;
 
@@ -565,38 +566,91 @@ impl Secrets for Api {
         Ok(Response::new(SetSecretResponse { replaced }))
     }
 
+    async fn set_custom(
+        &self,
+        req: Request<SetCustomSecretRequest>,
+    ) -> Result<Response<SetCustomSecretResponse>, Status> {
+        let r = req.into_inner();
+        let (record, replaced) = self
+            .d
+            .set_custom_secret(&r.hosts, &r.env, &r.headers, &r.sandbox, r.value, r.force)
+            .await?;
+        Ok(Response::new(SetCustomSecretResponse {
+            replaced,
+            name: record.name(),
+            hosts: record.hosts.iter().map(ToString::to_string).collect(),
+            headers: strings(&record.effective_headers()),
+            placeholder: record.placeholder,
+        }))
+    }
+
     async fn list(
         &self,
         req: Request<ListSecretsRequest>,
     ) -> Result<Response<ListSecretsResponse>, Status> {
         let r = req.into_inner();
-        let info = |name: &str| crate::secrets::service(name);
-        let secrets = self
+        let host = r.host.trim_end_matches('.').to_ascii_lowercase();
+        let mut secrets: Vec<StoredSecret> = self
             .d
             .list_secrets(&r.sandbox)
             .await?
             .into_iter()
-            .map(|(rec, service)| {
-                let svc = info(&service);
-                StoredSecret {
+            .filter_map(|(rec, service)| {
+                let svc = crate::secrets::service(&service);
+                if !host.is_empty() && !svc.is_some_and(|s| s.hosts.contains(&host.as_str())) {
+                    return None;
+                }
+                Some(StoredSecret {
                     sandbox_id: rec.as_ref().map(|r| r.id.clone()).unwrap_or_default(),
                     sandbox_name: rec.map(|r| r.name).unwrap_or_default(),
-                    hosts: svc
-                        .map(|s| s.hosts.iter().map(|h| (*h).to_owned()).collect())
-                        .unwrap_or_default(),
-                    env: svc
-                        .map(|s| s.env.iter().map(|h| (*h).to_owned()).collect())
-                        .unwrap_or_default(),
+                    hosts: svc.map(|s| strings(s.hosts)).unwrap_or_default(),
+                    env: svc.map(|s| strings(s.env)).unwrap_or_default(),
+                    headers: svc.map(|s| strings(s.headers)).unwrap_or_default(),
                     service,
-                }
+                    ..Default::default()
+                })
             })
             .collect();
+        for (rec, c) in self.d.list_custom_secrets(&r.sandbox)? {
+            if !host.is_empty() && !c.sends_to(&host) {
+                continue;
+            }
+            secrets.push(StoredSecret {
+                sandbox_id: rec.as_ref().map(|r| r.id.clone()).unwrap_or_default(),
+                sandbox_name: rec.map(|r| r.name).unwrap_or_default(),
+                service: c.name(),
+                hosts: c.hosts.iter().map(ToString::to_string).collect(),
+                headers: strings(&c.effective_headers()),
+                custom: true,
+                default_headers: c.headers.is_empty(),
+                env: vec![c.env],
+                placeholder: c.placeholder,
+            });
+        }
+        if !r.env_name.is_empty() {
+            secrets.retain(|s| s.env.contains(&r.env_name));
+        }
+        // Global first, then by sandbox; built-ins before custom secrets.
+        secrets.sort_by(|a, b| {
+            (
+                !a.sandbox_id.is_empty(),
+                &a.sandbox_name,
+                a.custom,
+                &a.service,
+            )
+                .cmp(&(
+                    !b.sandbox_id.is_empty(),
+                    &b.sandbox_name,
+                    b.custom,
+                    &b.service,
+                ))
+        });
         let services = crate::secrets::SERVICES
             .iter()
             .map(|s| ServiceInfo {
                 name: s.name.to_owned(),
-                hosts: s.hosts.iter().map(|h| (*h).to_owned()).collect(),
-                env: s.env.iter().map(|h| (*h).to_owned()).collect(),
+                hosts: strings(s.hosts),
+                env: strings(s.env),
             })
             .collect();
         Ok(Response::new(ListSecretsResponse { secrets, services }))
@@ -610,4 +664,8 @@ impl Secrets for Api {
         self.d.remove_secret(&r.service, &r.sandbox).await?;
         Ok(Response::new(RemoveSecretResponse {}))
     }
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
 }

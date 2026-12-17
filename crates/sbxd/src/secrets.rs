@@ -2,7 +2,9 @@
 //! for a service, globally or for one sandbox. A sandbox gets a placeholder
 //! in the environment variable the service's tools read; the gateway sends
 //! the real value in its place, in the service's auth headers, to the
-//! service's hosts only (see `sbx_gateway::intercept`).
+//! service's hosts only (see `sbx_gateway::intercept`). Custom secrets
+//! (see [`crate::custom_secrets`]) are kept the same way, for the hosts,
+//! variable and headers their owner names.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use http::header::HeaderName;
 use sbx_gateway::{Binding, Credentials};
 use serde::{Deserialize, Serialize};
+
+use crate::custom_secrets::CustomSecrets;
 
 /// A service a secret can be stored for: which hosts get it, in which
 /// headers, and what the sandbox sees instead.
@@ -236,22 +240,27 @@ impl FileStore {
     }
 
     fn write(&self, data: &FileData) -> Result<(), SecretError> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let err = |e: std::io::Error| SecretError::Store(format!("{}: {e}", self.path.display()));
-        let tmp = self.path.with_extension("tmp");
         let bytes = serde_json::to_vec(data).map_err(|e| SecretError::Store(e.to_string()))?;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(err)?;
-        f.write_all(&bytes).map_err(err)?;
-        f.sync_all().map_err(err)?;
-        std::fs::rename(&tmp, &self.path).map_err(err)
+        write_private(&self.path, &bytes)
     }
+}
+
+/// Replaces `path` with `bytes` atomically, readable only by the user.
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), SecretError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let err = |e: std::io::Error| SecretError::Store(format!("{}: {e}", path.display()));
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(err)?;
+    f.write_all(bytes).map_err(err)?;
+    f.sync_all().map_err(err)?;
+    std::fs::rename(&tmp, path).map_err(err)
 }
 
 impl SecretStore for FileStore {
@@ -401,23 +410,29 @@ pub fn effective(
 
 /// The gateway's view of the store.
 #[derive(Debug)]
-pub struct StoreCredentials(pub Arc<dyn SecretStore>);
+pub struct StoreCredentials {
+    pub store: Arc<dyn SecretStore>,
+    pub custom: Arc<CustomSecrets>,
+}
+
+fn header_names(names: &[&str]) -> Vec<HeaderName> {
+    names
+        .iter()
+        .filter_map(|h| HeaderName::from_bytes(h.as_bytes()).ok())
+        .collect()
+}
 
 impl Credentials for StoreCredentials {
     fn bindings(&self, sandbox: &str, host: &str) -> Vec<Binding> {
         let host = host.to_ascii_lowercase();
-        SERVICES
+        let mut out: Vec<Binding> = SERVICES
             .iter()
             .filter(|s| s.hosts.contains(&host.as_str()))
-            .filter_map(|s| match effective(&*self.0, sandbox, s.name) {
+            .filter_map(|s| match effective(&*self.store, sandbox, s.name) {
                 Ok(Some(secret)) => Some(Binding {
                     service: s.name.to_owned(),
                     placeholder: s.placeholder.to_owned(),
-                    headers: s
-                        .headers
-                        .iter()
-                        .filter_map(|h| HeaderName::from_bytes(h.as_bytes()).ok())
-                        .collect(),
+                    headers: header_names(s.headers),
                     secret,
                 }),
                 Ok(None) => None,
@@ -426,19 +441,49 @@ impl Credentials for StoreCredentials {
                     None
                 }
             })
-            .collect()
+            .collect();
+        for c in self.custom.effective(sandbox) {
+            if !c.sends_to(&host) {
+                continue;
+            }
+            let name = c.name();
+            match self.store.get(&c.scope(), &name) {
+                Ok(Some(secret)) => out.push(Binding {
+                    service: name,
+                    placeholder: c.placeholder.clone(),
+                    headers: header_names(&c.effective_headers()),
+                    secret,
+                }),
+                Ok(None) => {
+                    tracing::warn!(event = "secret.unreadable", sandbox, service = %name, error = "no stored value");
+                }
+                Err(e) => {
+                    tracing::warn!(event = "secret.unreadable", sandbox, service = %name, error = %e);
+                }
+            }
+        }
+        out
     }
 }
 
 /// Environment for a sandbox's processes: the placeholder for each service
-/// it has a secret for.
-pub fn placeholder_env(store: &dyn SecretStore, sandbox: &str) -> Vec<(String, String)> {
+/// it has a secret for, and each custom secret's variable.
+pub fn placeholder_env(
+    store: &dyn SecretStore,
+    custom: &CustomSecrets,
+    sandbox: &str,
+) -> Vec<(String, String)> {
     let mut env = Vec::new();
     for s in SERVICES {
         if matches!(effective(store, sandbox, s.name), Ok(Some(_))) {
             for var in s.env {
                 env.push(((*var).to_owned(), s.placeholder.to_owned()));
             }
+        }
+    }
+    for c in custom.effective(sandbox) {
+        if matches!(store.get(&c.scope(), &c.name()), Ok(Some(_))) {
+            env.push((c.env.clone(), c.placeholder.clone()));
         }
     }
     env
@@ -522,9 +567,13 @@ mod tests {
     fn bindings_and_env_follow_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn SecretStore> = Arc::new(FileStore::new(dir.path().join("s.json")));
-        let creds = StoreCredentials(store.clone());
+        let custom = Arc::new(CustomSecrets::load(dir.path().join("c.json")).unwrap());
+        let creds = StoreCredentials {
+            store: store.clone(),
+            custom: custom.clone(),
+        };
         assert!(creds.bindings("sb1", "api.anthropic.com").is_empty());
-        assert!(placeholder_env(&*store, "sb1").is_empty());
+        assert!(placeholder_env(&*store, &custom, "sb1").is_empty());
         store
             .set(&Scope::Global, "anthropic", "sk-ant-real")
             .unwrap();
@@ -534,11 +583,80 @@ mod tests {
         assert!(!format!("{b:?}").contains("sk-ant-real"));
         assert!(creds.bindings("sb1", "evil.example.com").is_empty());
         assert_eq!(
-            placeholder_env(&*store, "sb1"),
+            placeholder_env(&*store, &custom, "sb1"),
             vec![(
                 "ANTHROPIC_API_KEY".to_owned(),
                 "sk-ant-api03-sbx-proxy-managed".to_owned()
             )]
+        );
+    }
+
+    #[test]
+    fn custom_bindings_follow_hosts_headers_and_scope() {
+        use crate::custom_secrets::{Spec, parse_headers, parse_hosts};
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SecretStore> = Arc::new(FileStore::new(dir.path().join("s.json")));
+        let custom = Arc::new(CustomSecrets::load(dir.path().join("c.json")).unwrap());
+        let creds = StoreCredentials {
+            store: store.clone(),
+            custom: custom.clone(),
+        };
+        let (g, _) = custom
+            .set(
+                &*store,
+                Spec {
+                    scope: Scope::Global,
+                    env: "EXAMPLE_TOKEN".into(),
+                    hosts: parse_hosts(&["**.example.com".into()]).unwrap(),
+                    headers: parse_headers(&["X-Token".into()]).unwrap(),
+                },
+                "real-example-token",
+                false,
+            )
+            .unwrap();
+        let b = creds.bindings("sb1", "API.v2.example.com");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].service, "custom:EXAMPLE_TOKEN");
+        assert_eq!(b[0].placeholder, g.placeholder);
+        assert_eq!(b[0].headers, [HeaderName::from_static("x-token")]);
+        assert_eq!(b[0].secret, "real-example-token");
+        assert!(!format!("{b:?}").contains("real-example-token"));
+        assert!(creds.bindings("sb1", "example.com").is_empty());
+        assert!(creds.bindings("sb1", "example.com.evil.net").is_empty());
+        assert_eq!(
+            placeholder_env(&*store, &custom, "sb1"),
+            vec![("EXAMPLE_TOKEN".to_owned(), g.placeholder.clone())]
+        );
+
+        // A sandbox's own record replaces the global one there only.
+        let (mine, _) = custom
+            .set(
+                &*store,
+                Spec {
+                    scope: Scope::Sandbox("sb1".into()),
+                    env: "EXAMPLE_TOKEN".into(),
+                    hosts: parse_hosts(&["mine.example.org".into()]).unwrap(),
+                    headers: vec![],
+                },
+                "sandbox-token-1",
+                false,
+            )
+            .unwrap();
+        assert!(creds.bindings("sb1", "api.example.com").is_empty());
+        let b = creds.bindings("sb1", "mine.example.org");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].secret, "sandbox-token-1");
+        assert_eq!(
+            b[0].headers.len(),
+            crate::custom_secrets::DEFAULT_HEADERS.len()
+        );
+        assert_eq!(
+            creds.bindings("sb2", "api.example.com")[0].secret,
+            "real-example-token"
+        );
+        assert_eq!(
+            placeholder_env(&*store, &custom, "sb1"),
+            vec![("EXAMPLE_TOKEN".to_owned(), mine.placeholder)]
         );
     }
 

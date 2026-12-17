@@ -153,6 +153,7 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | Allow a host | `sbx policy allow network api.example.com` |
 | Watch the network | `sbx policy log -f` |
 | Store a key | `sbx secret set github` (or `gh auth token \| sbx secret set github`) |
+| Store a key for any API | `sbx secret set-custom --host api.example.com --env API_KEY` |
 | Check the audit trail | `sbx audit verify` |
 | Check the machine | `sbx doctor` |
 
