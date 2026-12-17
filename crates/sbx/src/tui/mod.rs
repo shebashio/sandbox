@@ -21,11 +21,11 @@ use crossterm::event::{Event, EventStream};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use sbx_proto::v1::{
-    AddRulesRequest, Decision, GetPolicyRequest, GetRequest, GuestStats, ListRequest,
-    ListSecretsRequest, ListSecretsResponse, LogEntry, LogRequest, Policy, PortsRequest,
-    RemoveRequest, RemoveRulesRequest, RemoveSecretRequest, Sandbox, SandboxStatsRequest,
-    SetCustomSecretRequest, SetSecretRequest, StartRequest, State, StopRequest,
-    remove_rules_request,
+    AddRulesRequest, CreatePolicyRequest, DeletePolicyRequest, GetPolicyRequest, GetRequest,
+    GuestStats, ListPoliciesRequest, ListRequest, ListSecretsRequest, ListSecretsResponse,
+    LogEntry, LogRequest, Policy, PortsRequest, RemoveRequest, RemoveRulesRequest,
+    RemoveSecretRequest, Sandbox, SandboxStatsRequest, SetCustomSecretRequest, SetSecretRequest,
+    StartRequest, State, StopRequest, UsePolicyRequest, remove_rules_request, use_policy_request,
 };
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -41,7 +41,7 @@ const REDRAW: Duration = Duration::from_millis(80);
 enum Msg {
     Snapshot(Vec<Sandbox>, Vec<(String, GuestStats)>),
     Secrets(ListSecretsResponse),
-    Policy(Policy),
+    Policies(app::PolicySnapshot),
     Offline(String),
     /// The aggregated log, on (re)connecting.
     LogSnapshot(Vec<LogEntry>),
@@ -178,7 +178,7 @@ async fn event_loop(
                     app.set_stats(stats);
                 }
                 Msg::Secrets(r) => app.set_secrets(r),
-                Msg::Policy(p) => app.set_policy(p),
+                Msg::Policies(p) => app.set_policies(p),
                 Msg::Offline(why) => app.offline = Some(why),
                 Msg::LogSnapshot(entries) => app.replace_log(entries),
                 Msg::Log(e) => app.merge_log(e),
@@ -312,8 +312,6 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
                 .await;
             return;
         }
-        Action::Allow(host) => (None, add_rule(&client, Decision::Allow, &host).await),
-        Action::Deny(host) => (None, add_rule(&client, Decision::Deny, &host).await),
         Action::SetSecret {
             service,
             sandbox,
@@ -441,6 +439,7 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
             decision,
             resources,
             sandbox,
+            policy,
         } => {
             let r = client
                 .policies
@@ -449,6 +448,7 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
                     decision: decision.into(),
                     resources,
                     sandbox,
+                    policy,
                 })
                 .await;
             (
@@ -472,9 +472,60 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
                 .remove_rules(RemoveRulesRequest {
                     by: Some(remove_rules_request::By::Id(id.clone())),
                     sandbox: String::new(),
+                    policy: String::new(),
                 })
                 .await;
             (None, r.map(|_| format!("Removed rule {id}")))
+        }
+        Action::CreatePolicy { name, from } => {
+            let r = client
+                .policies
+                .clone()
+                .create_policy(CreatePolicyRequest {
+                    name,
+                    from: from.clone(),
+                })
+                .await;
+            (
+                None,
+                r.map(|p| {
+                    let p = p.into_inner();
+                    format!("Created {} from {from} ({} rules)", p.name, p.rule_count)
+                }),
+            )
+        }
+        Action::DeletePolicy(name) => {
+            let r = client
+                .policies
+                .clone()
+                .delete_policy(DeletePolicyRequest { name: name.clone() })
+                .await;
+            (None, r.map(|_| format!("Deleted {name}")))
+        }
+        Action::UsePolicy { name, sandbox } => {
+            let target = if sandbox.is_empty() {
+                use_policy_request::Target::Default(true)
+            } else {
+                use_policy_request::Target::Sandbox(sandbox.clone())
+            };
+            let r = client
+                .policies
+                .clone()
+                .use_policy(UsePolicyRequest {
+                    name: name.clone(),
+                    target: Some(target),
+                })
+                .await;
+            (
+                None,
+                r.map(|_| {
+                    if sandbox.is_empty() {
+                        format!("{name} is the default")
+                    } else {
+                        format!("Swapped to {name}; new connections follow it")
+                    }
+                }),
+            )
         }
         Action::PublishPort { id, spec } => (None, ports(&client, &id, spec, true).await),
         Action::UnpublishPort { id, spec } => (None, ports(&client, &id, spec, false).await),
@@ -569,30 +620,6 @@ async fn ports(
     }
 }
 
-async fn add_rule(
-    client: &Client,
-    decision: Decision,
-    host: &str,
-) -> Result<String, tonic::Status> {
-    client
-        .policies
-        .clone()
-        .add_rules(AddRulesRequest {
-            decision: decision.into(),
-            resources: vec![host.to_owned()],
-            sandbox: String::new(),
-        })
-        .await?;
-    // Saved is all this confirms: a sandbox's own rule can still decide
-    // otherwise for that sandbox.
-    let kind = if decision == Decision::Allow {
-        "allow"
-    } else {
-        "deny"
-    };
-    Ok(format!("Global {kind} rule saved for {host}"))
-}
-
 /// Posts the sandbox list and their usage every [`REFRESH`], and the
 /// stored secrets every [`SECRETS_EVERY`] refreshes (listing them reads
 /// the keychain); both at once when `now` is notified.
@@ -638,8 +665,8 @@ async fn poll(
         {
             return;
         }
-        if let Ok(p) = policies.get(GetPolicyRequest::default()).await
-            && tx.send(Msg::Policy(p.into_inner())).await.is_err()
+        if let Some(p) = policy_snapshot(&mut policies).await
+            && tx.send(Msg::Policies(p)).await.is_err()
         {
             return;
         }
@@ -660,6 +687,38 @@ async fn poll(
             () = now.notified() => true,
         };
     }
+}
+
+/// Every policy and its rules, and the rules in force overall; `None`
+/// when the daemon could not say.
+async fn policy_snapshot(
+    policies: &mut sbx_proto::v1::policies_client::PoliciesClient<tonic::transport::Channel>,
+) -> Option<app::PolicySnapshot> {
+    let whole = policies
+        .get(GetPolicyRequest::default())
+        .await
+        .ok()?
+        .into_inner();
+    let list = policies
+        .list_policies(ListPoliciesRequest {})
+        .await
+        .ok()?
+        .into_inner()
+        .policies;
+    let mut rules = std::collections::BTreeMap::new();
+    for p in &list {
+        // One that went away between the calls is left out.
+        if let Ok(got) = policies
+            .get(GetPolicyRequest {
+                sandbox: String::new(),
+                policy: p.name.clone(),
+            })
+            .await
+        {
+            rules.insert(p.name.clone(), got.into_inner().rules);
+        }
+    }
+    Some(app::PolicySnapshot { whole, list, rules })
 }
 
 /// Posts the recent network log, then every update to it as it happens;

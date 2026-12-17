@@ -151,7 +151,9 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | Pause and resume | `sbx stop myapp-claude` · `sbx start myapp-claude` |
 | Throw it away | `sbx rm --force myapp-claude` |
 | Open a dev server port | `sbx port publish myapp-claude 3000` |
-| Allow a host | `sbx policy allow network api.example.com` |
+| Copy a policy to edit, make it the default | `sbx policy create mine --from balanced` · `sbx policy use mine --default` |
+| Allow a host | `sbx policy allow network --policy mine api.example.com` |
+| Start a sandbox on another policy | `sbx run claude . --policy deny-all` |
 | Watch the network | `sbx policy log -f` |
 | Store a key | `sbx secret set github` (or `gh auth token \| sbx secret set github`) |
 | Store a key for any API | `sbx secret set-custom --host api.example.com --env API_KEY` |

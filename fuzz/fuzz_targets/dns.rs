@@ -4,16 +4,24 @@
 
 use std::sync::LazyLock;
 
-use sbx_policy::{Decision, Policy, Preset};
+use sbx_policy::{Decision, Policy, Preset, Scope};
 
+/// A custom copy of balanced as the default (built-ins are read-only),
+/// with rules of its own and one sandbox's.
 static POLICY: LazyLock<Policy> = LazyLock::new(|| {
     let mut p = Policy::init(Preset::Balanced);
-    for (d, r, sandbox) in [
-        (Decision::Deny, "evil.github.com", None),
-        (Decision::Allow, "*.example.com", Some("fuzz")),
-        (Decision::Allow, "**.internal.test:8443", None),
+    p.create("fuzz", "balanced").expect("copy");
+    p.set_default("fuzz").expect("default");
+    for (d, r, scope) in [
+        (Decision::Deny, "evil.github.com", Scope::Default),
+        (
+            Decision::Allow,
+            "*.example.com",
+            Scope::Sandbox("fuzz".into()),
+        ),
+        (Decision::Allow, "**.internal.test:8443", Scope::Default),
     ] {
-        p.add(d, r.parse().expect("resource"), sandbox.map(String::from))
+        p.add(d, r.parse().expect("resource"), &scope)
             .expect("rule");
     }
     p

@@ -60,6 +60,11 @@ enum Cmd {
         /// when re-attaching (use `sbx port publish`).
         #[arg(short = 'p', long = "publish", value_name = "SPEC")]
         publish: Vec<String>,
+        /// Egress policy (see `sbx policy show`; default: the default
+        /// policy). Applied when the sandbox is created; ignored when
+        /// re-attaching (use `sbx policy use NAME --sandbox NAME`).
+        #[arg(long)]
+        policy: Option<String>,
         /// Working directory in the sandbox (default: the primary workspace).
         #[arg(short = 'w', long)]
         workdir: Option<String>,
@@ -192,13 +197,19 @@ fn ports_cell(s: &Sandbox) -> String {
 fn print_table(sandboxes: &[Sandbox]) {
     let ports: Vec<String> = sandboxes.iter().map(ports_cell).collect();
     let pw = ports.iter().map(String::len).max().unwrap_or(0).max(5);
+    let polw = sandboxes
+        .iter()
+        .map(|s| s.policy.len())
+        .max()
+        .unwrap_or(0)
+        .max(6);
     println!(
-        "{:<28} {:<12} {:<9} {:<10} {:>4} {:>7}  {:<pw$}  WORKSPACE",
-        "NAME", "ID", "STATE", "TEMPLATE", "CPUS", "MEM", "PORTS"
+        "{:<28} {:<12} {:<9} {:<10} {:>4} {:>7}  {:<pw$}  {:<polw$}  WORKSPACE",
+        "NAME", "ID", "STATE", "TEMPLATE", "CPUS", "MEM", "PORTS", "POLICY"
     );
     for (s, ports) in sandboxes.iter().zip(&ports) {
         println!(
-            "{:<28} {:<12} {:<9} {:<10} {:>4} {:>6}M  {:<pw$}  {}",
+            "{:<28} {:<12} {:<9} {:<10} {:>4} {:>6}M  {:<pw$}  {:<polw$}  {}",
             s.name,
             s.id,
             state_name(s.state),
@@ -206,6 +217,7 @@ fn print_table(sandboxes: &[Sandbox]) {
             s.cpus,
             s.memory_mib,
             ports,
+            if s.policy.is_empty() { "-" } else { &s.policy },
             s.workspace
         );
         if !s.error.is_empty() {
@@ -291,11 +303,15 @@ async fn run(cli: Cli) -> Result<i32> {
             cpus,
             memory,
             publish,
+            policy,
             workdir,
             command,
         } => {
             let (workspace, mounts) = sbx::mounts::resolve(&paths)?;
-            sbx::policy::ensure_initialised(&mut c).await?;
+            // A sandbox given a policy needs no default.
+            if policy.is_none() {
+                sbx::policy::ensure_initialised(&mut c).await?;
+            }
             let s = c
                 .sandboxes
                 .create(CreateRequest {
@@ -307,6 +323,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     mounts,
                     git_clone: clone,
                     publish: publish.clone(),
+                    policy: policy.unwrap_or_default(),
                 })
                 .await
                 .map_err(status_error)?

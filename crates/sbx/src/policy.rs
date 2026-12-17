@@ -5,8 +5,10 @@ use std::io::{BufRead, IsTerminal, Write};
 use anyhow::{Result, bail};
 use clap::{Subcommand, ValueEnum};
 use sbx_proto::v1::{
-    AddRulesRequest, CheckPolicyRequest, Decision, GetPolicyRequest, InitPolicyRequest, LogEntry,
-    LogRequest, Policy, PolicyRule, RemoveRulesRequest, ResetPolicyRequest, remove_rules_request,
+    AddRulesRequest, CheckPolicyRequest, CreatePolicyRequest, Decision, DeletePolicyRequest,
+    GetPolicyRequest, InitPolicyRequest, ListPoliciesRequest, LogEntry, LogRequest, NamedPolicy,
+    Policy, PolicyRule, RemoveRulesRequest, ResetPolicyRequest, UsePolicyRequest,
+    remove_rules_request, use_policy_request,
 };
 
 use sbx_policy::Preset;
@@ -22,45 +24,87 @@ pub enum Kind {
 
 #[derive(Debug, Subcommand)]
 pub enum PolicyCmd {
-    /// Start from a preset: allow-all, balanced (recommended) or deny-all.
+    /// Choose the default policy: allow-all, balanced (recommended) or
+    /// deny-all. Only when there is none yet; after that, use
+    /// `sbx policy use NAME --default`.
     Init { preset: String },
-    /// Delete the preset and every rule; sandboxes lose network access
-    /// until `sbx policy init`.
+    /// Forget the default, which sandbox uses which policy, and every
+    /// sandbox's own rules; sandboxes lose network access until
+    /// `sbx policy init`. Custom policies are kept.
     Reset {
         /// Do not ask for confirmation.
         #[arg(long)]
         force: bool,
     },
-    /// Allow hosts, domains, IPs or CIDRs (comma-separated). Examples:
-    /// `api.example.com`, `*.example.com` (one level), `**.example.com`
-    /// (any depth), `example.com:443`, `10.1.2.3:22`, `**` (everything).
+    /// Allow hosts, domains, IPs or CIDRs (comma-separated) in the default
+    /// policy, a custom policy (`--policy`) or one sandbox (`--sandbox`).
+    /// Examples: `api.example.com`, `*.example.com` (one level),
+    /// `**.example.com` (any depth), `example.com:443`, `10.1.2.3:22`,
+    /// `**` (everything).
     Allow {
         kind: Kind,
-        /// Limit the rule to one sandbox (name or id).
-        #[arg(long)]
+        /// A rule for one sandbox (name or id), on top of its policy.
+        #[arg(long, conflicts_with = "policy")]
         sandbox: Option<String>,
+        /// A custom policy to add to, instead of the default.
+        #[arg(long)]
+        policy: Option<String>,
         #[arg(required = true, value_name = "RESOURCES")]
         resources: Vec<String>,
     },
     /// Deny hosts, domains, IPs or CIDRs. Deny beats allow.
     Deny {
         kind: Kind,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "policy")]
         sandbox: Option<String>,
+        #[arg(long)]
+        policy: Option<String>,
         #[arg(required = true, value_name = "RESOURCES")]
         resources: Vec<String>,
     },
-    /// Remove rules by id, or every rule for a resource in a scope.
+    /// Remove rules by id, or every rule for a resource in the default
+    /// policy, a custom policy or one sandbox.
     Rm {
         kind: Kind,
         #[arg(long, conflicts_with = "id", required_unless_present = "id")]
         resource: Option<String>,
         #[arg(long)]
         id: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "policy")]
         sandbox: Option<String>,
+        #[arg(long)]
+        policy: Option<String>,
     },
-    /// List rules: all of them, or those in force for one sandbox.
+    /// Make a custom policy: a copy of every rule another has now. Later
+    /// changes to either do not reach the other.
+    Create {
+        name: String,
+        /// The policy to copy: a built-in or a custom one.
+        #[arg(long)]
+        from: String,
+    },
+    /// Delete a custom policy that is not the default and no sandbox uses.
+    Delete { name: String },
+    /// Give a sandbox a policy, from its next connection, or make one the
+    /// default.
+    Use {
+        name: String,
+        /// The sandbox (name or id).
+        #[arg(long, conflicts_with = "default", required_unless_present = "default")]
+        sandbox: Option<String>,
+        /// Make it the default: for sandboxes made from now on without
+        /// `--policy`, and those never given one.
+        #[arg(long)]
+        default: bool,
+    },
+    /// List the policies, or one policy's rules.
+    Show {
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The rules in force: the default policy's and every sandbox's own, or
+    /// those for one sandbox.
     Ls {
         sandbox: Option<String>,
         #[arg(long)]
@@ -100,22 +144,43 @@ pub(crate) fn decision_name(d: i32) -> &'static str {
 
 fn scope(r: &PolicyRule) -> String {
     match (r.sandbox_id.as_str(), r.sandbox_name.as_str()) {
-        ("", _) => "all sandboxes".into(),
+        ("", _) if r.policy.is_empty() => "all sandboxes".into(),
+        ("", _) => format!("policy {}", r.policy),
         (id, "") => format!("sandbox {id} (removed)"),
         (_, name) => format!("sandbox {name}"),
     }
 }
 
-/// The `sbx policy ls` table.
+/// "built-in", or "custom, from balanced".
+pub fn kind_of(builtin: bool, from: &str) -> String {
+    if builtin {
+        "built-in".into()
+    } else if from.is_empty() {
+        "custom".into()
+    } else {
+        format!("custom, from {from}")
+    }
+}
+
+/// The `sbx policy ls` and `sbx policy show NAME` table.
 pub fn table(p: &Policy) -> String {
     let mut out = String::new();
-    if p.preset.is_empty() {
+    if p.name.is_empty() {
         out.push_str(
             "No egress policy: sandboxes have no network. Run `sbx policy init balanced`.\n",
         );
         return out;
     }
-    out.push_str(&format!("Preset: {}\n", p.preset));
+    out.push_str(&format!(
+        "Policy: {} ({}){}\n",
+        p.name,
+        kind_of(p.builtin, &p.from),
+        if p.default == p.name {
+            ", the default"
+        } else {
+            ""
+        }
+    ));
     if p.rules.is_empty() {
         out.push_str("No rules: every destination is denied.\n");
         return out;
@@ -147,14 +212,85 @@ pub fn table(p: &Policy) -> String {
 /// The `sbx policy ls --json` document.
 pub fn json(p: &Policy) -> serde_json::Value {
     serde_json::json!({
-        "preset": if p.preset.is_empty() { serde_json::Value::Null } else { p.preset.clone().into() },
+        "policy": null_if_empty(&p.name),
+        "builtin": p.builtin,
+        "from": null_if_empty(&p.from),
+        "default": null_if_empty(&p.default),
         "rules": p.rules.iter().map(|r| serde_json::json!({
             "id": r.id,
             "decision": decision_name(r.decision),
             "resource": r.resource,
             "origin": r.origin,
+            "policy": null_if_empty(&r.policy),
             "sandbox_id": if r.sandbox_id.is_empty() { serde_json::Value::Null } else { r.sandbox_id.clone().into() },
             "sandbox_name": if r.sandbox_name.is_empty() { serde_json::Value::Null } else { r.sandbox_name.clone().into() },
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The `sbx policy show` table: every policy and what uses it.
+pub fn policies_table(list: &[NamedPolicy]) -> String {
+    let rows: Vec<[String; 5]> = list
+        .iter()
+        .map(|p| {
+            [
+                if p.default {
+                    format!("{} *", p.name)
+                } else {
+                    p.name.clone()
+                },
+                if p.builtin { "built-in" } else { "custom" }.into(),
+                or_dash(&p.from).to_owned(),
+                p.rule_count.to_string(),
+                if p.sandboxes.is_empty() {
+                    "-".into()
+                } else {
+                    p.sandboxes.join(", ")
+                },
+            ]
+        })
+        .collect();
+    let header = ["NAME", "KIND", "FROM", "RULES", "USED BY"];
+    let mut width = header.map(str::len);
+    for row in &rows {
+        for (w, cell) in width.iter_mut().zip(row) {
+            *w = (*w).max(cell.len());
+        }
+    }
+    let line = |cells: [&str; 5]| {
+        let mut s = String::new();
+        for (i, (cell, w)) in cells.iter().zip(width).enumerate() {
+            if i + 1 == cells.len() {
+                s.push_str(cell);
+            } else {
+                s.push_str(&format!("{cell:<w$}  "));
+            }
+        }
+        s.push('\n');
+        s
+    };
+    let mut out = line(header);
+    for row in &rows {
+        out.push_str(&line(row.each_ref().map(String::as_str)));
+    }
+    if list.iter().any(|p| p.default) {
+        out.push_str("* the default: sandboxes made without --policy use it\n");
+    } else {
+        out.push_str("No default: run `sbx policy init balanced`.\n");
+    }
+    out
+}
+
+/// The `sbx policy show --json` document.
+pub fn policies_json(list: &[NamedPolicy]) -> serde_json::Value {
+    serde_json::json!({
+        "policies": list.iter().map(|p| serde_json::json!({
+            "name": p.name,
+            "builtin": p.builtin,
+            "from": null_if_empty(&p.from),
+            "rules": p.rule_count,
+            "sandboxes": p.sandboxes,
+            "default": p.default,
         })).collect::<Vec<_>>(),
     })
 }
@@ -355,6 +491,7 @@ async fn add(
     p: &mut Policies,
     decision: Decision,
     sandbox: Option<String>,
+    policy: Option<String>,
     resources: Vec<String>,
 ) -> Result<()> {
     let added = p
@@ -362,6 +499,7 @@ async fn add(
             decision: decision.into(),
             resources,
             sandbox: sandbox.unwrap_or_default(),
+            policy: policy.unwrap_or_default(),
         })
         .await
         .map_err(status_error)?
@@ -383,37 +521,43 @@ pub async fn run(c: &mut Client, cmd: PolicyCmd) -> Result<i32> {
                 .map_err(status_error)?
                 .into_inner();
             println!(
-                "Egress policy set up from {} ({} rules).",
-                pol.preset,
+                "Default egress policy: {} ({} rules).",
+                pol.name,
                 pol.rules.len()
             );
         }
         PolicyCmd::Reset { force } => {
             if !force
                 && !confirm(
-                    "Delete the egress policy? Sandboxes lose network access until `sbx policy init`.",
+                    "Forget the default policy, every sandbox's policy and their own rules? Sandboxes lose network access until `sbx policy init`.",
                 )?
             {
                 bail!("not reset");
             }
             p.reset(ResetPolicyRequest {}).await.map_err(status_error)?;
-            println!("Egress policy deleted. Run `sbx policy init <preset>` to choose a new one.");
+            println!(
+                "Egress policy reset; custom policies are kept. Run `sbx policy init <preset>` \
+                 or `sbx policy use NAME --default` to choose a default."
+            );
         }
         PolicyCmd::Allow {
             kind: Kind::Network,
             sandbox,
+            policy,
             resources,
-        } => add(p, Decision::Allow, sandbox, resources).await?,
+        } => add(p, Decision::Allow, sandbox, policy, resources).await?,
         PolicyCmd::Deny {
             kind: Kind::Network,
             sandbox,
+            policy,
             resources,
-        } => add(p, Decision::Deny, sandbox, resources).await?,
+        } => add(p, Decision::Deny, sandbox, policy, resources).await?,
         PolicyCmd::Rm {
             kind: Kind::Network,
             resource,
             id,
             sandbox,
+            policy,
         } => {
             let by = match (id, resource) {
                 (Some(id), _) => remove_rules_request::By::Id(id),
@@ -424,6 +568,7 @@ pub async fn run(c: &mut Client, cmd: PolicyCmd) -> Result<i32> {
                 .remove_rules(RemoveRulesRequest {
                     by: Some(by),
                     sandbox: sandbox.unwrap_or_default(),
+                    policy: policy.unwrap_or_default(),
                 })
                 .await
                 .map_err(status_error)?
@@ -439,6 +584,7 @@ pub async fn run(c: &mut Client, cmd: PolicyCmd) -> Result<i32> {
             let pol = p
                 .get(GetPolicyRequest {
                     sandbox: sandbox.unwrap_or_default(),
+                    policy: String::new(),
                 })
                 .await
                 .map_err(status_error)?
@@ -447,6 +593,92 @@ pub async fn run(c: &mut Client, cmd: PolicyCmd) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&json(&pol))?);
             } else {
                 print!("{}", table(&pol));
+            }
+        }
+        PolicyCmd::Create { name, from } => {
+            let made = p
+                .create_policy(CreatePolicyRequest {
+                    name,
+                    from: from.clone(),
+                })
+                .await
+                .map_err(status_error)?
+                .into_inner();
+            println!(
+                "Created {} from {from} ({} rules). Use it with `sbx policy use {} --sandbox NAME`.",
+                made.name, made.rule_count, made.name
+            );
+        }
+        PolicyCmd::Delete { name } => {
+            p.delete_policy(DeletePolicyRequest { name: name.clone() })
+                .await
+                .map_err(status_error)?;
+            println!("Deleted {name}.");
+        }
+        PolicyCmd::Use {
+            name,
+            sandbox,
+            default,
+        } => {
+            let target = match sandbox {
+                Some(s) => use_policy_request::Target::Sandbox(s),
+                None => use_policy_request::Target::Default(default),
+            };
+            let was = p
+                .use_policy(UsePolicyRequest {
+                    name: name.clone(),
+                    target: Some(target.clone()),
+                })
+                .await
+                .map_err(status_error)?
+                .into_inner()
+                .previous;
+            let was = if was.is_empty() {
+                String::new()
+            } else {
+                format!(" (was {was})")
+            };
+            match target {
+                use_policy_request::Target::Sandbox(s) => println!(
+                    "{s} uses {name}{was}. New connections follow it; open ones are not re-checked."
+                ),
+                use_policy_request::Target::Default(_) => {
+                    println!("Default policy: {name}{was}.");
+                }
+            }
+        }
+        PolicyCmd::Show {
+            name: Some(name),
+            json: as_json,
+        } => {
+            let pol = p
+                .get(GetPolicyRequest {
+                    sandbox: String::new(),
+                    policy: name,
+                })
+                .await
+                .map_err(status_error)?
+                .into_inner();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json(&pol))?);
+            } else {
+                print!("{}", table(&pol));
+            }
+        }
+        PolicyCmd::Show {
+            name: None,
+            json: as_json,
+        } => {
+            let list = p
+                .list_policies(ListPoliciesRequest {})
+                .await
+                .map_err(status_error)?
+                .into_inner()
+                .policies;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&policies_json(&list))?);
+            } else {
+                print!("{}", policies_table(&list));
             }
         }
         PolicyCmd::Check {
@@ -530,7 +762,7 @@ pub async fn ensure_initialised(c: &mut Client) -> Result<()> {
         .await
         .map_err(status_error)?
         .into_inner();
-    if !pol.preset.is_empty() {
+    if !pol.name.is_empty() {
         return Ok(());
     }
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
@@ -579,15 +811,20 @@ mod tests {
             sandbox_id: sandbox.0.into(),
             sandbox_name: sandbox.1.into(),
             origin: origin.into(),
+            policy: String::new(),
         }
     }
 
     #[test]
     fn table_shows_scope_and_origin() {
+        let mut mine = rule("r1", Decision::Allow, "github.com", ("", ""), "default");
+        mine.policy = "mine".into();
         let p = Policy {
-            preset: "balanced".into(),
+            name: "mine".into(),
+            from: "balanced".into(),
+            default: "mine".into(),
             rules: vec![
-                rule("r1", Decision::Allow, "github.com", ("", ""), "default"),
+                mine,
                 rule(
                     "r2",
                     Decision::Deny,
@@ -597,14 +834,18 @@ mod tests {
                 ),
                 rule("r3", Decision::Allow, "x.com", ("gone", ""), "added"),
             ],
+            ..Default::default()
         };
         let t = table(&p);
-        assert!(t.starts_with("Preset: balanced\n"), "{t}");
+        assert!(
+            t.starts_with("Policy: mine (custom, from balanced), the default\n"),
+            "{t}"
+        );
         assert!(
             t.contains("r2     deny     **.evil.com:22 added    sandbox app-base"),
             "{t}"
         );
-        assert!(t.contains("all sandboxes"), "{t}");
+        assert!(t.contains("policy mine"), "{t}");
         assert!(t.contains("sandbox gone (removed)"), "{t}");
     }
 
@@ -612,23 +853,67 @@ mod tests {
     fn empty_states_explain_themselves() {
         assert!(table(&Policy::default()).contains("sbx policy init"));
         let none = Policy {
-            preset: "deny-all".into(),
-            rules: vec![],
+            name: "deny-all".into(),
+            builtin: true,
+            ..Default::default()
         };
         assert!(table(&none).contains("every destination is denied"));
+        assert!(table(&none).starts_with("Policy: deny-all (built-in)\n"));
     }
 
     #[test]
     fn json_shape() {
         let p = Policy {
-            preset: "deny-all".into(),
+            name: "deny-all".into(),
+            builtin: true,
             rules: vec![rule("r1", Decision::Allow, "a.com", ("", ""), "added")],
+            ..Default::default()
         };
         let j = json(&p);
-        assert_eq!(j["preset"], "deny-all");
+        assert_eq!(j["policy"], "deny-all");
+        assert_eq!(j["builtin"], true);
+        assert!(j["default"].is_null());
         assert_eq!(j["rules"][0]["decision"], "allow");
         assert!(j["rules"][0]["sandbox_id"].is_null());
-        assert!(json(&Policy::default())["preset"].is_null());
+        assert!(json(&Policy::default())["policy"].is_null());
+    }
+
+    #[test]
+    fn policies_table_marks_the_default_and_users() {
+        let list = [
+            NamedPolicy {
+                name: "balanced".into(),
+                builtin: true,
+                rule_count: 40,
+                default: true,
+                ..Default::default()
+            },
+            NamedPolicy {
+                name: "mine".into(),
+                from: "balanced".into(),
+                rule_count: 41,
+                sandboxes: vec!["web".into(), "api".into()],
+                ..Default::default()
+            },
+        ];
+        let t = policies_table(&list);
+        assert!(
+            t.starts_with("NAME        KIND      FROM      RULES  USED BY\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("balanced *  built-in  -         40     -\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("mine        custom    balanced  41     web, api\n"),
+            "{t}"
+        );
+        assert!(t.contains("* the default"), "{t}");
+        assert!(policies_table(&list[1..]).contains("No default"));
+        let j = policies_json(&list);
+        assert_eq!(j["policies"][1]["sandboxes"][1], "api");
+        assert!(j["policies"][0]["from"].is_null());
     }
 
     fn entry(host: &str, port: u32, allowed: bool, rule: &str, last: i64) -> LogEntry {

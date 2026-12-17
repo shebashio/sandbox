@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use sbx_proto::v1::{
-    Decision, GuestStats, ListSecretsResponse, LogEntry, Policy, PolicyRule, PublishedPort,
-    Sandbox, ServiceInfo, State, StoredSecret,
+    Decision, GuestStats, ListSecretsResponse, LogEntry, NamedPolicy, Policy, PolicyRule,
+    PublishedPort, Sandbox, ServiceInfo, State, StoredSecret,
 };
 
 use crate::inspect::Inspection;
@@ -56,34 +56,56 @@ impl Panel {
     }
 }
 
-/// The rule form's fields, in tab order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleField {
-    Resource,
-    Scope,
-}
-
-/// Adding allow or deny rules on the Policy panel: what they cover, as
-/// `sbx policy allow|deny network` takes it, and for which sandbox (or all).
+/// Adding allow or deny rules to the custom policy opened on the Policy
+/// tab, as `sbx policy allow|deny network --policy NAME` takes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleForm {
     pub allow: bool,
     /// One or more resources, separated by commas or spaces.
     pub resources: String,
-    /// (sandbox id, label); an empty id is every sandbox.
-    pub scopes: Vec<(String, String)>,
-    pub scope: usize,
-    pub field: RuleField,
+    /// The policy they go into, fixed when the form opened.
+    pub policy: String,
 }
 
-impl RuleForm {
-    pub fn scope(&self) -> (&str, &str) {
-        self.scopes
-            .get(self.scope)
-            .map_or(("", GLOBAL_SCOPE), |(id, label)| {
-                (id.as_str(), label.as_str())
-            })
+/// A new custom policy: its name, and the policy it copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyForm {
+    pub name: String,
+    /// Every policy there is to copy, built-ins first.
+    pub froms: Vec<String>,
+    pub from: usize,
+}
+
+impl PolicyForm {
+    pub fn from(&self) -> &str {
+        self.froms.get(self.from).map_or("", String::as_str)
     }
+}
+
+/// Swapping the policy of the sandbox the details view shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyPick {
+    /// What it uses now; empty for none.
+    pub current: String,
+    pub names: Vec<String>,
+    pub at: usize,
+}
+
+impl PolicyPick {
+    pub fn name(&self) -> &str {
+        self.names.get(self.at).map_or("", String::as_str)
+    }
+}
+
+/// Everything the Policy tab shows, as the daemon has it now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PolicySnapshot {
+    /// The default policy's rules and every sandbox's own.
+    pub whole: Policy,
+    /// Every policy, built-ins first.
+    pub list: Vec<NamedPolicy>,
+    /// Each policy's rules, by name.
+    pub rules: BTreeMap<String, Vec<PolicyRule>>,
 }
 
 /// A secret's value while it is typed and sent. Its `Debug` never shows
@@ -245,11 +267,18 @@ pub enum Field {
     Template,
     Workspace,
     Name,
+    Policy,
     Clone,
 }
 
 impl Field {
-    const ORDER: [Field; 4] = [Field::Template, Field::Workspace, Field::Name, Field::Clone];
+    const ORDER: [Field; 5] = [
+        Field::Template,
+        Field::Workspace,
+        Field::Name,
+        Field::Policy,
+        Field::Clone,
+    ];
 
     fn step(self, forward: bool) -> Self {
         let i = Self::ORDER.iter().position(|f| *f == self).unwrap_or(0);
@@ -267,6 +296,11 @@ pub struct CreateForm {
     pub template: usize,
     pub workspace: String,
     pub name: String,
+    /// Policies to choose from; the first, empty, is the default.
+    pub policies: Vec<String>,
+    pub policy: usize,
+    /// The default policy's name, to show the first choice by.
+    pub default_policy: String,
     pub clone: bool,
     pub field: Field,
 }
@@ -277,9 +311,17 @@ impl CreateForm {
             template: 0,
             workspace,
             name: String::new(),
+            policies: vec![String::new()],
+            policy: 0,
+            default_policy: String::new(),
             clone: false,
             field: Field::Template,
         }
+    }
+
+    /// The policy chosen; empty for the default.
+    pub fn policy(&self) -> &str {
+        self.policies.get(self.policy).map_or("", String::as_str)
     }
 
     pub fn template(&self) -> &'static str {
@@ -299,6 +341,10 @@ impl CreateForm {
         if !self.name.trim().is_empty() {
             args.push("--name".into());
             args.push(self.name.clone());
+        }
+        if !self.policy().is_empty() {
+            args.push("--policy".into());
+            args.push(self.policy().to_owned());
         }
         if self.clone {
             args.push("--clone".into());
@@ -325,6 +371,13 @@ pub enum DetailsSub {
     ConfirmUnpublish {
         spec: String,
         ports: Vec<String>,
+    },
+    /// Choosing another policy for the sandbox.
+    PickPolicy(PolicyPick),
+    /// About to swap its policy from `from` to `to`.
+    ConfirmPolicy {
+        from: String,
+        to: String,
     },
 }
 
@@ -363,13 +416,23 @@ pub enum Modal {
         id: String,
         summary: String,
     },
-    /// A global allow or deny rule for one literal destination, shown in
-    /// full before it is saved.
+    /// An allow or deny rule for one literal destination seen on the
+    /// Network tab, shown in full before it is saved: into the custom
+    /// policy the sandbox uses, else as a rule for that sandbox only.
     ConfirmRule {
         allow: bool,
         resource: String,
         seen_from: String,
+        sandbox_id: String,
+        /// The custom policy it goes into; empty for the sandbox's own.
+        policy: String,
     },
+    NewPolicy(PolicyForm),
+    ConfirmDefault {
+        name: String,
+        previous: String,
+    },
+    ConfirmDeletePolicy(String),
 }
 
 /// What the event loop is to do after a key.
@@ -386,8 +449,6 @@ pub enum Action {
     Shell(String),
     /// `sbx run` with these arguments.
     Create(Vec<String>),
-    Allow(String),
-    Deny(String),
     /// Store a secret; `sandbox` empty for every sandbox. `replace` when
     /// one is already stored there.
     SetSecret {
@@ -410,13 +471,26 @@ pub enum Action {
         service: String,
         sandbox: String,
     },
-    /// Add rules from the Policy panel; `sandbox` empty for every sandbox.
+    /// Add rules to a custom policy, or to one sandbox (by id) on top of
+    /// its policy; exactly one is set.
     AddRules {
         decision: Decision,
         resources: Vec<String>,
         sandbox: String,
+        policy: String,
     },
     RemoveRule(String),
+    CreatePolicy {
+        name: String,
+        from: String,
+    },
+    DeletePolicy(String),
+    /// Give the sandbox with this id a policy; an empty id makes it the
+    /// default.
+    UsePolicy {
+        name: String,
+        sandbox: String,
+    },
     /// Publish one port spec on the sandbox with this id.
     PublishPort {
         id: String,
@@ -500,9 +574,12 @@ pub struct App {
     pub services: Vec<ServiceInfo>,
     /// The selected secret, by identity, for the same reason as `log_pick`.
     secret_pick: Option<SecretKey>,
-    /// The egress policy, once fetched; its preset is empty when none has
-    /// been chosen.
-    pub policy: Option<Policy>,
+    /// The egress policies, once fetched.
+    pub policy: Option<PolicySnapshot>,
+    /// The selected policy on the Policy tab's list, by name.
+    policy_pick: Option<String>,
+    /// The policy opened from that list: the tab lists its rules.
+    pub policy_open: Option<String>,
     /// The selected rule, by id.
     rule_pick: Option<String>,
     /// The latest inspection of the sandbox the details view shows, by
@@ -535,6 +612,8 @@ impl App {
             services: Vec::new(),
             secret_pick: None,
             policy: None,
+            policy_pick: None,
+            policy_open: None,
             rule_pick: None,
             details: None,
             started: Instant::now(),
@@ -691,34 +770,123 @@ impl App {
         }
     }
 
-    /// The policy, as the daemon has it now.
-    pub fn set_policy(&mut self, p: Policy) {
+    /// The policies, as the daemon has them now. A policy that went away
+    /// takes its open view with it.
+    pub fn set_policies(&mut self, p: PolicySnapshot) {
+        if let Some(open) = &self.policy_open
+            && !p.list.iter().any(|n| &n.name == open)
+        {
+            self.policy_open = None;
+            self.drilled &= self.panel != Panel::Policy;
+        }
+        if let Some(pick) = &self.policy_pick
+            && !p.list.iter().any(|n| &n.name == pick)
+        {
+            self.policy_pick = None;
+        }
+        self.policy = Some(p);
         if let Some(pick) = &self.rule_pick
-            && !p.rules.iter().any(|r| &r.id == pick)
+            && !self.all_rules().iter().any(|r| &r.id == pick)
         {
             self.rule_pick = None;
         }
-        self.policy = Some(p);
     }
 
-    /// The rules the Policy tab's filter shows.
+    /// Every policy, as listed by the daemon.
+    pub fn policies(&self) -> &[NamedPolicy] {
+        self.policy.as_ref().map_or(&[], |p| p.list.as_slice())
+    }
+
+    /// The default policy, if there is one.
+    pub fn default_policy(&self) -> Option<&NamedPolicy> {
+        self.policies().iter().find(|p| p.default)
+    }
+
+    fn named(&self, name: &str) -> Option<&NamedPolicy> {
+        self.policies().iter().find(|p| p.name == name)
+    }
+
+    /// The policies the Policy tab's filter shows (when none is open).
+    pub fn policy_rows(&self) -> Vec<&NamedPolicy> {
+        self.policies()
+            .iter()
+            .filter(|p| {
+                self.shows(
+                    Panel::Policy,
+                    &[
+                        &p.name,
+                        if p.builtin { "built-in" } else { "custom" },
+                        &p.from,
+                        &p.sandboxes.join(" "),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// Where the selected policy is in the list, if one is selected.
+    pub fn policy_selected(&self) -> Option<usize> {
+        let pick = self.policy_pick.as_ref()?;
+        self.policy_rows().iter().position(|p| &p.name == pick)
+    }
+
+    /// The selected policy, if the filter shows it.
+    pub fn picked_policy(&self) -> Option<&NamedPolicy> {
+        self.policy_selected()
+            .and_then(|i| self.policy_rows().get(i).copied())
+    }
+
+    /// The policy opened on the Policy tab.
+    pub fn opened_policy(&self) -> Option<&NamedPolicy> {
+        self.named(self.policy_open.as_deref()?)
+    }
+
+    /// The open policy's rules, then the own rules of each sandbox that
+    /// uses it: everything in force for those sandboxes.
+    fn all_rules(&self) -> Vec<&PolicyRule> {
+        let (Some(p), Some(open)) = (&self.policy, &self.policy_open) else {
+            return Vec::new();
+        };
+        let users: Vec<&str> = self
+            .sandboxes
+            .iter()
+            .filter(|s| &s.policy == open)
+            .map(|s| s.id.as_str())
+            .collect();
+        p.rules
+            .get(open)
+            .into_iter()
+            .flatten()
+            .chain(
+                p.whole
+                    .rules
+                    .iter()
+                    .filter(|r| users.contains(&r.sandbox_id.as_str())),
+            )
+            .collect()
+    }
+
+    /// The rules the Policy tab's filter shows, for the open policy.
     pub fn rules(&self) -> Vec<&PolicyRule> {
-        self.policy.as_ref().map_or_else(Vec::new, |p| {
-            p.rules
-                .iter()
-                .filter(|r| {
-                    let decision = if r.decision == i32::from(Decision::Deny) {
-                        "deny"
-                    } else {
-                        "allow"
-                    };
-                    self.shows(
-                        Panel::Policy,
-                        &[&r.id, decision, &r.resource, &r.origin, &rule_scope(r)],
-                    )
-                })
-                .collect()
-        })
+        self.all_rules()
+            .into_iter()
+            .filter(|r| {
+                let decision = if r.decision == i32::from(Decision::Deny) {
+                    "deny"
+                } else {
+                    "allow"
+                };
+                self.shows(
+                    Panel::Policy,
+                    &[&r.id, decision, &r.resource, &r.origin, &rule_scope(r)],
+                )
+            })
+            .collect()
+    }
+
+    /// How many rules the open policy has, filter or not.
+    pub fn rule_total(&self) -> usize {
+        self.all_rules().len()
     }
 
     /// The selected rule, if the filter shows it.
@@ -731,23 +899,6 @@ impl App {
     pub fn rule_selected(&self) -> Option<usize> {
         let pick = self.rule_pick.as_ref()?;
         self.rules().iter().position(|r| &r.id == pick)
-    }
-
-    /// The scopes a form offers: every sandbox, then every sandbox at once
-    /// last. A new entry starts at the sandbox selected on the Sandboxes
-    /// panel, the narrowest choice.
-    fn scope_choices(&self) -> (Vec<(String, String)>, usize) {
-        let mut scopes: Vec<(String, String)> = self
-            .sandboxes
-            .iter()
-            .map(|s| (s.id.clone(), s.name.clone()))
-            .collect();
-        scopes.push((String::new(), GLOBAL_SCOPE.into()));
-        let at = self
-            .selected()
-            .and_then(|sel| scopes.iter().position(|(id, _)| *id == sel.id))
-            .unwrap_or(scopes.len() - 1);
-        (scopes, at)
     }
 
     /// Where the selected secret is in the list, if one is selected.
@@ -869,7 +1020,7 @@ impl App {
     /// while its details are open. Its secrets are the ones listed here.
     pub fn set_details(&mut self, id: String, r: Result<(Sandbox, Policy), String>) {
         if self.details_id() == Some(id.as_str()) {
-            let r = r.map(|(s, p)| Inspection::new(s, p.preset, p.rules, self.secrets.clone()));
+            let r = r.map(|(s, p)| Inspection::new(s, p, self.secrets.clone()));
             self.details = Some((id, r));
         }
         let ports: Vec<PortKey> = self.details_ports().iter().map(port_key).collect();
@@ -1064,15 +1215,51 @@ impl App {
             Modal::Create(form) => return self.on_form_key(form, k, ctrl_c),
             Modal::Secret(form) => return self.on_secret_form_key(form, k, ctrl_c, now),
             Modal::ConfirmRule {
-                allow, resource, ..
+                allow,
+                resource,
+                seen_from,
+                sandbox_id,
+                policy,
             } => {
                 if matches!(k.code, KeyCode::Char('y' | 'Y')) {
-                    self.notify(format!("Saving a global rule for {resource}…"), now);
-                    return if allow {
-                        Action::Allow(resource)
+                    let into = if policy.is_empty() {
+                        seen_from
                     } else {
-                        Action::Deny(resource)
+                        policy.clone()
                     };
+                    self.notify(format!("Saving a rule for {resource} in {into}…"), now);
+                    return Action::AddRules {
+                        decision: if allow {
+                            Decision::Allow
+                        } else {
+                            Decision::Deny
+                        },
+                        resources: vec![resource],
+                        sandbox: if policy.is_empty() {
+                            sandbox_id
+                        } else {
+                            String::new()
+                        },
+                        policy,
+                    };
+                }
+                return Action::None;
+            }
+            Modal::NewPolicy(form) => return self.on_policy_form_key(form, k, ctrl_c, now),
+            Modal::ConfirmDefault { name, .. } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Making {name} the default…"), now);
+                    return Action::UsePolicy {
+                        name,
+                        sandbox: String::new(),
+                    };
+                }
+                return Action::None;
+            }
+            Modal::ConfirmDeletePolicy(name) => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Deleting {name}…"), now);
+                    return Action::DeletePolicy(name);
                 }
                 return Action::None;
             }
@@ -1113,13 +1300,19 @@ impl App {
                 self.refilter();
                 Action::None
             }
-            // Esc backs out one level: the open row, then the filter.
+            // Esc backs out one level: the open row, then the filter, then
+            // the open policy.
             KeyCode::Esc => {
                 if self.drilled {
                     self.drilled = false;
-                } else {
+                } else if !self.filter().is_empty() {
                     self.filters[self.panel.index()].clear();
                     self.refilter();
+                } else if self.panel == Panel::Policy
+                    && let Some(open) = self.policy_open.take()
+                {
+                    self.policy_pick = Some(open);
+                    self.rule_pick = None;
                 }
                 Action::None
             }
@@ -1136,6 +1329,16 @@ impl App {
             | KeyCode::Char('j' | 'k')
                 if self.drilled =>
             {
+                Action::None
+            }
+            KeyCode::Enter
+                if !self.drilled && self.panel == Panel::Policy && self.policy_open.is_none() =>
+            {
+                if let Some(p) = self.picked_policy() {
+                    self.policy_open = Some(p.name.clone());
+                    self.filters[self.panel.index()].clear();
+                    self.rule_pick = None;
+                }
                 Action::None
             }
             KeyCode::Enter if !self.drilled && self.panel != Panel::Sandboxes => {
@@ -1158,7 +1361,14 @@ impl App {
         }
         match code {
             KeyCode::Char('c') => {
-                self.modal = Modal::Create(CreateForm::new(self.cwd.clone()));
+                let mut form = CreateForm::new(self.cwd.clone());
+                form.policies
+                    .extend(self.policies().iter().map(|p| p.name.clone()));
+                form.default_policy = self
+                    .default_policy()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                self.modal = Modal::Create(form);
             }
             KeyCode::Enter => {
                 if let Some(s) = self.selected() {
@@ -1208,7 +1418,8 @@ impl App {
         match self.panel {
             Panel::Sandboxes => self.selected().is_some(),
             Panel::Network => self.log_selected().is_some(),
-            Panel::Policy => self.rule_selected().is_some(),
+            Panel::Policy if self.policy_open.is_some() => self.rule_selected().is_some(),
+            Panel::Policy => self.policy_selected().is_some(),
             Panel::Secrets => self.secret_selected().is_some(),
         }
     }
@@ -1261,6 +1472,40 @@ impl App {
                     };
                 }
             }
+            DetailsSub::PickPolicy(mut pick) => {
+                let n = pick.names.len().max(1);
+                match k.code {
+                    _ if ctrl_c => {}
+                    KeyCode::Esc => {}
+                    KeyCode::Enter if pick.name() == pick.current => {
+                        self.notify(format!("{} already uses {}", v.name, pick.current), now);
+                    }
+                    KeyCode::Enter => {
+                        v.sub = DetailsSub::ConfirmPolicy {
+                            from: pick.current.clone(),
+                            to: pick.name().to_owned(),
+                        };
+                    }
+                    KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => {
+                        pick.at = (pick.at + n - 1) % n;
+                        v.sub = DetailsSub::PickPolicy(pick);
+                    }
+                    KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => {
+                        pick.at = (pick.at + 1) % n;
+                        v.sub = DetailsSub::PickPolicy(pick);
+                    }
+                    _ => v.sub = DetailsSub::PickPolicy(pick),
+                }
+            }
+            DetailsSub::ConfirmPolicy { to, .. } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Giving {} the {to} policy…", v.name), now);
+                    action = Action::UsePolicy {
+                        name: to,
+                        sandbox: v.id.clone(),
+                    };
+                }
+            }
             DetailsSub::None => match k.code {
                 _ if ctrl_c => {
                     self.modal = Modal::ConfirmQuit;
@@ -1291,6 +1536,22 @@ impl App {
                     return Action::None;
                 }
                 KeyCode::Char('p') => v.sub = DetailsSub::Publish(String::new()),
+                KeyCode::Char('P') => {
+                    let names: Vec<String> =
+                        self.policies().iter().map(|p| p.name.clone()).collect();
+                    if names.is_empty() {
+                        self.notify("Reading the policies…", now);
+                    } else {
+                        let current = self
+                            .sandboxes
+                            .iter()
+                            .find(|s| s.id == v.id)
+                            .map(|s| s.policy.clone())
+                            .unwrap_or_default();
+                        let at = names.iter().position(|n| *n == current).unwrap_or(0);
+                        v.sub = DetailsSub::PickPolicy(PolicyPick { current, names, at });
+                    }
+                }
                 KeyCode::PageDown => {
                     let most = self
                         .details_lines(&v.id)
@@ -1363,12 +1624,28 @@ impl App {
         };
         // What is shown in the confirm is exactly what gets saved: the
         // target is fixed now, not looked up again when the user says yes.
+        let Some(sandbox) = self.sandboxes.iter().find(|s| s.id == e.sandbox_id) else {
+            self.fail(
+                format!("{} is gone; no rule made", log_sandbox_label(e)),
+                now,
+            );
+            return Action::None;
+        };
+        // Into its policy when that is custom; a built-in is read-only, so
+        // the rule is the sandbox's own.
+        let policy = self
+            .named(&sandbox.policy)
+            .filter(|p| !p.builtin)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
         match rule_target(e) {
             Some(resource) => {
                 self.modal = Modal::ConfirmRule {
                     allow: c == 'a',
                     resource,
-                    seen_from: e.sandbox_name.clone(),
+                    seen_from: sandbox.name.clone(),
+                    sandbox_id: sandbox.id.clone(),
+                    policy,
                 };
             }
             None => self.fail(
@@ -1383,36 +1660,117 @@ impl App {
     }
 
     fn on_policy_key(&mut self, code: KeyCode, now: Instant) -> Action {
+        if self.policy_open.is_some() {
+            return self.on_rules_key(code, now);
+        }
+        let rows = self.policy_rows();
+        if let Some(i) = step(code, self.policy_selected(), rows.len()) {
+            self.policy_pick = rows.get(i).map(|p| p.name.clone());
+            return Action::None;
+        }
+        let picked = self.picked_policy().cloned();
+        match (code, picked) {
+            (KeyCode::Char('n'), p) => {
+                if self.policy.is_none() {
+                    self.fail("Reading the policies…", now);
+                    return Action::None;
+                }
+                let froms: Vec<String> = self.policies().iter().map(|p| p.name.clone()).collect();
+                // Copy what is selected, else the default, else the first.
+                let from = p
+                    .map(|p| p.name)
+                    .or_else(|| self.default_policy().map(|d| d.name.clone()))
+                    .and_then(|n| froms.iter().position(|f| *f == n))
+                    .unwrap_or(0);
+                self.modal = Modal::NewPolicy(PolicyForm {
+                    name: String::new(),
+                    froms,
+                    from,
+                });
+            }
+            (KeyCode::Char('d'), Some(p)) if p.default => {
+                self.notify(format!("{} is already the default", p.name), now);
+            }
+            (KeyCode::Char('d'), Some(p)) => {
+                self.modal = Modal::ConfirmDefault {
+                    name: p.name,
+                    previous: self
+                        .default_policy()
+                        .map(|d| d.name.clone())
+                        .unwrap_or_default(),
+                };
+            }
+            (KeyCode::Char('r'), Some(p)) => {
+                if p.builtin {
+                    self.fail(format!("{} is built-in; it cannot be deleted", p.name), now);
+                } else if p.default {
+                    self.fail(
+                        format!(
+                            "{} is the default; make another the default first (d)",
+                            p.name
+                        ),
+                        now,
+                    );
+                } else if !p.sandboxes.is_empty() {
+                    self.fail(
+                        format!(
+                            "{} is used by {}; give them another policy first (P in their details)",
+                            p.name,
+                            p.sandboxes.join(", ")
+                        ),
+                        now,
+                    );
+                } else {
+                    self.modal = Modal::ConfirmDeletePolicy(p.name);
+                }
+            }
+            (KeyCode::Char('d' | 'r'), None) => self.notify("Select a policy first (↑↓)", now),
+            (KeyCode::Char('a' | 'b'), _) => {
+                self.notify("Open a policy first (enter)", now);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// Keys on the open policy's rules, or on one rule opened from them.
+    fn on_rules_key(&mut self, code: KeyCode, now: Instant) -> Action {
         if let Some(i) = step(code, self.rule_selected(), self.rules().len()) {
             self.rule_pick = self.rules().get(i).map(|r| r.id.clone());
             return Action::None;
         }
+        let Some(open) = self.opened_policy().cloned() else {
+            return Action::None;
+        };
+        let read_only = || {
+            format!(
+                "{} is built-in and read-only; esc, then n to copy it",
+                open.name
+            )
+        };
         match code {
             KeyCode::Char(c @ ('a' | 'b')) => {
-                if self.policy.as_ref().is_none_or(|p| p.preset.is_empty()) {
-                    self.fail(
-                        "No egress policy yet; start one with `sbx policy init balanced`",
-                        now,
-                    );
-                    return Action::None;
+                if open.builtin {
+                    self.fail(read_only(), now);
+                } else {
+                    self.modal = Modal::Rule(RuleForm {
+                        allow: c == 'a',
+                        resources: String::new(),
+                        policy: open.name,
+                    });
                 }
-                let (scopes, scope) = self.scope_choices();
-                self.modal = Modal::Rule(RuleForm {
-                    allow: c == 'a',
-                    resources: String::new(),
-                    scopes,
-                    scope,
-                    field: RuleField::Resource,
-                });
             }
-            KeyCode::Char('r') => {
-                if let Some(r) = self.picked_rule() {
+            KeyCode::Char('r') => match self.picked_rule() {
+                // A sandbox's own rule can go even under a built-in.
+                Some(r) if open.builtin && r.sandbox_id.is_empty() => self.fail(read_only(), now),
+                Some(r) => {
                     self.modal = Modal::ConfirmRemoveRule {
                         id: r.id.clone(),
                         summary: rule_summary(r),
                     };
                 }
-            }
+                None => self.notify("Select a rule first (↑↓)", now),
+            },
             _ => {}
         }
         Action::None
@@ -1429,17 +1787,13 @@ impl App {
             return Action::None;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        match (k.code, f.field) {
-            (KeyCode::Enter, _) => {
+        match k.code {
+            KeyCode::Enter => {
                 let resources = split_list(&f.resources);
-                if resources.is_empty() {
-                    f.field = RuleField::Resource;
-                } else {
-                    let (sandbox, label) = f.scope();
-                    let (sandbox, label) = (sandbox.to_owned(), label.to_owned());
+                if !resources.is_empty() {
                     let kind = if f.allow { "allow" } else { "deny" };
                     self.notify(
-                        format!("Saving {kind} {} for {label}…", resources.join(", ")),
+                        format!("Saving {kind} {} in {}…", resources.join(", "), f.policy),
                         now,
                     );
                     return Action::AddRules {
@@ -1449,34 +1803,61 @@ impl App {
                             Decision::Deny
                         },
                         resources,
-                        sandbox,
+                        sandbox: String::new(),
+                        policy: f.policy,
                     };
                 }
             }
-            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up, _) => {
-                f.field = match f.field {
-                    RuleField::Resource => RuleField::Scope,
-                    RuleField::Scope => RuleField::Resource,
-                };
-            }
-            (KeyCode::Left | KeyCode::Right, RuleField::Scope) => {
-                let n = f.scopes.len().max(1);
-                f.scope = if k.code == KeyCode::Right {
-                    (f.scope + 1) % n
-                } else {
-                    (f.scope + n - 1) % n
-                };
-            }
-            (KeyCode::Backspace, RuleField::Resource) => {
+            KeyCode::Backspace => {
                 f.resources.pop();
             }
-            (KeyCode::Char('u'), RuleField::Resource) if ctrl => f.resources.clear(),
-            (KeyCode::Char(c), RuleField::Resource) if !ctrl && !c.is_control() => {
-                f.resources.push(c);
-            }
+            KeyCode::Char('u') if ctrl => f.resources.clear(),
+            KeyCode::Char(c) if !ctrl && !c.is_control() => f.resources.push(c),
             _ => {}
         }
         self.modal = Modal::Rule(f);
+        Action::None
+    }
+
+    fn on_policy_form_key(
+        &mut self,
+        mut f: PolicyForm,
+        k: KeyEvent,
+        ctrl_c: bool,
+        now: Instant,
+    ) -> Action {
+        if ctrl_c || k.code == KeyCode::Esc {
+            return Action::None;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let n = f.froms.len().max(1);
+        match k.code {
+            KeyCode::Enter => {
+                let name = f.name.trim().to_owned();
+                match sbx_policy::validate_name(&name) {
+                    Ok(()) if !f.from().is_empty() => {
+                        self.notify(format!("Creating {name} from {}…", f.from()), now);
+                        // Selected on the list once the daemon has it.
+                        self.policy_pick = Some(name.clone());
+                        return Action::CreatePolicy {
+                            name,
+                            from: f.from().to_owned(),
+                        };
+                    }
+                    Ok(()) => self.fail("Nothing to copy from", now),
+                    Err(e) => self.fail(format!("{e}"), now),
+                }
+            }
+            KeyCode::Left => f.from = (f.from + n - 1) % n,
+            KeyCode::Right | KeyCode::Tab => f.from = (f.from + 1) % n,
+            KeyCode::Backspace => {
+                f.name.pop();
+            }
+            KeyCode::Char('u') if ctrl => f.name.clear(),
+            KeyCode::Char(c) if !ctrl && !c.is_control() => f.name.push(c),
+            _ => {}
+        }
+        self.modal = Modal::NewPolicy(f);
         Action::None
     }
 
@@ -1624,6 +2005,13 @@ impl App {
             (KeyCode::Right | KeyCode::Char(' '), Field::Template) => {
                 f.template = (f.template + 1) % TEMPLATES.len();
             }
+            (KeyCode::Left, Field::Policy) => {
+                let n = f.policies.len().max(1);
+                f.policy = (f.policy + n - 1) % n;
+            }
+            (KeyCode::Right | KeyCode::Char(' '), Field::Policy) => {
+                f.policy = (f.policy + 1) % f.policies.len().max(1);
+            }
             (KeyCode::Left | KeyCode::Right | KeyCode::Char(' '), Field::Clone) => {
                 f.clone = !f.clone;
             }
@@ -1652,10 +2040,14 @@ pub fn rule_summary(r: &PolicyRule) -> String {
     format!("{}: {kind} {} for {}", r.id, r.resource, rule_scope(r))
 }
 
-/// [`GLOBAL_SCOPE`], or the sandbox a rule is limited to.
+/// The policy a rule belongs to, or the sandbox it is limited to.
 pub fn rule_scope(r: &PolicyRule) -> String {
     if r.sandbox_id.is_empty() {
-        GLOBAL_SCOPE.into()
+        if r.policy.is_empty() {
+            GLOBAL_SCOPE.into()
+        } else {
+            format!("policy {}", r.policy)
+        }
     } else if r.sandbox_name.is_empty() {
         r.sandbox_id.clone()
     } else {
@@ -1742,6 +2134,15 @@ fn step(code: KeyCode, at: Option<usize>, n: usize) -> Option<usize> {
 /// `None` for anything that is not a plain host name or IP address. These
 /// strings come from the guest, and a rule resource can be a pattern
 /// (`*.x`, `**`, a CIDR) or a list, so nothing else may pass.
+/// The sandbox a log row came from, by name when it is known.
+fn log_sandbox_label(e: &LogEntry) -> &str {
+    if e.sandbox_name.is_empty() {
+        &e.sandbox_id
+    } else {
+        &e.sandbox_name
+    }
+}
+
 pub fn rule_target(e: &LogEntry) -> Option<String> {
     use sbx_policy::Destination;
     use std::net::IpAddr;
@@ -1917,7 +2318,13 @@ mod tests {
     fn create_form_builds_run_arguments() {
         let now = Instant::now();
         let mut a = app_with(vec![]);
+        a.set_policies(snapshot());
         a.on_key(key(KeyCode::Char('c')), now);
+        let Modal::Create(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert_eq!(f.default_policy, "balanced");
+        assert_eq!(f.policy(), "", "the default unless one is chosen");
         a.on_key(key(KeyCode::Right), now); // codex
         a.on_key(key(KeyCode::Tab), now); // workspace
         for _ in 0.."/work".len() {
@@ -1935,14 +2342,18 @@ mod tests {
         for c in "web".chars() {
             a.on_key(key(KeyCode::Char(c)), now);
         }
+        a.on_key(key(KeyCode::Tab), now); // policy
+        a.on_key(key(KeyCode::Left), now); // mine, the last
         a.on_key(key(KeyCode::Tab), now); // clone
         a.on_key(key(KeyCode::Char(' ')), now);
         assert_eq!(
             a.on_key(key(KeyCode::Enter), now),
             Action::Create(
-                ["run", "codex", "/src/app", "--name", "web", "--clone"]
-                    .map(String::from)
-                    .to_vec()
+                [
+                    "run", "codex", "/src/app", "--name", "web", "--policy", "mine", "--clone",
+                ]
+                .map(String::from)
+                .to_vec()
             )
         );
         assert_eq!(a.modal, Modal::None);
@@ -1985,10 +2396,35 @@ mod tests {
         }
     }
 
+    /// web (id 1) uses the built-in balanced; api (id 2) the custom mine.
     fn network_app() -> App {
-        let mut a = app_with(vec![]);
+        let mut a = app_with(vec![
+            Sandbox {
+                policy: "balanced".into(),
+                ..sb("1", "web", State::Running)
+            },
+            Sandbox {
+                policy: "mine".into(),
+                ..sb("2", "api", State::Running)
+            },
+        ]);
+        a.set_policies(snapshot());
         a.panel = Panel::Network;
         a
+    }
+
+    /// A rule of web's own for `host`, as the Network tab saves it.
+    fn own_rule(allow: bool, host: &str) -> Action {
+        Action::AddRules {
+            decision: if allow {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            },
+            resources: vec![host.into()],
+            sandbox: "1".into(),
+            policy: String::new(),
+        }
     }
 
     /// Presses `key`, then `y` on the confirm; returns the action and the
@@ -2019,13 +2455,41 @@ mod tests {
         assert!(
             matches!(shown, Modal::ConfirmRule { allow: false, ref resource, .. } if resource == "evil.test")
         );
-        assert_eq!(action, Action::Deny("evil.test".into()));
+        assert_eq!(action, own_rule(false, "evil.test"));
         a.on_key(key(KeyCode::Down), now);
         let (_, action) = confirm_rule(&mut a, 'a', now);
-        assert_eq!(action, Action::Allow("api.example.com".into()));
+        assert_eq!(action, own_rule(true, "api.example.com"));
         // No to the confirm saves nothing.
         a.on_key(key(KeyCode::Char('a')), now);
         assert_eq!(a.on_key(key(KeyCode::Char('n')), now), Action::None);
+    }
+
+    #[test]
+    fn a_host_seen_from_a_custom_policy_goes_into_that_policy() {
+        let now = Instant::now();
+        let mut a = network_app();
+        a.merge_log(LogEntry {
+            sandbox_id: "2".into(),
+            sandbox_name: "api".into(),
+            ..entry("evil.test", "", 1)
+        });
+        a.on_key(key(KeyCode::Down), now);
+        let (shown, action) = confirm_rule(&mut a, 'b', now);
+        assert!(matches!(shown, Modal::ConfirmRule { ref policy, .. } if policy == "mine"));
+        assert_eq!(
+            action,
+            Action::AddRules {
+                decision: Decision::Deny,
+                resources: vec!["evil.test".into()],
+                sandbox: String::new(),
+                policy: "mine".into(),
+            }
+        );
+        // A sandbox that is gone gets no rule.
+        a.set_sandboxes(vec![]);
+        a.on_key(key(KeyCode::Char('a')), now);
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.toast(now).unwrap().error);
     }
 
     #[test]
@@ -2098,7 +2562,7 @@ mod tests {
         a.merge_log(entry("two.test", "", 2));
         assert_eq!(a.log_selected(), Some(1));
         let (_, action) = confirm_rule(&mut a, 'a', now);
-        assert_eq!(action, Action::Allow("one.test".into()));
+        assert_eq!(action, own_rule(true, "one.test"));
 
         // The confirm keeps the target it showed, even if the row's TLS
         // name changes before the yes.
@@ -2106,7 +2570,7 @@ mod tests {
         a.merge_log(entry("one.test", "other.test", 3));
         assert_eq!(
             a.on_key(key(KeyCode::Char('y')), now),
-            Action::Allow("one.test".into())
+            own_rule(true, "one.test")
         );
 
         // A row that disappears takes the selection with it.
@@ -2212,67 +2676,195 @@ mod tests {
                 "web".into()
             },
             origin: "added".into(),
+            policy: String::new(),
+        }
+    }
+
+    fn in_policy(mut r: PolicyRule, policy: &str) -> PolicyRule {
+        r.policy = policy.into();
+        r
+    }
+
+    fn named(name: &str, builtin: bool, users: &[&str], default: bool) -> NamedPolicy {
+        NamedPolicy {
+            name: name.into(),
+            builtin,
+            from: if builtin { "" } else { "balanced" }.into(),
+            rule_count: 1,
+            sandboxes: users.iter().map(|u| (*u).to_owned()).collect(),
+            default,
+        }
+    }
+
+    /// The built-ins, balanced the default; mine, a copy, used by api.
+    fn snapshot() -> PolicySnapshot {
+        PolicySnapshot {
+            whole: Policy {
+                name: "balanced".into(),
+                builtin: true,
+                default: "balanced".into(),
+                rules: vec![
+                    in_policy(
+                        rule("balanced:1", Decision::Allow, "api.anthropic.com", ""),
+                        "balanced",
+                    ),
+                    rule("r2", Decision::Deny, "evil.test", "1"),
+                ],
+                ..Default::default()
+            },
+            list: vec![
+                named("allow-all", true, &[], false),
+                named("balanced", true, &["web"], true),
+                named("deny-all", true, &[], false),
+                named("mine", false, &["api"], false),
+            ],
+            rules: [
+                (
+                    "allow-all",
+                    vec![in_policy(
+                        rule("allow-all:1", Decision::Allow, "**", ""),
+                        "allow-all",
+                    )],
+                ),
+                (
+                    "balanced",
+                    vec![in_policy(
+                        rule("balanced:1", Decision::Allow, "api.anthropic.com", ""),
+                        "balanced",
+                    )],
+                ),
+                ("deny-all", vec![]),
+                (
+                    "mine",
+                    vec![in_policy(
+                        rule("r1", Decision::Allow, "github.com", ""),
+                        "mine",
+                    )],
+                ),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
         }
     }
 
     fn policy_app() -> App {
         let mut a = app_with(vec![
-            sb("1", "web", State::Running),
-            sb("2", "api", State::Stopped),
+            Sandbox {
+                policy: "balanced".into(),
+                ..sb("1", "web", State::Running)
+            },
+            Sandbox {
+                policy: "mine".into(),
+                ..sb("2", "api", State::Stopped)
+            },
         ]);
-        a.set_policy(Policy {
-            preset: "balanced".into(),
-            rules: vec![
-                rule("r1", Decision::Allow, "api.anthropic.com", ""),
-                rule("r2", Decision::Deny, "evil.test", "1"),
-            ],
-        });
+        a.set_policies(snapshot());
         a.panel = Panel::Policy;
         a
     }
 
+    /// Selects the policy called `name` on the list and opens it.
+    fn open_policy(a: &mut App, name: &str, now: Instant) {
+        while a.picked_policy().is_none_or(|p| p.name != name) {
+            a.on_key(key(KeyCode::Down), now);
+        }
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.policy_open.as_deref(), Some(name));
+    }
+
     #[test]
-    fn a_and_b_on_the_policy_panel_add_rules_for_typed_hosts() {
+    fn the_policy_tab_drills_from_policies_to_rules_to_one_rule_and_back() {
         let now = Instant::now();
         let mut a = policy_app();
+        let names: Vec<&str> = a.policy_rows().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["allow-all", "balanced", "deny-all", "mine"]);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.policy_open, None, "nothing selected, nothing to open");
+        open_policy(&mut a, "balanced", now);
+        // Its rules, then web's own: web uses balanced.
+        let ids: Vec<&str> = a.rules().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["balanced:1", "r2"]);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        assert_eq!(a.picked_rule().unwrap().id, "balanced:1");
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(!a.drilled);
+        assert_eq!(a.policy_open.as_deref(), Some("balanced"));
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.policy_open, None);
+        assert_eq!(
+            a.picked_policy().map(|p| p.name.as_str()),
+            Some("balanced"),
+            "back on the policy it came from"
+        );
+    }
+
+    #[test]
+    fn the_filter_works_on_policies_and_on_rules() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        a.on_key(key(KeyCode::Char('/')), now);
+        type_str(&mut a, "custom", now);
+        a.on_key(key(KeyCode::Enter), now);
+        let names: Vec<&str> = a.policy_rows().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["mine"]);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.policy_open.as_deref(), Some("mine"));
+        assert_eq!(a.filter(), "", "opening a policy starts unfiltered");
+        a.on_key(key(KeyCode::Char('/')), now);
+        type_str(&mut a, "nothing-matches", now);
+        assert!(a.rules().is_empty());
+        assert_eq!(a.rule_total(), 1);
+        // esc clears the filter first, then leaves the policy.
+        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.policy_open.as_deref(), Some("mine"));
+        assert_eq!(a.rules().len(), 1);
+    }
+
+    #[test]
+    fn a_and_b_add_typed_hosts_to_the_open_custom_policy() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        a.on_key(key(KeyCode::Char('a')), now);
+        assert_eq!(a.modal, Modal::None, "no policy open");
+        open_policy(&mut a, "mine", now);
         a.on_key(key(KeyCode::Char('a')), now);
         let Modal::Rule(f) = &a.modal else {
             panic!("{:?}", a.modal)
         };
         assert!(f.allow);
-        // "api" sorts first, so it is the selected sandbox.
-        assert_eq!(f.scope(), ("2", "api"));
+        assert_eq!(f.policy, "mine");
         assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None, "no hosts");
         type_str(&mut a, "digin.shebash.dev, *.example.orgX", now);
         a.on_key(key(KeyCode::Backspace), now);
-        a.on_key(key(KeyCode::Tab), now);
-        a.on_key(key(KeyCode::Right), now); // web
-        a.on_key(key(KeyCode::Right), now); // global
-        // Letters on the scope field go nowhere.
-        type_str(&mut a, "zz", now);
         assert_eq!(
             a.on_key(key(KeyCode::Enter), now),
             Action::AddRules {
                 decision: Decision::Allow,
                 resources: vec!["digin.shebash.dev".into(), "*.example.org".into()],
                 sandbox: String::new(),
+                policy: "mine".into(),
             }
         );
-        a.on_key(key(KeyCode::Char('b')), now);
-        type_str(&mut a, "bad.test", now);
-        assert!(matches!(
-            a.on_key(key(KeyCode::Enter), now),
-            Action::AddRules { decision: Decision::Deny, ref sandbox, .. } if sandbox == "2"
-        ));
     }
 
     #[test]
-    fn r_on_the_policy_panel_removes_the_selected_rule_after_a_yes() {
+    fn built_in_policies_refuse_edits_but_their_users_own_rules_can_go() {
         let now = Instant::now();
         let mut a = policy_app();
-        a.on_key(key(KeyCode::Char('r')), now);
-        assert_eq!(a.modal, Modal::None, "nothing selected yet");
+        open_policy(&mut a, "balanced", now);
+        for k in ['a', 'b'] {
+            a.on_key(key(KeyCode::Char(k)), now);
+            assert_eq!(a.modal, Modal::None);
+            assert!(a.toast(now).unwrap().text.contains("read-only"));
+        }
         a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(a.modal, Modal::None, "a built-in's rule stays");
         a.on_key(key(KeyCode::Down), now);
         a.on_key(key(KeyCode::Char('r')), now);
         assert_eq!(
@@ -2289,25 +2881,95 @@ mod tests {
             Action::RemoveRule("r2".into())
         );
         // A rule that goes away drops the selection.
-        a.set_policy(Policy {
-            preset: "balanced".into(),
-            rules: vec![rule("r1", Decision::Allow, "api.anthropic.com", "")],
-        });
+        let mut snap = snapshot();
+        snap.whole.rules.retain(|r| r.id != "r2");
+        a.set_policies(snap);
         assert_eq!(a.rule_selected(), None);
     }
 
     #[test]
-    fn rules_cannot_be_added_before_there_is_a_policy() {
+    fn n_copies_the_selected_policy_by_name() {
         let now = Instant::now();
         let mut a = policy_app();
-        a.set_policy(Policy::default());
-        a.on_key(key(KeyCode::Char('a')), now);
-        assert_eq!(a.modal, Modal::None);
-        assert!(
-            a.toast
-                .as_ref()
-                .is_some_and(|t| t.error && t.text.contains("policy init"))
+        open_policy(&mut a, "balanced", now);
+        a.on_key(key(KeyCode::Esc), now);
+        a.on_key(key(KeyCode::Char('n')), now);
+        let Modal::NewPolicy(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert_eq!(f.from(), "balanced");
+        // A bad name is refused here, before the daemon.
+        type_str(&mut a, "Bad Name", now);
+        assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None);
+        assert!(matches!(a.modal, Modal::NewPolicy(_)));
+        a.on_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            now,
         );
+        type_str(&mut a, "work", now);
+        a.on_key(key(KeyCode::Right), now); // deny-all
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::CreatePolicy {
+                name: "work".into(),
+                from: "deny-all".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn d_makes_the_default_and_r_deletes_only_unused_custom_policies() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        open_policy(&mut a, "deny-all", now);
+        a.on_key(key(KeyCode::Esc), now);
+        a.on_key(key(KeyCode::Char('d')), now);
+        assert_eq!(
+            a.modal,
+            Modal::ConfirmDefault {
+                name: "deny-all".into(),
+                previous: "balanced".into(),
+            }
+        );
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::UsePolicy {
+                name: "deny-all".into(),
+                sandbox: String::new(),
+            }
+        );
+        // Built-in, default, in use: each refused with why.
+        for (name, why) in [("deny-all", "built-in"), ("mine", "used by api")] {
+            open_policy(&mut a, name, now);
+            a.on_key(key(KeyCode::Esc), now);
+            a.on_key(key(KeyCode::Char('r')), now);
+            assert_eq!(a.modal, Modal::None);
+            assert!(a.toast(now).unwrap().text.contains(why), "{name}");
+        }
+        let mut snap = snapshot();
+        snap.list[3].sandboxes.clear();
+        a.set_policies(snap);
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(a.modal, Modal::ConfirmDeletePolicy("mine".into()));
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::DeletePolicy("mine".into())
+        );
+    }
+
+    #[test]
+    fn a_policy_that_goes_away_closes_its_view() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        open_policy(&mut a, "mine", now);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        let mut snap = snapshot();
+        snap.list.pop();
+        a.set_policies(snap);
+        assert_eq!(a.policy_open, None);
+        assert!(!a.drilled);
     }
 
     #[test]
@@ -2657,8 +3319,9 @@ mod tests {
 
     fn policy() -> Policy {
         Policy {
-            preset: "balanced".into(),
-            rules: Vec::new(),
+            name: "balanced".into(),
+            builtin: true,
+            ..Default::default()
         }
     }
 
@@ -2680,6 +3343,52 @@ mod tests {
         a.on_key(key(KeyCode::Esc), now);
         assert_eq!(a.modal, Modal::None);
         assert!(a.details.is_none());
+    }
+
+    #[test]
+    fn p_in_details_swaps_the_policy_of_the_sandbox_opened() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            Sandbox {
+                policy: "balanced".into(),
+                ..sb("1", "web", State::Running)
+            },
+            sb("2", "api", State::Running),
+        ]);
+        a.set_policies(snapshot());
+        a.on_key(key(KeyCode::Down), now); // web; api sorts first
+        a.on_key(key(KeyCode::Enter), now);
+        a.selected = 0; // the list moves behind the view
+        a.on_key(key(KeyCode::Char('P')), now);
+        let Modal::Details(v) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        let DetailsSub::PickPolicy(pick) = &v.sub else {
+            panic!("{:?}", v.sub)
+        };
+        assert_eq!(pick.name(), "balanced", "starts on what it uses");
+        // The same policy again is not a swap.
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(matches!(&a.modal, Modal::Details(v) if v.sub == DetailsSub::None));
+        a.on_key(key(KeyCode::Char('P')), now);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Down), now); // mine
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(matches!(
+            &a.modal,
+            Modal::Details(v) if v.sub == DetailsSub::ConfirmPolicy {
+                from: "balanced".into(),
+                to: "mine".into(),
+            }
+        ));
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::UsePolicy {
+                name: "mine".into(),
+                sandbox: "1".into(),
+            }
+        );
+        assert_eq!(a.details_id(), Some("1"), "the view stays open");
     }
 
     #[test]
