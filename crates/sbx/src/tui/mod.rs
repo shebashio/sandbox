@@ -310,7 +310,7 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
                 return;
             }
             let scope = if sandbox.is_empty() {
-                "all sandboxes".to_owned()
+                app::GLOBAL_SCOPE.to_owned()
             } else {
                 "its sandbox".to_owned()
             };

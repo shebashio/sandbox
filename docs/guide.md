@@ -67,7 +67,7 @@ its headers when they are not the defaults). Values are never shown.
 
 `n` asks for the service, the scope and the value. The scope starts at the
 sandbox selected on the Sandboxes panel; ←→ changes it, with "all sandboxes"
-as the last choice. The value shows only as dots. `ctrl-u` clears the field
+as the last choice, shown as "global (all sandboxes)" like `sbx secret ls` shows "(global)". The value shows only as dots. `ctrl-u` clears the field
 the cursor is on, and `esc` drops the whole form.
 
 The last service choice, "other API (custom)", stores a

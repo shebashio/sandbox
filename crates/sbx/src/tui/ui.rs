@@ -992,6 +992,7 @@ mod tests {
         });
         let out = render(&app, 160, 12);
         assert!(out.contains("custom:EXAMPLE_API_TOKEN"), "{out}");
+        assert!(out.contains("global (all sandboxes)"), "{out}");
         assert!(
             out.contains("api.example.com, *.example.org  (in x-api-key)"),
             "{out}"
@@ -1003,7 +1004,7 @@ mod tests {
         app.modal = Modal::Secret(SecretForm {
             services: vec![CUSTOM_SERVICE.into()],
             service: 0,
-            scopes: vec![(String::new(), "all sandboxes".into())],
+            scopes: vec![(String::new(), super::super::app::GLOBAL_SCOPE.into())],
             scope: 0,
             env: "EXAMPLE_API_TOKEN".into(),
             hosts: "api.example.com".into(),

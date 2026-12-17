@@ -89,6 +89,10 @@ impl SecretField {
 /// API (`sbx secret set-custom`), sent to the hosts and headers given.
 pub const CUSTOM_SERVICE: &str = "custom";
 
+/// A secret stored for every sandbox: what `sbx secret ls` shows as
+/// "(global)".
+pub const GLOBAL_SCOPE: &str = "global (all sandboxes)";
+
 /// What `sbx secret ls` calls a custom secret: `custom:ENV`.
 const CUSTOM_PREFIX: &str = "custom:";
 
@@ -176,7 +180,7 @@ impl SecretForm {
     pub fn scope(&self) -> (&str, &str) {
         self.scopes
             .get(self.scope)
-            .map_or(("", "all sandboxes"), |(id, label)| {
+            .map_or(("", GLOBAL_SCOPE), |(id, label)| {
                 (id.as_str(), label.as_str())
             })
     }
@@ -500,7 +504,7 @@ impl App {
                 scopes.push((e.sandbox_id.clone(), label));
             }
         }
-        scopes.push((String::new(), "all sandboxes".into()));
+        scopes.push((String::new(), GLOBAL_SCOPE.into()));
         services.push(CUSTOM_SERVICE.into());
         let (service, scope) = match edit {
             Some(e) => (
@@ -967,10 +971,10 @@ impl App {
     }
 }
 
-/// "all sandboxes", or the sandbox a secret is stored for.
+/// [`GLOBAL_SCOPE`], or the sandbox a secret is stored for.
 pub fn scope_label(s: &StoredSecret) -> String {
     if s.sandbox_id.is_empty() {
-        "all sandboxes".into()
+        GLOBAL_SCOPE.into()
     } else {
         s.sandbox_name.clone()
     }
