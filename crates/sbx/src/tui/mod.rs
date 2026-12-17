@@ -362,18 +362,43 @@ async fn perform(client: Client, action: Action, tx: mpsc::Sender<Msg>) {
                     .await;
                 return;
             }
-            (
-                None,
-                r.map(|r| {
-                    let r = r.into_inner();
-                    let verb = if r.replaced { "Replaced" } else { "Stored" };
-                    format!(
-                        "{verb} {}: sandboxes see a placeholder in {env}, sent as the value only to {}",
-                        r.name,
-                        r.hosts.join(", ")
-                    )
-                }),
-            )
+            let r = match r {
+                Ok(r) => r.into_inner(),
+                Err(e) => {
+                    let _ = tx
+                        .send(Msg::Done {
+                            id: None,
+                            result: Err(e.message().to_owned()),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            let verb = if r.replaced { "Replaced" } else { "Stored" };
+            // Blocked hosts come back as a warning, which stays up longer:
+            // a secret never opens a host, so it is not used there.
+            let result = if r.blocked.is_empty() {
+                Ok(format!(
+                    "{verb} {}: sandboxes see a placeholder in {env}, sent as the value only to {}",
+                    r.name,
+                    r.hosts.join(", ")
+                ))
+            } else {
+                Err(format!(
+                    "{verb} {}, but the network policy blocks {}, so it is not used there. \
+                     Allow it with: sbx policy allow network {}{}",
+                    r.name,
+                    r.blocked.join(", "),
+                    r.blocked.join(","),
+                    if sandbox.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" --sandbox {sandbox}")
+                    }
+                ))
+            };
+            let _ = tx.send(Msg::Done { id: None, result }).await;
+            return;
         }
         Action::RemoveSecret { service, sandbox } => {
             let r = client
