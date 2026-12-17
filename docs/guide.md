@@ -60,26 +60,41 @@ Secret values are never shown. `--json` prints the same as JSON.
 ## Dashboard
 
 `sbx` with no command, in a terminal, opens a live dashboard. So does `sbx tui`.
-Each sandbox is a card showing its state, live CPU and memory, workspace,
-published ports and age. A second panel shows the network log as it happens.
-A third shows the [egress policy](#egress-policy): its preset and every rule
-(id, allow or deny, resource, default or added, and scope). A fourth holds
-secrets ([below](#secrets)): what is stored, for which
-sandbox, and the env vars and hosts each one covers (for a custom secret, also
-its headers when they are not the defaults). Values are never shown.
+It works like k9s. A banner at the top shows how many sandboxes run, their CPU
+and memory, the policy preset and the version (it gives its room to the lists
+on a terminal under 26 rows). Below it, `tab` moves between four tabs, and
+each tab starts as a list:
+
+- **Sandboxes**: name, state, agent, vCPUs, CPU and memory now, published
+  ports, workspace and age.
+- **Network**: the network log as it happens.
+- **Policy**: the [egress policy](#egress-policy), its preset and every rule
+  (id, allow or deny, resource, default or added, and scope).
+- **Secrets** ([below](#secrets)): what is stored, for which sandbox, and the
+  env vars and hosts each one covers (for a custom secret, also its headers
+  when they are not the defaults). Values are never shown.
+
+`enter` opens the selected row and `esc` comes back to the list. While a row
+is open, ↑↓ do nothing, so a key never moves on to another row unseen; the
+tab line shows what is open. `/` filters the list: rows narrow as you type
+(any field, any case), `enter` keeps the filter and `esc` clears it. Each tab
+keeps its own filter, and keys only ever act on a row the filter shows.
 
 | Key | Sandboxes | Network | Policy | Secrets |
 |---|---|---|---|---|
-| `←↑↓→` / `hjkl` | select a sandbox | select a connection | select a rule | select a secret |
-| `enter` | attach to its agent (starts it if needed) | | | replace its value |
+| `↑↓` / `jk`, `home` / `end` | select a sandbox | select a connection | select a rule | select a secret |
+| `enter` | open its details | open the connection | open the rule | open the secret |
+| `esc` | back to the list, then clear the filter | same | same | same |
+| `/` | filter | filter | filter | filter |
+| `a` | attach to its agent (starts it if needed) | allow that host for every sandbox | allow hosts you type | |
+| `b` | | block that host for every sandbox | block hosts you type | |
 | `x` | open a shell (starts it if needed) | | | |
-| `i` | details: what `sbx inspect` shows, live | | | |
 | `s` | start or stop it | | | |
 | `c` | create a sandbox (agent, workspace, name, clone), then attach | | | |
 | `n` | | | | store a secret |
+| `e` | | | | replace its value |
 | `r` | remove it, after a yes (stops it first) | | remove the rule, after a yes | remove it, after a yes |
-| `a` / `b` | | allow / block that host for every sandbox | allow / block hosts you type | |
-| `tab` | next panel | next panel | next panel | next panel |
+| `tab` | next tab | next tab | next tab | next tab |
 | `?` | every key | every key | every key | every key |
 | `q`, `ctrl-c` | quit after a yes; sandboxes keep running | | | |
 
@@ -98,17 +113,18 @@ The last service choice, "other API (custom)", stores a
 [custom secret](#custom-secrets), like `sbx secret set-custom`. It adds three
 fields: the variable the sandbox sees (Env), the hosts the value is sent to,
 separated by commas or spaces, and the headers to send it in (leave Headers
-blank for the defaults). `enter` on a custom secret opens it with its hosts and
+blank for the defaults). `e` on a custom secret opens it with its hosts and
 headers filled in. Storing it again needs the value again, and keeps the
 placeholder the sandbox already has.
 
-`i` opens a sandbox's details: everything `sbx inspect` shows, plus its CPU
-and memory right now. Each section says whether it is fixed at creation or
-changeable, and where to change it. In the details, ↑↓ selects a published
-port, `p` publishes a new one (`8080:3000`, or `3000` to let the OS pick the
-host port) and `u` unpublishes the selected one after a yes. Port changes go
-to the sandbox you opened, even if the card selection behind it moves.
-PgUp/PgDn scroll it on a short terminal, and `esc` closes it.
+`enter` on a sandbox opens its details in place of the list: everything
+`sbx inspect` shows, plus its CPU and memory right now. Each section says
+whether it is fixed at creation or changeable, and where to change it. There,
+`a`, `x`, `s` and `r` act on that sandbox as on the list, ↑↓ selects a
+published port, `p` publishes a new one (`8080:3000`, or `3000` to let the OS
+pick the host port) and `u` unpublishes the selected one after a yes. Every
+key there goes to the sandbox you opened, even if the list behind it moves.
+PgUp/PgDn scroll it on a short terminal, and `esc` goes back.
 
 When you attach, open a shell or create a sandbox, the dashboard hands the
 terminal over. You get exactly what `sbx attach`, `sbx shell` or `sbx run`

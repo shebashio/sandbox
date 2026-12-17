@@ -41,9 +41,13 @@ impl Panel {
         Panel::Secrets,
     ];
 
+    fn index(self) -> usize {
+        Self::ORDER.iter().position(|p| *p == self).unwrap_or(0)
+    }
+
     fn next(self, forward: bool) -> Self {
         let n = Self::ORDER.len();
-        let i = Self::ORDER.iter().position(|p| *p == self).unwrap_or(0);
+        let i = self.index();
         Self::ORDER[if forward {
             (i + 1) % n
         } else {
@@ -481,8 +485,14 @@ pub struct App {
     pub busy: HashMap<String, &'static str>,
     /// Why the last refresh failed, while it keeps failing.
     pub offline: Option<String>,
-    /// Cards per row, as last drawn; ↑↓ move by this much.
-    pub columns: usize,
+    /// The current tab shows its selected row in full rather than the
+    /// list (k9s-style: enter drills in, esc comes back). The Sandboxes
+    /// tab drills into [`Modal::Details`] instead.
+    pub drilled: bool,
+    /// Each tab's `/` filter, by [`Panel::index`]; empty shows every row.
+    filters: [String; 4],
+    /// The `/` prompt is open: keys type into the current tab's filter.
+    pub filtering: bool,
     /// Lines the details view shows at once, as last drawn.
     pub details_height: u16,
     /// Stored secrets (never values), and the services one can be stored for.
@@ -498,6 +508,8 @@ pub struct App {
     /// The latest inspection of the sandbox the details view shows, by
     /// its id, or why it could not be had.
     pub details: Option<(String, Result<Inspection, String>)>,
+    /// When the dashboard opened: the header's mark spins from here.
+    pub started: Instant,
     cwd: String,
 }
 
@@ -515,7 +527,9 @@ impl App {
             toast: None,
             busy: HashMap::new(),
             offline: None,
-            columns: 1,
+            drilled: false,
+            filters: Default::default(),
+            filtering: false,
             details_height: u16::MAX,
             secrets: Vec::new(),
             services: Vec::new(),
@@ -523,19 +537,108 @@ impl App {
             policy: None,
             rule_pick: None,
             details: None,
+            started: Instant::now(),
             cwd,
         }
     }
 
+    /// The selected sandbox, if the filter shows it: keys never act on a
+    /// row the user cannot see.
     pub fn selected(&self) -> Option<&Sandbox> {
-        self.sandboxes.get(self.selected)
+        self.sandboxes
+            .get(self.selected)
+            .filter(|s| self.shows_sandbox(s))
+    }
+
+    /// The current tab's filter.
+    pub fn filter(&self) -> &str {
+        &self.filters[self.panel.index()]
+    }
+
+    fn shows(&self, panel: Panel, fields: &[&str]) -> bool {
+        let f = self.filters[panel.index()].trim().to_lowercase();
+        f.is_empty() || fields.iter().any(|v| v.to_lowercase().contains(&f))
+    }
+
+    fn shows_sandbox(&self, s: &Sandbox) -> bool {
+        let ports: Vec<String> = s.ports.iter().map(port_display).collect();
+        self.shows(
+            Panel::Sandboxes,
+            &[
+                &s.name,
+                crate::state_name(s.state),
+                &s.template,
+                &s.workspace,
+                &ports.join(" "),
+            ],
+        )
+    }
+
+    /// The sandboxes the filter shows, with where each is in the full list.
+    pub fn sandbox_rows(&self) -> Vec<(usize, &Sandbox)> {
+        self.sandboxes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.shows_sandbox(s))
+            .collect()
+    }
+
+    /// Where the selected sandbox is among the rows shown.
+    pub fn sandbox_row(&self) -> Option<usize> {
+        self.sandbox_rows()
+            .iter()
+            .position(|(i, _)| *i == self.selected)
+    }
+
+    /// After the filter changed: a selection it hid moves to the first row
+    /// it shows.
+    fn refilter(&mut self) {
+        if self.panel == Panel::Sandboxes
+            && self.selected().is_none()
+            && let Some((i, _)) = self.sandbox_rows().first()
+        {
+            self.selected = *i;
+        }
+    }
+
+    /// Keys while the `/` prompt is open.
+    fn on_filter_key(&mut self, k: KeyEvent, now: Instant) -> Action {
+        let f = &mut self.filters[self.panel.index()];
+        match k.code {
+            KeyCode::Esc => {
+                f.clear();
+                self.filtering = false;
+            }
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Backspace => {
+                f.pop();
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => f.clear(),
+            KeyCode::Char(c) if !c.is_control() && !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                f.push(c);
+            }
+            // Arrows still move through what the filter shows.
+            KeyCode::Up | KeyCode::Down => return self.on_panel_key(k.code, now),
+            _ => {}
+        }
+        self.refilter();
+        Action::None
+    }
+
+    fn on_panel_key(&mut self, code: KeyCode, now: Instant) -> Action {
+        match self.panel {
+            Panel::Sandboxes => self.on_sandbox_key(code, now),
+            Panel::Network => self.on_network_key(code, now),
+            Panel::Policy => self.on_policy_key(code, now),
+            Panel::Secrets => self.on_secrets_key(code, now),
+        }
     }
 
     /// A new list from the daemon. Keeps the same sandbox selected when it
     /// is still there, and clamps the selection when the list shrank.
     pub fn set_sandboxes(&mut self, mut list: Vec<Sandbox>) {
         list.sort_by(|a, b| a.name.cmp(&b.name));
-        let keep = self.selected().map(|s| s.id.clone());
+        let keep = self.sandboxes.get(self.selected).map(|s| s.id.clone());
         self.sandboxes = list;
         if let Some(id) = keep
             && let Some(i) = self.sandboxes.iter().position(|s| s.id == id)
@@ -598,8 +701,30 @@ impl App {
         self.policy = Some(p);
     }
 
-    pub fn rules(&self) -> &[PolicyRule] {
-        self.policy.as_ref().map_or(&[], |p| p.rules.as_slice())
+    /// The rules the Policy tab's filter shows.
+    pub fn rules(&self) -> Vec<&PolicyRule> {
+        self.policy.as_ref().map_or_else(Vec::new, |p| {
+            p.rules
+                .iter()
+                .filter(|r| {
+                    let decision = if r.decision == i32::from(Decision::Deny) {
+                        "deny"
+                    } else {
+                        "allow"
+                    };
+                    self.shows(
+                        Panel::Policy,
+                        &[&r.id, decision, &r.resource, &r.origin, &rule_scope(r)],
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// The selected rule, if the filter shows it.
+    pub fn picked_rule(&self) -> Option<&PolicyRule> {
+        self.rule_selected()
+            .and_then(|i| self.rules().get(i).copied())
     }
 
     /// Where the selected rule is in the list, if one is selected.
@@ -628,11 +753,32 @@ impl App {
     /// Where the selected secret is in the list, if one is selected.
     pub fn secret_selected(&self) -> Option<usize> {
         let pick = self.secret_pick.as_ref()?;
-        self.secrets.iter().position(|s| &secret_key(s) == pick)
+        self.secret_rows()
+            .iter()
+            .position(|s| &secret_key(s) == pick)
     }
 
-    fn picked_secret(&self) -> Option<&StoredSecret> {
-        self.secret_selected().and_then(|i| self.secrets.get(i))
+    pub fn picked_secret(&self) -> Option<&StoredSecret> {
+        self.secret_selected()
+            .and_then(|i| self.secret_rows().get(i).copied())
+    }
+
+    /// The secrets the Secrets tab's filter shows.
+    pub fn secret_rows(&self) -> Vec<&StoredSecret> {
+        self.secrets
+            .iter()
+            .filter(|s| {
+                self.shows(
+                    Panel::Secrets,
+                    &[
+                        &s.service,
+                        &scope_label(s),
+                        &s.env.join(" "),
+                        &s.hosts.join(" "),
+                    ],
+                )
+            })
+            .collect()
     }
 
     /// A form for a secret. A new one's scope starts at the sandbox
@@ -848,13 +994,25 @@ impl App {
         self.log_rows().iter().position(|e| &log_key(e) == pick)
     }
 
-    /// Log rows, most recently seen first.
+    /// Log rows before the filter.
+    pub fn log_total(&self) -> usize {
+        self.log.len()
+    }
+
+    /// Log rows the filter shows, most recently seen first.
     pub fn log_rows(&self) -> Vec<&LogEntry> {
         let mut rows: Vec<&LogEntry> = self.log.values().collect();
         rows.sort_by(|a, b| {
             b.last_seen_ms
                 .cmp(&a.last_seen_ms)
                 .then_with(|| a.host.cmp(&b.host))
+        });
+        rows.retain(|e| {
+            let verdict = if e.allowed { "allow" } else { "block" };
+            self.shows(
+                Panel::Network,
+                &[&e.sandbox_name, &target(e), verdict, &e.rule, &e.reason],
+            )
         });
         rows
     }
@@ -938,50 +1096,71 @@ impl App {
                 return Action::None;
             }
         }
+        if self.filtering && !ctrl_c {
+            return self.on_filter_key(k, now);
+        }
         if ctrl_c || k.code == KeyCode::Char('q') {
             self.modal = Modal::ConfirmQuit;
             return Action::None;
         }
+        // A row that went away (removed, aged out) takes its view with it.
+        self.drilled &= self.has_selection();
         match k.code {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.panel = self.panel.next(k.code == KeyCode::Tab);
+                self.drilled = false;
+                self.filtering = false;
+                self.refilter();
+                Action::None
+            }
+            // Esc backs out one level: the open row, then the filter.
+            KeyCode::Esc => {
+                if self.drilled {
+                    self.drilled = false;
+                } else {
+                    self.filters[self.panel.index()].clear();
+                    self.refilter();
+                }
+                Action::None
+            }
+            KeyCode::Char('/') if !self.drilled => {
+                self.filtering = true;
+                Action::None
+            }
+            // Drilled in, the row stays put: moving would change what the
+            // keys act on behind the user's back.
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Char('j' | 'k')
+                if self.drilled =>
+            {
+                Action::None
+            }
+            KeyCode::Enter if !self.drilled && self.panel != Panel::Sandboxes => {
+                self.drilled = self.has_selection();
                 Action::None
             }
             KeyCode::Char('?') => {
                 self.modal = Modal::Help;
                 Action::None
             }
-            _ => match self.panel {
-                Panel::Sandboxes => self.on_sandbox_key(k.code, now),
-                Panel::Network => self.on_network_key(k.code, now),
-                Panel::Policy => self.on_policy_key(k.code, now),
-                Panel::Secrets => self.on_secrets_key(k.code, now),
-            },
+            _ => self.on_panel_key(k.code, now),
         }
     }
 
     fn on_sandbox_key(&mut self, code: KeyCode, now: Instant) -> Action {
-        let n = self.sandboxes.len();
-        let cols = self.columns.max(1);
+        let rows = self.sandbox_rows();
+        if let Some(i) = step(code, self.sandbox_row(), rows.len()) {
+            self.selected = rows[i].0;
+            return Action::None;
+        }
         match code {
-            KeyCode::Left | KeyCode::Char('h') => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('l') => {
-                self.selected = (self.selected + 1).min(n.saturating_sub(1));
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selected = self.selected.saturating_sub(cols);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected + cols < n {
-                    self.selected += cols;
-                }
-            }
-            KeyCode::Home => self.selected = 0,
-            KeyCode::End => self.selected = n.saturating_sub(1),
             KeyCode::Char('c') => {
                 self.modal = Modal::Create(CreateForm::new(self.cwd.clone()));
             }
-            KeyCode::Char('i') => {
+            KeyCode::Enter => {
                 if let Some(s) = self.selected() {
                     self.modal = Modal::Details(DetailsView {
                         id: s.id.clone(),
@@ -992,30 +1171,46 @@ impl App {
                     });
                 }
             }
-            KeyCode::Enter | KeyCode::Char('x' | 's' | 'r') => {
-                let Some(s) = self.selected().cloned() else {
-                    return Action::None;
-                };
-                if let Some(what) = self.busy.get(&s.id) {
-                    self.notify(format!("{} is {what}", s.name), now);
-                    return Action::None;
+            KeyCode::Char('a' | 'x' | 's' | 'r') => {
+                if let Some(s) = self.selected().cloned() {
+                    return self.on_sandbox_action(&s, code, now);
                 }
-                return match code {
-                    KeyCode::Enter => Action::Attach(s.id),
-                    KeyCode::Char('x') => Action::Shell(s.id),
-                    KeyCode::Char('r') => {
-                        self.modal = Modal::ConfirmRemove {
-                            id: s.id,
-                            name: s.name,
-                        };
-                        Action::None
-                    }
-                    _ => self.toggle(&s, now),
-                };
             }
             _ => {}
         }
         Action::None
+    }
+
+    /// `a` attach, `x` shell, `s` start/stop, `r` remove: from the list
+    /// or from inside the sandbox's details.
+    fn on_sandbox_action(&mut self, s: &Sandbox, code: KeyCode, now: Instant) -> Action {
+        if let Some(what) = self.busy.get(&s.id) {
+            self.notify(format!("{} is {what}", s.name), now);
+            return Action::None;
+        }
+        match code {
+            KeyCode::Char('a') => Action::Attach(s.id.clone()),
+            KeyCode::Char('x') => Action::Shell(s.id.clone()),
+            KeyCode::Char('r') => {
+                self.modal = Modal::ConfirmRemove {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                };
+                Action::None
+            }
+            KeyCode::Char('s') => self.toggle(s, now),
+            _ => Action::None,
+        }
+    }
+
+    /// Whether the current tab has a row selected to drill into.
+    fn has_selection(&self) -> bool {
+        match self.panel {
+            Panel::Sandboxes => self.selected().is_some(),
+            Panel::Network => self.log_selected().is_some(),
+            Panel::Policy => self.rule_selected().is_some(),
+            Panel::Secrets => self.secret_selected().is_some(),
+        }
     }
 
     /// Keys while the details view is open. It stays open after a port
@@ -1071,9 +1266,25 @@ impl App {
                     self.modal = Modal::ConfirmQuit;
                     return Action::None;
                 }
-                KeyCode::Esc | KeyCode::Char('i') => {
+                KeyCode::Esc => {
                     self.details = None;
                     return Action::None;
+                }
+                KeyCode::Char(c @ ('a' | 'x' | 's' | 'r')) => {
+                    // The sandbox opened, by id, never the list selection.
+                    let Some(s) = self.sandboxes.iter().find(|s| s.id == v.id).cloned() else {
+                        self.notify(format!("{} is gone", v.name), now);
+                        return Action::None;
+                    };
+                    let action = self.on_sandbox_action(&s, KeyCode::Char(c), now);
+                    if c == 'r' {
+                        // The remove confirm replaces the details; after
+                        // a removal there is nothing to come back to.
+                        self.details = None;
+                        return action;
+                    }
+                    self.modal = Modal::Details(v);
+                    return action;
                 }
                 KeyCode::Char('q') => {
                     self.modal = Modal::ConfirmQuit;
@@ -1195,7 +1406,7 @@ impl App {
                 });
             }
             KeyCode::Char('r') => {
-                if let Some(r) = self.rule_selected().and_then(|i| self.rules().get(i)) {
+                if let Some(r) = self.picked_rule() {
                     self.modal = Modal::ConfirmRemoveRule {
                         id: r.id.clone(),
                         summary: rule_summary(r),
@@ -1270,8 +1481,9 @@ impl App {
     }
 
     fn on_secrets_key(&mut self, code: KeyCode, now: Instant) -> Action {
-        if let Some(i) = step(code, self.secret_selected(), self.secrets.len()) {
-            self.secret_pick = self.secrets.get(i).map(secret_key);
+        let rows = self.secret_rows();
+        if let Some(i) = step(code, self.secret_selected(), rows.len()) {
+            self.secret_pick = rows.get(i).map(|s| secret_key(s));
             return Action::None;
         }
         match code {
@@ -1282,8 +1494,8 @@ impl App {
                     self.modal = Modal::Secret(self.secret_form(None));
                 }
             }
-            // Enter replaces the selected secret's value.
-            KeyCode::Enter => {
+            // `e` (k9s: edit) replaces the selected secret's value.
+            KeyCode::Char('e') => {
                 if let Some(s) = self.picked_secret().cloned() {
                     self.modal = Modal::Secret(self.secret_form(Some(&s)));
                 }
@@ -1610,7 +1822,7 @@ mod tests {
         assert_eq!(a.busy.get("1"), Some(&"starting"));
         // A second press while it starts does nothing.
         assert_eq!(a.on_key(key(KeyCode::Char('s')), now), Action::None);
-        a.on_key(key(KeyCode::Right), now);
+        a.on_key(key(KeyCode::Down), now);
         assert_eq!(
             a.on_key(key(KeyCode::Char('s')), now),
             Action::Stop("2".into())
@@ -1640,11 +1852,11 @@ mod tests {
     }
 
     #[test]
-    fn enter_attaches_and_x_opens_a_shell() {
+    fn a_attaches_and_x_opens_a_shell() {
         let now = Instant::now();
         let mut a = app_with(vec![sb("1", "a", State::Stopped)]);
         assert_eq!(
-            a.on_key(key(KeyCode::Enter), now),
+            a.on_key(key(KeyCode::Char('a')), now),
             Action::Attach("1".into())
         );
         assert_eq!(
@@ -1652,24 +1864,29 @@ mod tests {
             Action::Shell("1".into())
         );
         let mut empty = app_with(vec![]);
+        assert_eq!(empty.on_key(key(KeyCode::Char('a')), now), Action::None);
         assert_eq!(empty.on_key(key(KeyCode::Enter), now), Action::None);
+        assert_eq!(empty.modal, Modal::None);
     }
 
     #[test]
-    fn selection_moves_by_rows_and_survives_a_shrinking_list() {
+    fn selection_moves_a_row_at_a_time_and_survives_a_shrinking_list() {
         let now = Instant::now();
         let list: Vec<_> = (0..5)
             .map(|i| sb(&i.to_string(), &format!("s{i}"), State::Stopped))
             .collect();
         let mut a = app_with(list.clone());
-        a.columns = 2;
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Down), now);
-        assert_eq!(a.selected, 4);
+        a.on_key(key(KeyCode::Char('j')), now);
+        assert_eq!(a.selected, 2);
+        a.on_key(key(KeyCode::End), now);
         a.on_key(key(KeyCode::Down), now);
         assert_eq!(a.selected, 4, "no row below");
         a.on_key(key(KeyCode::Up), now);
-        assert_eq!(a.selected, 2);
+        assert_eq!(a.selected, 3);
+        a.on_key(key(KeyCode::Home), now);
+        assert_eq!(a.selected, 0);
+        a.selected = 2;
 
         // The selected sandbox stays selected when others come and go...
         a.set_sandboxes(list[2..].to_vec());
@@ -2132,13 +2349,13 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_secret_replaces_it_and_r_removes_it_after_a_yes() {
+    fn e_on_a_secret_replaces_it_and_r_removes_it_after_a_yes() {
         let now = Instant::now();
         let mut a = secrets_app();
-        assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None);
+        assert_eq!(a.on_key(key(KeyCode::Char('e')), now), Action::None);
         assert_eq!(a.modal, Modal::None, "nothing selected yet");
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         let Modal::Secret(f) = &a.modal else {
             panic!("{:?}", a.modal)
         };
@@ -2225,7 +2442,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_custom_secret_reopens_it_and_r_removes_it() {
+    fn e_on_a_custom_secret_reopens_it_and_r_removes_it() {
         let now = Instant::now();
         let mut a = secrets_app();
         a.set_secrets(ListSecretsResponse {
@@ -2240,7 +2457,7 @@ mod tests {
             services: a.services.clone(),
         });
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         let Modal::Secret(f) = &a.modal else {
             panic!("{:?}", a.modal)
         };
@@ -2282,7 +2499,7 @@ mod tests {
             services: a.services.clone(),
         });
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         let Modal::Secret(f) = &a.modal else { panic!() };
         assert!(f.headers.is_empty(), "{:?}", f.headers);
     }
@@ -2292,11 +2509,11 @@ mod tests {
         let now = Instant::now();
         let mut a = secrets_app();
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         type_str(&mut a, "secret", now);
         assert_eq!(a.on_key(key(KeyCode::Esc), now), Action::None);
         assert_eq!(a.modal, Modal::None);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         let Modal::Secret(f) = &a.modal else { panic!() };
         assert!(f.value.is_empty());
     }
@@ -2317,7 +2534,7 @@ mod tests {
             services: vec![],
         });
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         type_str(&mut a, "dummy", now);
         assert_eq!(
             a.on_key(key(KeyCode::Enter), now),
@@ -2348,7 +2565,7 @@ mod tests {
 
         // Opened to replace, then moved to another scope: that one is new.
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         a.on_key(key(KeyCode::Up), now); // scope field
         a.on_key(key(KeyCode::Right), now); // all sandboxes
         a.on_key(key(KeyCode::Tab), now);
@@ -2446,14 +2663,14 @@ mod tests {
     }
 
     #[test]
-    fn i_opens_the_selected_sandboxs_details_and_esc_closes_them() {
+    fn enter_opens_the_selected_sandboxs_details_and_esc_closes_them() {
         let now = Instant::now();
         let mut a = app_with(vec![
             sb("1", "a", State::Running),
             sb("2", "b", State::Running),
         ]);
-        a.on_key(key(KeyCode::Right), now);
-        a.on_key(key(KeyCode::Char('i')), now);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
         assert_eq!(a.details_id(), Some("2"));
         a.set_details("2".into(), Ok((sb("2", "b", State::Running), policy())));
         assert!(a.inspection().is_some());
@@ -2472,7 +2689,7 @@ mod tests {
             with_ports("1", "a", vec![port(8080, 3000, 8080)]),
             sb("2", "b", State::Running),
         ]);
-        a.on_key(key(KeyCode::Char('i')), now);
+        a.on_key(key(KeyCode::Enter), now);
         // The list changes under the view: the card selection moves.
         a.set_sandboxes(vec![
             sb("0", "0-new", State::Running),
@@ -2507,7 +2724,7 @@ mod tests {
     fn unpublishing_needs_a_selected_port_and_a_yes() {
         let now = Instant::now();
         let mut a = app_with(vec![with_ports("1", "a", vec![port(8080, 3000, 8080)])]);
-        a.on_key(key(KeyCode::Char('i')), now);
+        a.on_key(key(KeyCode::Enter), now);
         assert_eq!(a.on_key(key(KeyCode::Char('u')), now), Action::None);
         assert!(a.toast(now).unwrap().text.contains("Select a port"));
         a.on_key(key(KeyCode::Down), now);
@@ -2523,7 +2740,7 @@ mod tests {
     fn an_empty_publish_spec_does_nothing_and_esc_cancels() {
         let now = Instant::now();
         let mut a = app_with(vec![sb("1", "a", State::Running)]);
-        a.on_key(key(KeyCode::Char('i')), now);
+        a.on_key(key(KeyCode::Enter), now);
         a.on_key(key(KeyCode::Char('p')), now);
         a.on_key(key(KeyCode::Char(' ')), now);
         assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None);
@@ -2545,5 +2762,137 @@ mod tests {
         let (spec, gone) = unpublish_spec(&all, &unbound);
         assert_eq!(spec, "127.0.0.1::3000");
         assert_eq!(gone.len(), 3, "the confirm lists every port it takes");
+    }
+
+    #[test]
+    fn enter_drills_into_a_row_and_esc_comes_back_on_every_tab() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(!a.drilled, "nothing selected, nothing to open");
+        a.on_key(key(KeyCode::Down), now);
+        let picked = a.secret_selected();
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        // Drilled in, the selection stays on the row being shown...
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('j')), now);
+        assert_eq!(a.secret_selected(), picked);
+        // ...and the row's keys still work on it.
+        a.on_key(key(KeyCode::Char('e')), now);
+        assert!(matches!(a.modal, Modal::Secret(_)));
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(a.drilled, "esc closes the form, not the view");
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(!a.drilled);
+        // Tab leaves the view too.
+        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Tab), now);
+        assert!(!a.drilled);
+        assert_eq!(a.panel, Panel::Sandboxes);
+    }
+
+    #[test]
+    fn a_row_that_goes_away_closes_its_view() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        a.set_secrets(ListSecretsResponse::default());
+        a.on_key(key(KeyCode::Down), now);
+        assert!(!a.drilled);
+    }
+
+    #[test]
+    fn sandbox_keys_in_details_act_on_the_sandbox_opened() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            sb("1", "a", State::Stopped),
+            sb("2", "b", State::Running),
+        ]);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        a.selected = 0; // the list moves behind the view
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('a')), now),
+            Action::Attach("2".into())
+        );
+        assert!(
+            matches!(a.modal, Modal::Details(_)),
+            "attach comes back to it"
+        );
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('x')), now),
+            Action::Shell("2".into())
+        );
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('s')), now),
+            Action::Stop("2".into())
+        );
+        a.busy.clear();
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert!(matches!(&a.modal, Modal::ConfirmRemove { id, .. } if id == "2"));
+        assert!(a.details.is_none());
+    }
+
+    #[test]
+    fn keys_never_act_on_a_row_the_filter_hides() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            sb("1", "web", State::Stopped),
+            sb("2", "api", State::Stopped),
+        ]);
+        a.on_key(key(KeyCode::Char('/')), now);
+        for c in "nothing".chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+        // While typing, letters are text, not keys.
+        assert!(a.filtering);
+        assert_eq!(a.filter(), "nothing");
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(!a.filtering);
+        assert!(a.selected().is_none());
+        assert_eq!(a.on_key(key(KeyCode::Char('s')), now), Action::None);
+        assert_eq!(a.on_key(key(KeyCode::Char('a')), now), Action::None);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.modal, Modal::None);
+        // Esc clears it; each tab keeps its own.
+        a.on_key(key(KeyCode::Tab), now);
+        assert_eq!(a.filter(), "");
+        a.on_key(key(KeyCode::BackTab), now);
+        assert_eq!(a.filter(), "nothing");
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.filter(), "");
+        assert!(a.selected().is_some());
+    }
+
+    #[test]
+    fn a_filter_narrows_rules_and_secrets_too() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        let mut both = a.secrets.clone();
+        both.push(StoredSecret {
+            service: "anthropic".into(),
+            ..Default::default()
+        });
+        a.set_secrets(ListSecretsResponse {
+            secrets: both,
+            services: a.services.clone(),
+        });
+        let all = a.secret_rows().len();
+        a.on_key(key(KeyCode::Char('/')), now);
+        for c in "github".chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+        let shown = a.secret_rows();
+        assert!(!shown.is_empty() && shown.len() < all);
+        assert!(shown.iter().all(|s| s.service.contains("github")));
+        // Arrows still move while typing.
+        a.on_key(key(KeyCode::Down), now);
+        assert!(
+            a.picked_secret()
+                .is_some_and(|s| s.service.contains("github"))
+        );
     }
 }

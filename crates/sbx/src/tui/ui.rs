@@ -7,16 +7,19 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Points};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState, Wrap,
 };
-use sbx_proto::v1::{Decision, Sandbox, State, StoredSecret};
+use sbx_proto::v1::{Decision, LogEntry, PolicyRule, Sandbox, State, StoredSecret};
 
 use super::app::{
     App, CreateForm, DetailsSub, DetailsView, Field, Modal, Panel, RuleField, RuleForm,
     SecretField, SecretForm, TEMPLATES, Usage, rule_scope, scope_label, target,
 };
+use super::logo;
 use crate::inspect::{Change, sections};
 
 const GREEN: Color = Color::Rgb(0x73, 0xef, 0x4b);
@@ -24,15 +27,15 @@ const DARK_GREY: Color = Color::Rgb(0x35, 0x35, 0x34);
 const GREY: Color = Color::Rgb(0xd1, 0xd1, 0xd1);
 const MUTED: Color = Color::Rgb(0x8a, 0x8a, 0x88);
 const RED: Color = Color::Rgb(0xff, 0x5f, 0x56);
+/// The dark end of the brand's slash gradient: the far face of the mark.
+const DEEP_GREEN: Color = Color::Rgb(0x2b, 0x59, 0x1a);
 
-const CARD_WIDTH: u16 = 40;
-const CARD_HEIGHT: u16 = 9;
-const BAR: usize = 14;
-
-/// Cards that fit side by side in `width` columns.
-pub fn columns(width: u16) -> usize {
-    usize::from((width / CARD_WIDTH).max(1))
-}
+/// Rows the banner (facts and the spinning mark) takes above the tabs.
+const BANNER: u16 = 6;
+/// Columns the spinning mark takes.
+const MARK_WIDTH: u16 = 28;
+/// Below this many rows the banner gives its room to the panels.
+const BANNER_MIN_ROWS: u16 = 26;
 
 pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     let area = f.area();
@@ -40,19 +43,23 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
         Block::new().style(Style::new().bg(Color::Black).fg(GREY)),
         area,
     );
-    let [top, body, toast, footer] = Layout::vertical([
+    let banner_rows = banner_rows(area.height);
+    let [banner_area, top, body, toast, footer] = Layout::vertical([
+        Constraint::Length(banner_rows),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(area);
-    header(f, app, top);
-    match app.panel {
-        Panel::Sandboxes => sandboxes(f, app, body),
-        Panel::Network => network(f, app, body),
-        Panel::Policy => policy(f, app, body),
-        Panel::Secrets => secrets(f, app, body),
+    if banner_rows > 0 {
+        banner(f, app, banner_area, now);
+    }
+    header(f, app, top, banner_rows == 0);
+    if let Modal::Details(v) = &app.modal {
+        details(f, app, body, v);
+    } else {
+        panel(f, app, body);
     }
     if let Some(t) = app.toast(now) {
         let style = if t.error {
@@ -74,7 +81,7 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     keys(f, app, footer);
     match &app.modal {
         Modal::None => {}
-        Modal::Details(v) => details(f, app, area, v),
+        Modal::Details(_) => {}
         Modal::Help => help(f, area),
         Modal::ConfirmQuit => confirm(
             f,
@@ -127,7 +134,116 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     }
 }
 
-fn header(f: &mut Frame, app: &App, area: Rect) {
+/// The current tab: its list, or the row opened from it.
+fn panel(f: &mut Frame, app: &App, body: Rect) {
+    match (app.panel, app.drilled) {
+        (Panel::Network, true) => match app
+            .log_selected()
+            .and_then(|i| app.log_rows().get(i).copied())
+        {
+            Some(e) => connection(f, body, e),
+            None => network(f, app, body),
+        },
+        (Panel::Policy, true) => match app.picked_rule() {
+            Some(r) => rule_item(f, body, r),
+            None => policy(f, app, body),
+        },
+        (Panel::Secrets, true) => match app.picked_secret() {
+            Some(s) => secret_item(f, body, s),
+            None => secrets(f, app, body),
+        },
+        (Panel::Sandboxes, _) => sandboxes(f, app, body),
+        (Panel::Network, _) => network(f, app, body),
+        (Panel::Policy, _) => policy(f, app, body),
+        (Panel::Secrets, _) => secrets(f, app, body),
+    }
+}
+
+/// The k9s-style banner: facts about the whole box on the left, the
+/// spinning SBX mark on the right.
+fn banner(f: &mut Frame, app: &App, area: Rect, now: Instant) {
+    let [facts_area, mark_area] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(MARK_WIDTH)]).areas(area);
+    let running: Vec<&Sandbox> = app
+        .sandboxes
+        .iter()
+        .filter(|s| s.state == i32::from(State::Running))
+        .collect();
+    let usage: Vec<&Usage> = running
+        .iter()
+        .filter_map(|s| app.usage.get(&s.id))
+        .collect();
+    let cpu: Vec<f64> = usage.iter().filter_map(|u| u.cpu_pct).collect();
+    let cpu = if cpu.is_empty() {
+        "—".to_owned()
+    } else {
+        format!("{:.0}% avg", cpu.iter().sum::<f64>() / cpu.len() as f64)
+    };
+    let mem = if usage.is_empty() {
+        "—".to_owned()
+    } else {
+        format!(
+            "{} / {}",
+            bytes(usage.iter().map(|u| u.mem_used).sum()),
+            bytes(usage.iter().map(|u| u.mem_total).sum())
+        )
+    };
+    let policy = match &app.policy {
+        Some(p) if !p.preset.is_empty() => format!("{} · {} rules", p.preset, p.rules.len()),
+        Some(p) => format!("no preset · {} rules", p.rules.len()),
+        None => "—".to_owned(),
+    };
+    let fact = |key: &'static str, value: String| {
+        Line::from(vec![
+            Span::styled(format!(" {key:<10}"), Style::new().fg(MUTED)),
+            Span::styled(value, Style::new().fg(Color::White)),
+        ])
+    };
+    let facts = vec![
+        Line::from(Span::styled(
+            " SHE BASH Sandbox",
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        )),
+        fact(
+            "Sandboxes",
+            format!("{} · {} running", app.sandboxes.len(), running.len()),
+        ),
+        fact("CPU", cpu),
+        fact("Memory", mem),
+        fact("Policy", policy),
+        fact("Version", env!("CARGO_PKG_VERSION").to_owned()),
+    ];
+    f.render_widget(Paragraph::new(facts), facts_area);
+    mark(f, mark_area, now.saturating_duration_since(app.started));
+}
+
+/// The SBX mark, turned as far as `elapsed` into its spin: the far face
+/// in the gradient's dark green, the near face over it in green.
+fn mark(f: &mut Frame, area: Rect, elapsed: std::time::Duration) {
+    // Braille cells are two dots wide and four tall.
+    let (w, h) = (f64::from(area.width) * 2.0, f64::from(area.height) * 4.0);
+    let (far, near) = logo::project(logo::angle(elapsed), 2.6);
+    let canvas = Canvas::default()
+        .marker(Marker::Braille)
+        .background_color(Color::Black)
+        .x_bounds([-w / 2.0, w / 2.0])
+        .y_bounds([-h / 2.0, h / 2.0])
+        .paint(|ctx| {
+            ctx.draw(&Points {
+                coords: &far,
+                color: DEEP_GREEN,
+            });
+            ctx.layer();
+            ctx.draw(&Points {
+                coords: &near,
+                color: GREEN,
+            });
+        });
+    f.render_widget(canvas, area);
+}
+
+/// The tabs; with `brief` (no banner above) also the title and counts.
+fn header(f: &mut Frame, app: &App, area: Rect, brief: bool) {
     let tab = |label: &'static str, on: bool| {
         if on {
             Span::styled(
@@ -146,9 +262,10 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         .iter()
         .filter(|s| s.state == i32::from(State::Running))
         .count();
+    let title = if brief { " SHE BASH Sandbox  " } else { " " };
     let left = Line::from(vec![
         Span::styled(
-            " SHE BASH Sandbox  ",
+            title,
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
         ),
         tab("Sandboxes", app.panel == Panel::Sandboxes),
@@ -166,7 +283,34 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
     .alignment(Alignment::Right)
     .style(Style::new().fg(MUTED));
     f.render_widget(Paragraph::new(left), area);
-    f.render_widget(Paragraph::new(right), area);
+    if brief {
+        f.render_widget(Paragraph::new(right), area);
+    } else if let Some(crumb) = crumb(app) {
+        f.render_widget(
+            Paragraph::new(
+                Line::from(vec![
+                    Span::styled("‹ ", Style::new().fg(MUTED)),
+                    Span::styled(crumb, Style::new().fg(Color::White)),
+                    Span::styled(" ›  esc back ", Style::new().fg(MUTED)),
+                ])
+                .alignment(Alignment::Right),
+            ),
+            area,
+        );
+    }
+}
+
+/// What the current tab has drilled into, if anything.
+fn crumb(app: &App) -> Option<String> {
+    match (&app.modal, app.panel, app.drilled) {
+        (Modal::Details(v), ..) => Some(v.name.clone()),
+        (_, Panel::Network, true) => app
+            .log_selected()
+            .and_then(|i| app.log_rows().get(i).map(|e| target(e))),
+        (_, Panel::Policy, true) => app.picked_rule().map(|r| format!("rule {}", r.id)),
+        (_, Panel::Secrets, true) => app.picked_secret().map(|s| s.service.clone()),
+        _ => None,
+    }
 }
 
 fn sandboxes(f: &mut Frame, app: &App, area: Rect) {
@@ -185,120 +329,250 @@ fn sandboxes(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let cols = columns(area.width);
-    let visible_rows = usize::from((area.height / CARD_HEIGHT).max(1));
-    let selected_row = app.selected / cols;
-    let first_row = selected_row.saturating_sub(visible_rows - 1);
-    let rows = Layout::vertical(vec![Constraint::Length(CARD_HEIGHT); visible_rows]).split(area);
-    for (r, row_area) in rows.iter().enumerate() {
-        let cells = Layout::horizontal(vec![Constraint::Length(CARD_WIDTH); cols]).split(*row_area);
-        for (c, cell) in cells.iter().enumerate() {
-            let i = (first_row + r) * cols + c;
-            if let Some(s) = app.sandboxes.get(i) {
-                card(f, app, s, i == app.selected, *cell);
-            }
-        }
-    }
+    let now = crate::unix_now();
+    let shown = app.sandbox_rows();
+    let count = shown.len();
+    let rows = shown.into_iter().map(|(_, s)| {
+        let state = State::try_from(s.state).unwrap_or(State::Unspecified);
+        let running = state == State::Running;
+        let label = app
+            .busy
+            .get(&s.id)
+            .copied()
+            .unwrap_or_else(|| state_label(state));
+        let state_cell = if state == State::Error {
+            Span::styled(label.to_owned(), Style::new().fg(RED))
+        } else {
+            Span::styled(
+                format!("● {label}"),
+                Style::new().fg(if running { GREEN } else { MUTED }),
+            )
+        };
+        let usage = app.usage.get(&s.id).filter(|_| running);
+        let cpu = usage
+            .and_then(|u| u.cpu_pct)
+            .map_or_else(|| "—".to_owned(), |p| format!("{p:.0}%"));
+        let limit = bytes(s.memory_mib.saturating_mul(1 << 20));
+        let mem = match usage {
+            Some(u) if u.mem_total > 0 => format!("{} / {}", bytes(u.mem_used), bytes(u.mem_total)),
+            _ => format!("— / {limit}"),
+        };
+        Row::new(vec![
+            Line::from(Span::styled(
+                s.name.clone(),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(state_cell),
+            Line::from(s.template.clone()),
+            Line::from(s.cpus.to_string()),
+            Line::from(cpu),
+            Line::from(mem),
+            Line::from(ports(s)).style(Style::new().fg(MUTED)),
+            Line::from(home_relative(&s.workspace)),
+            Line::from(age(s.created_at_unix, now)).style(Style::new().fg(MUTED)),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(24),
+            Constraint::Length(11),
+            Constraint::Length(8),
+            Constraint::Length(4),
+            Constraint::Length(5),
+            Constraint::Length(13),
+            Constraint::Min(16),
+            Constraint::Min(16),
+            Constraint::Length(5),
+        ],
+    )
+    .header(
+        Row::new([
+            "NAME",
+            "STATE",
+            "AGENT",
+            "CPUS",
+            "CPU",
+            "MEMORY",
+            "PORTS",
+            "WORKSPACE",
+            "AGE",
+        ])
+        .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
+    );
+    let mut state = TableState::new().with_selected(app.sandbox_row());
+    f.render_stateful_widget(
+        list(table, app, count, app.sandboxes.len()),
+        area,
+        &mut state,
+    );
 }
 
-fn card(f: &mut Frame, app: &App, s: &Sandbox, selected: bool, area: Rect) {
-    let state = State::try_from(s.state).unwrap_or(State::Unspecified);
-    let running = state == State::Running;
-    let border = if selected {
-        Style::new().fg(GREEN)
-    } else {
-        Style::new().fg(DARK_GREY)
-    };
+/// The look every tab's list shares: a highlighted row with a green bar,
+/// and k9s-style, the `/` filter on the top border with how many rows it
+/// shows of how many.
+fn list<'a>(table: Table<'a>, app: &App, shown: usize, total: usize) -> Table<'a> {
+    let mut block = Block::new()
+        .borders(Borders::TOP)
+        .border_style(Style::new().fg(DARK_GREY));
+    if app.filtering || !app.filter().is_empty() {
+        block = block.title(Line::from(vec![
+            Span::styled(" /", Style::new().fg(GREEN)),
+            Span::styled(
+                app.filter().to_owned(),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(if app.filtering { "▏" } else { "" }, Style::new().fg(GREEN)),
+            Span::styled(format!("  {shown} of {total} "), Style::new().fg(MUTED)),
+        ]));
+    }
+    table
+        .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
+        .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
+        .block(block)
+}
+
+/// One row of a tab in full, k9s describe-style: labelled fields.
+fn item(f: &mut Frame, area: Rect, title: &str, fields: Vec<(&'static str, String)>) {
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(border)
+        .border_style(Style::new().fg(GREEN))
         .title(Span::styled(
-            format!(" {} ", s.name),
+            format!(" {title} "),
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
-        ));
-    let inner_width = usize::from(area.width.saturating_sub(4));
-
-    let label = app
-        .busy
-        .get(&s.id)
-        .copied()
-        .unwrap_or_else(|| state_label(state));
-    let dot = Span::styled("● ", Style::new().fg(if running { GREEN } else { MUTED }));
-    let mut status = vec![
-        dot,
-        Span::styled(label.to_owned(), Style::new().fg(Color::White)),
-        Span::styled(
-            format!("   {} · {} vCPU", s.template, s.cpus),
-            Style::new().fg(MUTED),
-        ),
-    ];
-    if state == State::Error && !s.error.is_empty() {
-        status = vec![Span::styled(format!("✗ {}", s.error), Style::new().fg(RED))];
-    }
-    let usage = app.usage.get(&s.id).filter(|_| running);
-    let lines = vec![
-        Line::from(status),
-        cpu_line(usage),
-        mem_line(usage, s.memory_mib),
-        Line::from(""),
-        Line::from(shorten(&home_relative(&s.workspace), inner_width)).style(Style::new().fg(GREY)),
-        Line::from(ports(s)).style(Style::new().fg(MUTED)),
-        Line::from(format!(
-            "created {} ago",
-            age(s.created_at_unix, crate::unix_now())
         ))
-        .style(Style::new().fg(MUTED)),
-    ];
+        .padding(ratatui::widgets::Padding::new(2, 2, 1, 1));
+    let lines: Vec<Line> = fields
+        .into_iter()
+        .map(|(k, v)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<16}"), Style::new().fg(MUTED)),
+                Span::styled(v, Style::new().fg(Color::White)),
+            ])
+        })
+        .collect();
     f.render_widget(
-        Paragraph::new(lines).block(block.padding(ratatui::widgets::Padding::horizontal(1))),
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
         area,
     );
 }
 
-fn cpu_line(u: Option<&Usage>) -> Line<'static> {
-    match u.and_then(|u| u.cpu_pct) {
-        Some(pct) => meter("CPU ", pct / 100.0, format!("{pct:>3.0}%")),
-        None => Line::from(Span::styled("CPU  —", Style::new().fg(MUTED))),
+fn or_dash(s: &str) -> String {
+    if s.is_empty() {
+        "—".to_owned()
+    } else {
+        s.to_owned()
     }
 }
 
-fn mem_line(u: Option<&Usage>, limit_mib: u64) -> Line<'static> {
-    match u {
-        Some(u) if u.mem_total > 0 => {
-            #[allow(clippy::cast_precision_loss)]
-            let share = u.mem_used as f64 / u.mem_total as f64;
-            meter(
-                "MEM ",
-                share,
-                format!("{} / {}", bytes(u.mem_used), bytes(u.mem_total)),
-            )
-        }
-        _ => Line::from(Span::styled(
-            format!("MEM  —  of {}", bytes(limit_mib.saturating_mul(1 << 20))),
-            Style::new().fg(MUTED),
-        )),
-    }
+fn connection(f: &mut Frame, area: Rect, e: &LogEntry) {
+    let now_ms = crate::unix_now().saturating_mul(1000);
+    let dest = if e.port == 0 {
+        format!("{} (dns)", target(e))
+    } else {
+        format!("{}:{}", target(e), e.port)
+    };
+    item(
+        f,
+        area,
+        &dest,
+        vec![
+            (
+                "Verdict",
+                if e.allowed { "allowed" } else { "blocked" }.to_owned(),
+            ),
+            ("Sandbox", e.sandbox_name.clone()),
+            ("Host", or_dash(&e.host)),
+            ("TLS name (SNI)", or_dash(&e.sni)),
+            (
+                "Port",
+                if e.port == 0 {
+                    "— (dns)".to_owned()
+                } else {
+                    e.port.to_string()
+                },
+            ),
+            (
+                "Rule",
+                if e.rule.is_empty() {
+                    "—".to_owned()
+                } else {
+                    format!("{} ({})", e.rule, e.rule_id)
+                },
+            ),
+            ("Reason", or_dash(&e.reason)),
+            ("Hits", e.count.to_string()),
+            (
+                "First seen",
+                format!("{} ago", age(e.first_seen_ms / 1000, now_ms / 1000)),
+            ),
+            (
+                "Last seen",
+                format!("{} ago", age(e.last_seen_ms / 1000, now_ms / 1000)),
+            ),
+            (
+                "Sent / received",
+                format!("{} / {}", bytes(e.bytes_up), bytes(e.bytes_down)),
+            ),
+        ],
+    );
 }
 
-fn meter(label: &'static str, share: f64, value: String) -> Line<'static> {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let filled = ((share.clamp(0.0, 1.0) * BAR as f64).round() as usize).min(BAR);
-    Line::from(vec![
-        Span::styled(label, Style::new().fg(MUTED)),
-        Span::styled("▮".repeat(filled), Style::new().fg(Color::White)),
-        Span::styled("▯".repeat(BAR - filled), Style::new().fg(DARK_GREY)),
-        Span::styled(format!(" {value}"), Style::new().fg(Color::White)),
-    ])
+fn rule_item(f: &mut Frame, area: Rect, r: &PolicyRule) {
+    let deny = r.decision == i32::from(Decision::Deny);
+    item(
+        f,
+        area,
+        &format!("Rule {}", r.id),
+        vec![
+            ("Decision", if deny { "deny" } else { "allow" }.to_owned()),
+            ("Resource", r.resource.clone()),
+            ("Origin", r.origin.clone()),
+            ("Scope", rule_scope(r)),
+            ("", String::new()),
+            (
+                "",
+                if deny {
+                    "A deny rule wins over every allow rule that covers the same host.".to_owned()
+                } else {
+                    "Sandboxes may connect here, unless a deny rule covers it.".to_owned()
+                },
+            ),
+        ],
+    );
+}
+
+fn secret_item(f: &mut Frame, area: Rect, s: &StoredSecret) {
+    let mut fields = vec![
+        ("Service", s.service.clone()),
+        ("Scope", scope_label(s)),
+        ("Value", "•••••• stored (never shown)".to_owned()),
+        ("Env in sandbox", s.env.join(", ")),
+        ("Sent only to", s.hosts.join(", ")),
+    ];
+    if s.custom {
+        let headers = if s.default_headers || s.headers.is_empty() {
+            "the defaults".to_owned()
+        } else {
+            s.headers.join(", ")
+        };
+        fields.push(("Headers", headers));
+    }
+    fields.push(("", String::new()));
+    fields.push((
+        "",
+        "Sandboxes see a placeholder; the gateway on this Mac sends the value.".to_owned(),
+    ));
+    item(f, area, &s.service, fields);
 }
 
 fn network(f: &mut Frame, app: &App, area: Rect) {
     let rows = app.log_rows();
-    if rows.is_empty() {
+    let shown = rows.len();
+    if app.log_total() == 0 {
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(""),
@@ -353,16 +627,9 @@ fn network(f: &mut Frame, app: &App, area: Rect) {
     .header(
         Row::new(["SEEN", "SANDBOX", "", "DESTINATION", "HITS", "RULE"])
             .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
-    )
-    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
-    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
-    .block(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(Style::new().fg(DARK_GREY)),
     );
     let mut state = TableState::new().with_selected(app.log_selected());
-    f.render_stateful_widget(table, area, &mut state);
+    f.render_stateful_widget(list(table, app, shown, app.log_total()), area, &mut state);
 }
 
 fn policy(f: &mut Frame, app: &App, area: Rect) {
@@ -387,9 +654,10 @@ fn policy(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let rules = app.rules();
+    let all = app.policy.as_ref().map_or(&[][..], |p| p.rules.as_slice());
     let [top, table_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
-    let added = rules.iter().filter(|r| r.origin != "default").count();
+    let added = all.iter().filter(|r| r.origin != "default").count();
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" Preset ", Style::new().fg(MUTED)),
@@ -400,7 +668,7 @@ fn policy(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(
                 format!(
                     "   {} rules, {added} added.  Deny wins over allow; anything no rule allows is blocked.",
-                    rules.len()
+                    all.len()
                 ),
                 Style::new().fg(MUTED),
             ),
@@ -436,16 +704,13 @@ fn policy(f: &mut Frame, app: &App, area: Rect) {
     .header(
         Row::new(["ID", "RULE", "RESOURCE", "ORIGIN", "SCOPE"])
             .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
-    )
-    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
-    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
-    .block(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(Style::new().fg(DARK_GREY)),
     );
     let mut state = TableState::new().with_selected(app.rule_selected());
-    f.render_stateful_widget(table, table_area, &mut state);
+    f.render_stateful_widget(
+        list(table, app, rules.len(), all.len()),
+        table_area,
+        &mut state,
+    );
 }
 
 fn rule_form(f: &mut Frame, area: Rect, form: &RuleForm) {
@@ -538,7 +803,9 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
         .max()
         .unwrap_or(0)
         .clamp(12, 32) as u16;
-    let rows = app.secrets.iter().map(|s| {
+    let shown = app.secret_rows();
+    let count = shown.len();
+    let rows = shown.into_iter().map(|s| {
         Row::new(vec![
             Line::from(scope_label(s)),
             Line::from(Span::styled(
@@ -569,16 +836,9 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
             "SENT ONLY TO",
         ])
         .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
-    )
-    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
-    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
-    .block(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(Style::new().fg(DARK_GREY)),
     );
     let mut state = TableState::new().with_selected(app.secret_selected());
-    f.render_stateful_widget(table, area, &mut state);
+    f.render_stateful_widget(list(table, app, count, app.secrets.len()), area, &mut state);
 }
 
 /// Where a secret's value goes: its hosts and, for a custom secret whose
@@ -711,19 +971,29 @@ fn secret_form(f: &mut Frame, area: Rect, form: &SecretForm) {
 /// popup leaves a line above and below, then border and padding take two
 /// more on each side.
 pub fn details_height(rows: u16) -> u16 {
-    rows.saturating_sub(6)
+    // Tabs, toast and footer take three rows; the frame two more.
+    rows.saturating_sub(banner_rows(rows) + 5)
+}
+
+/// Rows the banner takes on a terminal `rows` tall.
+fn banner_rows(rows: u16) -> u16 {
+    if rows >= BANNER_MIN_ROWS { BANNER } else { 0 }
 }
 
 /// One sandbox's settings: what it was made with, what it uses now, and
 /// which parts can still change.
 fn details(f: &mut Frame, app: &App, area: Rect, v: &DetailsView) {
-    let inner = popup(
-        f,
-        area,
-        100,
-        area.height.saturating_sub(2),
-        &format!("{} · details", v.name),
-    );
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(GREEN))
+        .title(Span::styled(
+            format!(" {} ", v.name),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .padding(ratatui::widgets::Padding::horizontal(2));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
     let mut lines: Vec<Line> = Vec::new();
     match (app.inspection(), app.details_error()) {
         (Some(i), _) => {
@@ -845,18 +1115,26 @@ fn details(f: &mut Frame, app: &App, area: Rect, v: &DetailsView) {
 
 fn keys(f: &mut Frame, app: &App, area: Rect) {
     let pairs: &[(&str, &str)] = match (&app.modal, app.panel) {
+        (Modal::None, _) if app.filtering => &[
+            ("type", "to filter"),
+            ("↑↓", "select"),
+            ("enter", "keep filter"),
+            ("esc", "clear"),
+        ],
         (Modal::Details(v), _) => match v.sub {
             DetailsSub::Publish(_) => {
                 &[("enter", "publish"), ("ctrl-u", "clear"), ("esc", "cancel")]
             }
             DetailsSub::ConfirmUnpublish { .. } => &[("y", "unpublish"), ("any key", "keep")],
             DetailsSub::None => &[
+                ("a", "attach"),
+                ("x", "shell"),
+                ("s", "start/stop"),
                 ("↑↓", "select port"),
-                ("pgup/pgdn", "scroll"),
-                ("p", "publish port"),
+                ("p", "publish"),
                 ("u", "unpublish"),
-                ("esc", "close"),
-                ("q", "quit"),
+                ("pgup/pgdn", "scroll"),
+                ("esc", "back"),
             ],
         },
         (Modal::Secret(_), _) => &[
@@ -880,9 +1158,10 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("esc", "cancel"),
         ],
         (_, Panel::Sandboxes) => &[
-            ("enter", "attach"),
+            ("enter", "open"),
+            ("/", "filter"),
+            ("a", "attach"),
             ("x", "shell"),
-            ("i", "details"),
             ("s", "start/stop"),
             ("c", "create"),
             ("r", "remove"),
@@ -890,8 +1169,32 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("?", "help"),
             ("q", "quit"),
         ],
+        (_, Panel::Policy) if app.drilled => &[
+            ("a", "allow"),
+            ("b", "block"),
+            ("r", "remove rule"),
+            ("esc", "back"),
+            ("tab", "secrets"),
+            ("q", "quit"),
+        ],
+        (_, Panel::Secrets) if app.drilled => &[
+            ("e", "replace value"),
+            ("r", "remove"),
+            ("esc", "back"),
+            ("tab", "sandboxes"),
+            ("q", "quit"),
+        ],
+        (_, Panel::Network) if app.drilled => &[
+            ("a", "allow host"),
+            ("b", "block host"),
+            ("esc", "back"),
+            ("tab", "policy"),
+            ("q", "quit"),
+        ],
         (_, Panel::Policy) => &[
             ("↑↓", "select"),
+            ("enter", "open"),
+            ("/", "filter"),
             ("a", "allow"),
             ("b", "block"),
             ("r", "remove rule"),
@@ -901,8 +1204,10 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
         ],
         (_, Panel::Secrets) => &[
             ("↑↓", "select"),
+            ("enter", "open"),
+            ("/", "filter"),
             ("n", "new secret"),
-            ("enter", "replace value"),
+            ("e", "replace value"),
             ("r", "remove"),
             ("tab", "sandboxes"),
             ("?", "help"),
@@ -910,6 +1215,8 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
         ],
         (_, Panel::Network) => &[
             ("↑↓", "select"),
+            ("enter", "open"),
+            ("/", "filter"),
             ("a", "allow host"),
             ("b", "block host"),
             ("tab", "policy"),
@@ -963,29 +1270,30 @@ fn confirm(f: &mut Frame, area: Rect, title: &str, text: &str) {
 
 fn help(f: &mut Frame, area: Rect) {
     let rows: &[(&str, &str)] = &[
+        ("Every tab", ""),
+        ("  ↑↓ / jk", "select a row"),
+        ("  enter", "open it: every field, and its keys"),
+        ("  /", "filter the list; enter keeps it, esc clears it"),
+        ("  esc", "back: out of a row, then off the filter"),
+        ("  tab", "next: Sandboxes, Network, Policy, Secrets"),
         ("Sandboxes", ""),
-        ("  ←↑↓→ / hjkl", "select a sandbox"),
-        ("  enter", "attach to its agent (starts it if needed)"),
+        ("  a", "attach to its agent (starts it if needed)"),
         ("  x", "open a shell in it"),
-        ("  i", "details: how it was made, what can change"),
-        ("    p / u", "in details: publish or unpublish a port"),
+        ("    p / u", "opened: publish or unpublish a port"),
         ("  s", "start or stop it"),
         ("  c", "create a sandbox and attach"),
         ("  r", "remove it"),
         ("Network", ""),
-        ("  ↑↓ / jk", "select a connection"),
         ("  a / b", "allow or block its host for every sandbox"),
         ("Policy", ""),
-        ("  ↑↓ / jk", "select a rule"),
         ("  a / b", "allow or block hosts you type"),
         ("  r", "remove the selected rule"),
         ("Secrets", ""),
         ("  n", "store a key for one sandbox or all"),
         ("  ", "  a known service, or any API (custom)"),
-        ("  enter", "replace the selected secret's value"),
+        ("  e", "replace the selected secret's value"),
         ("  r", "remove the selected secret"),
         ("Anywhere", ""),
-        ("  tab", "next: Sandboxes, Network, Policy, Secrets"),
         ("  ?", "this help"),
         ("  q, ctrl-c", "quit (sandboxes keep running)"),
     ];
@@ -1102,12 +1410,30 @@ fn state_label(s: State) -> &'static str {
     }
 }
 
+/// Published ports for a list cell: `host→sandbox`, the address only when
+/// it is not loopback, the port the OS picked when the host port was 0.
 fn ports(s: &Sandbox) -> String {
     if s.ports.is_empty() {
-        return "no published ports".into();
+        return "—".into();
     }
-    let list: Vec<String> = s.ports.iter().map(crate::ports::display).collect();
-    format!("ports {}", list.join(", "))
+    let list: Vec<String> = s
+        .ports
+        .iter()
+        .map(|p| {
+            let host = if p.host_port == 0 {
+                p.bound_port
+            } else {
+                p.host_port
+            };
+            let ip = if p.host_ip.is_empty() || p.host_ip == "127.0.0.1" {
+                String::new()
+            } else {
+                format!("{}:", p.host_ip)
+            };
+            format!("{ip}{host}→{}", p.sandbox_port)
+        })
+        .collect();
+    list.join(", ")
 }
 
 /// `then` to `now`, both Unix seconds, as "5s", "3m", "2h", "4d".
@@ -1142,16 +1468,6 @@ fn home_relative(path: &str) -> String {
         },
         _ => path.to_owned(),
     }
-}
-
-/// Keeps the end of `s` (the interesting part of a path) within `width`.
-pub fn shorten(s: &str, width: usize) -> String {
-    let n = s.chars().count();
-    if n <= width || width < 2 {
-        return s.to_owned();
-    }
-    let tail: String = s.chars().skip(n - (width - 1)).collect();
-    format!("…{tail}")
 }
 
 #[cfg(test)]
@@ -1198,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn cards_show_state_usage_and_a_dash_without_stats() {
+    fn the_sandbox_list_shows_state_usage_and_a_dash_without_stats() {
         let mut app = App::new("/".into());
         app.set_sandboxes(vec![
             sandbox("1", "app-claude", State::Running),
@@ -1212,14 +1528,15 @@ mod tests {
         };
         app.set_stats(vec![("1".into(), g(0, 100))]);
         app.set_stats(vec![("1".into(), g(50, 200))]);
-        let out = render(&app, 100, 24);
+        let out = render(&app, 140, 24);
         assert!(out.contains("app-claude"), "{out}");
         assert!(out.contains("running"), "{out}");
         assert!(out.contains(" 50%"), "{out}");
         assert!(out.contains("1.0G / 2.0G"), "{out}");
         assert!(out.contains("old-codex"), "{out}");
         assert!(out.contains("stopped"), "{out}");
-        assert!(out.contains("CPU  —"), "{out}");
+        assert!(out.contains("— / 2.0G"), "{out}");
+        assert!(out.contains("NAME") && out.contains("WORKSPACE"), "{out}");
         assert!(out.contains("1 running · 2 total"), "{out}");
     }
 
@@ -1433,8 +1750,6 @@ mod tests {
         assert_eq!(age(10, 0), "0s");
         assert_eq!(bytes(512 << 20), "512M");
         assert_eq!(bytes(3 << 29), "1.5G");
-        assert_eq!(shorten("/a/very/long/path", 8), "…ng/path");
-        assert_eq!(shorten("/short", 8), "/short");
     }
 
     #[test]
@@ -1475,7 +1790,7 @@ mod tests {
         );
         let out = render(&app, 110, 50);
         for want in [
-            "app-claude · details",
+            "╭ app-claude ─",
             "Resources   fixed at creation",
             "Workspace   fixed at creation",
             "Ports   changeable: p publish · u unpublish",
@@ -1484,7 +1799,7 @@ mod tests {
             "balanced (global, every sandbox)",
             "this sandbox, env GH_TOKEN",
             "CPU now",
-            "p publish port",
+            "p publish",
         ] {
             assert!(out.contains(want), "missing {want:?} in\n{out}");
         }
@@ -1524,5 +1839,36 @@ mod tests {
         // However far PgDn went, one PgUp moves back up at once.
         app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), now);
         assert_ne!(render(&app, 110, 24), end);
+    }
+
+    #[test]
+    fn a_filter_shows_matching_rows_and_says_how_many() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let now = std::time::Instant::now();
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![
+            sandbox("1", "app-claude", State::Running),
+            sandbox("2", "old-codex", State::Stopped),
+        ]);
+        for c in ['/', 'C', 'O', 'D'] {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        let out = render(&app, 140, 24);
+        assert!(out.contains("/COD▏  1 of 2"), "{out}");
+        assert!(
+            out.contains("old-codex") && !out.contains("app-claude"),
+            "{out}"
+        );
+        assert_eq!(
+            app.selected().unwrap().id,
+            "2",
+            "selection moves onto a shown row"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        let out = render(&app, 140, 24);
+        assert!(
+            out.contains("app-claude") && !out.contains(" of 2"),
+            "{out}"
+        );
     }
 }

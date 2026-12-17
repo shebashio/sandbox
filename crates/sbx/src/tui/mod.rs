@@ -9,6 +9,7 @@
 //! `shell`, `run`), exactly as if typed, and take it back when it exits.
 
 mod app;
+mod logo;
 pub(crate) mod ui;
 
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ const REFRESH: Duration = Duration::from_secs(1);
 const SECRETS_EVERY: u32 = 5;
 const LOG_RETRY: Duration = Duration::from_secs(2);
 /// Redraws this often anyway, so ages tick and toasts expire.
-const REDRAW: Duration = Duration::from_millis(500);
+const REDRAW: Duration = Duration::from_millis(80);
 
 enum Msg {
     Snapshot(Vec<Sandbox>, Vec<(String, GuestStats)>),
@@ -126,7 +127,6 @@ async fn event_loop(
     let mut redraw = tokio::time::interval(REDRAW);
     loop {
         let size = terminal.size()?;
-        app.columns = ui::columns(size.width);
         app.details_height = ui::details_height(size.height);
         terminal.draw(|f| ui::draw(f, app, Instant::now()))?;
         tokio::select! {
