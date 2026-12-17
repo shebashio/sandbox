@@ -576,6 +576,7 @@ impl Secrets for Api {
             .set_custom_secret(&r.hosts, &r.env, &r.headers, &r.sandbox, r.value, r.force)
             .await?;
         Ok(Response::new(SetCustomSecretResponse {
+            blocked: self.d.blocked_hosts(&record),
             replaced,
             name: record.name(),
             hosts: record.hosts.iter().map(ToString::to_string).collect(),

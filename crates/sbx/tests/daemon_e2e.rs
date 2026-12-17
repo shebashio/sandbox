@@ -1507,6 +1507,8 @@ async fn custom_secrets_go_only_to_their_hosts_and_headers() {
     assert!(!r.replaced);
     assert_eq!(r.name, "custom:EXAMPLE_KEY");
     assert_eq!(r.hosts, ["api.example.com", "**.svc.example.org"]);
+    // No policy yet: a secret never opens a host, so both are reported.
+    assert_eq!(r.blocked, ["api.example.com", "**.svc.example.org"]);
     assert_eq!(r.headers, ["x-api-key"]);
     let placeholder = r.placeholder.clone();
     assert!(placeholder.starts_with("sbx-cs-"), "{placeholder}");
@@ -1523,13 +1525,42 @@ async fn custom_secrets_go_only_to_their_hosts_and_headers() {
     let r = sec
         .set_custom(SetCustomSecretRequest {
             force: true,
-            ..again
+            ..again.clone()
         })
         .await
         .unwrap()
         .into_inner();
     assert!(r.replaced);
     assert_eq!(r.placeholder, placeholder);
+
+    // Allowing one host takes it off the blocked list; the wildcard is
+    // still blocked under `balanced`.
+    {
+        use sbx_proto::v1::{AddRulesRequest, Decision, InitPolicyRequest};
+        let p = &mut h.client.policies;
+        p.init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+        p.add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["api.example.com".into()],
+            sandbox: String::new(),
+        })
+        .await
+        .unwrap();
+    }
+    let sec = &mut h.client.secrets;
+    let r = sec
+        .set_custom(SetCustomSecretRequest {
+            force: true,
+            ..again.clone()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(r.blocked, ["**.svc.example.org"]);
 
     // The sandbox sees the placeholder in the variable, never the value.
     let s = h

@@ -1033,6 +1033,17 @@ impl Daemon {
         Ok((record, replaced))
     }
 
+    /// A custom secret's hosts that the network policy blocks for its scope
+    /// (its sandbox's rules, or the global ones): the secret never opens a
+    /// host, so it is not used for these until they are allowed.
+    pub fn blocked_hosts(&self, secret: &CustomSecret) -> Vec<String> {
+        secret.blocked_hosts(|dest| {
+            self.policy
+                .check(dest, sbx_gateway::HTTPS_PORT, secret.sandbox.as_deref())
+                .allowed
+        })
+    }
+
     pub async fn remove_secret(&self, service: &str, sandbox: &str) -> Result<()> {
         if let Some(env) = service.strip_prefix(custom_secrets::PREFIX) {
             return self.remove_custom_secret(env, sandbox).await;

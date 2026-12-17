@@ -78,6 +78,28 @@ impl CustomSecret {
         }
     }
 
+    /// Its host patterns that `allowed` refuses. An exact host is checked as
+    /// it is; a wildcard by one host under it, so a policy that allows the
+    /// wildcard (or a wider one) passes and one that allows only some names
+    /// under it is reported.
+    pub fn blocked_hosts(&self, allowed: impl Fn(&Destination) -> bool) -> Vec<String> {
+        self.hosts
+            .iter()
+            .filter(|r| {
+                let host = match &r.target {
+                    Target::Host(HostPattern::Exact(h)) => h.clone(),
+                    Target::Host(HostPattern::OneLevel(s) | HostPattern::AnyDepth(s)) => {
+                        format!("{WILDCARD_PROBE}.{s}")
+                    }
+                    // parse_hosts admits names only.
+                    Target::All | Target::Net(_) => return false,
+                };
+                !allowed(&Destination::Host(host))
+            })
+            .map(ToString::to_string)
+            .collect()
+    }
+
     /// Whether it is sent to `host` (on the HTTPS port).
     pub fn sends_to(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -87,6 +109,9 @@ impl CustomSecret {
             .any(|r| r.matches(&dest, Some(HTTPS_PORT)))
     }
 }
+
+/// The label a wildcard host is checked with against the network policy.
+const WILDCARD_PROBE: &str = "sbx-policy-check";
 
 pub fn name(env: &str) -> String {
     format!("{PREFIX}{env}")
@@ -562,5 +587,28 @@ mod tests {
         assert!(!custom.remove(&store, &Scope::Global, "API_KEY").unwrap());
         assert!(store.list().unwrap().is_empty());
         assert!(custom.all().is_empty());
+    }
+
+    #[test]
+    fn blocked_hosts_checks_exact_hosts_and_one_host_under_a_wildcard() {
+        let secret = CustomSecret {
+            sandbox: None,
+            env: "TOKEN".into(),
+            hosts: parse_hosts(&[
+                "api.example.com".into(),
+                "*.example.org".into(),
+                "**.example.net".into(),
+            ])
+            .unwrap(),
+            headers: Vec::new(),
+            placeholder: "sbx-cs-0".into(),
+        };
+        let allow: Vec<Resource> = ["api.example.com", "**.example.net"]
+            .map(|r| r.parse().unwrap())
+            .to_vec();
+        let blocked = secret.blocked_hosts(|d| allow.iter().any(|r| r.matches(d, Some(443))));
+        assert_eq!(blocked, ["*.example.org"]);
+        assert!(secret.blocked_hosts(|_| true).is_empty());
+        assert_eq!(secret.blocked_hosts(|_| false).len(), 3);
     }
 }

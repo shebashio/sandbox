@@ -258,7 +258,28 @@ async fn set_custom(
         r.hosts.join(", "),
         r.headers.join(", "),
     );
+    let sandbox = (!req.sandbox.is_empty()).then_some(req.sandbox.as_str());
+    for line in blocked_warning(&r.blocked, sandbox) {
+        eprintln!("{line}");
+    }
     Ok(0)
+}
+
+/// The warning for hosts the network policy blocks: a secret never opens a
+/// host, so sandboxes cannot reach them and the value is not used there.
+fn blocked_warning(blocked: &[String], sandbox: Option<&str>) -> Vec<String> {
+    if blocked.is_empty() {
+        return Vec::new();
+    }
+    let scope = sandbox.map_or_else(String::new, |s| format!(" --sandbox {s}"));
+    vec![
+        format!(
+            "warning: the network policy blocks {}, so sandboxes cannot reach it and the \
+             secret is not used there. A secret never allows a host; to allow it:",
+            blocked.join(", ")
+        ),
+        format!("  sbx policy allow network {}{scope}", blocked.join(",")),
+    ]
 }
 
 /// Stdin as a value: everything, without its final newline.
@@ -488,5 +509,24 @@ mod tests {
         let t = table(&r);
         assert!(t.contains("(services: openai)"), "{t}");
         assert!(t.contains("sbx secret set-custom"), "{t}");
+    }
+
+    #[test]
+    fn blocked_hosts_warn_with_the_command_that_allows_them() {
+        assert!(blocked_warning(&[], None).is_empty());
+        let lines = blocked_warning(&["api.example.com".into(), "*.example.org".into()], None);
+        assert!(
+            lines[0]
+                .starts_with("warning: the network policy blocks api.example.com, *.example.org")
+        );
+        assert_eq!(
+            lines[1],
+            "  sbx policy allow network api.example.com,*.example.org"
+        );
+        let lines = blocked_warning(&["api.example.com".into()], Some("web"));
+        assert_eq!(
+            lines[1],
+            "  sbx policy allow network api.example.com --sandbox web"
+        );
     }
 }
