@@ -6,15 +6,21 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use sbx_proto::v1::{
-    Decision, GuestStats, ListSecretsResponse, LogEntry, Policy, PolicyRule, Sandbox, ServiceInfo,
-    State, StoredSecret,
+    Decision, GuestStats, ListSecretsResponse, LogEntry, NamedPolicy, Policy, PolicyRule,
+    PublishedPort, Sandbox, ServiceInfo, State, StoredSecret,
 };
+
+use crate::inspect::Inspection;
+use crate::ports::display as port_display;
 
 /// Templates the create form offers, agents first.
 pub const TEMPLATES: [&str; 4] = ["claude", "codex", "gemini", "base"];
 
 /// Network log entries kept; the oldest go first.
 pub const MAX_LOG: usize = 500;
+
+/// Live CPU and memory rows the details view adds under Resources.
+pub const LIVE_ROWS: usize = 2;
 
 const INFO_FOR: Duration = Duration::from_secs(4);
 const ERROR_FOR: Duration = Duration::from_secs(10);
@@ -35,9 +41,13 @@ impl Panel {
         Panel::Secrets,
     ];
 
+    fn index(self) -> usize {
+        Self::ORDER.iter().position(|p| *p == self).unwrap_or(0)
+    }
+
     fn next(self, forward: bool) -> Self {
         let n = Self::ORDER.len();
-        let i = Self::ORDER.iter().position(|p| *p == self).unwrap_or(0);
+        let i = self.index();
         Self::ORDER[if forward {
             (i + 1) % n
         } else {
@@ -46,34 +56,56 @@ impl Panel {
     }
 }
 
-/// The rule form's fields, in tab order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleField {
-    Resource,
-    Scope,
-}
-
-/// Adding allow or deny rules on the Policy panel: what they cover, as
-/// `sbx policy allow|deny network` takes it, and for which sandbox (or all).
+/// Adding allow or deny rules to the custom policy opened on the Policy
+/// tab, as `sbx policy allow|deny network --policy NAME` takes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleForm {
     pub allow: bool,
     /// One or more resources, separated by commas or spaces.
     pub resources: String,
-    /// (sandbox id, label); an empty id is every sandbox.
-    pub scopes: Vec<(String, String)>,
-    pub scope: usize,
-    pub field: RuleField,
+    /// The policy they go into, fixed when the form opened.
+    pub policy: String,
 }
 
-impl RuleForm {
-    pub fn scope(&self) -> (&str, &str) {
-        self.scopes
-            .get(self.scope)
-            .map_or(("", GLOBAL_SCOPE), |(id, label)| {
-                (id.as_str(), label.as_str())
-            })
+/// A new custom policy: its name, and the policy it copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyForm {
+    pub name: String,
+    /// Every policy there is to copy, built-ins first.
+    pub froms: Vec<String>,
+    pub from: usize,
+}
+
+impl PolicyForm {
+    pub fn from(&self) -> &str {
+        self.froms.get(self.from).map_or("", String::as_str)
     }
+}
+
+/// Swapping the policy of the sandbox the details view shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyPick {
+    /// What it uses now; empty for none.
+    pub current: String,
+    pub names: Vec<String>,
+    pub at: usize,
+}
+
+impl PolicyPick {
+    pub fn name(&self) -> &str {
+        self.names.get(self.at).map_or("", String::as_str)
+    }
+}
+
+/// Everything the Policy tab shows, as the daemon has it now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PolicySnapshot {
+    /// The default policy's rules and every sandbox's own.
+    pub whole: Policy,
+    /// Every policy, built-ins first.
+    pub list: Vec<NamedPolicy>,
+    /// Each policy's rules, by name.
+    pub rules: BTreeMap<String, Vec<PolicyRule>>,
 }
 
 /// A secret's value while it is typed and sent. Its `Debug` never shows
@@ -235,11 +267,18 @@ pub enum Field {
     Template,
     Workspace,
     Name,
+    Policy,
     Clone,
 }
 
 impl Field {
-    const ORDER: [Field; 4] = [Field::Template, Field::Workspace, Field::Name, Field::Clone];
+    const ORDER: [Field; 5] = [
+        Field::Template,
+        Field::Workspace,
+        Field::Name,
+        Field::Policy,
+        Field::Clone,
+    ];
 
     fn step(self, forward: bool) -> Self {
         let i = Self::ORDER.iter().position(|f| *f == self).unwrap_or(0);
@@ -257,6 +296,11 @@ pub struct CreateForm {
     pub template: usize,
     pub workspace: String,
     pub name: String,
+    /// Policies to choose from; the first, empty, is the default.
+    pub policies: Vec<String>,
+    pub policy: usize,
+    /// The default policy's name, to show the first choice by.
+    pub default_policy: String,
     pub clone: bool,
     pub field: Field,
 }
@@ -267,9 +311,17 @@ impl CreateForm {
             template: 0,
             workspace,
             name: String::new(),
+            policies: vec![String::new()],
+            policy: 0,
+            default_policy: String::new(),
             clone: false,
             field: Field::Template,
         }
+    }
+
+    /// The policy chosen; empty for the default.
+    pub fn policy(&self) -> &str {
+        self.policies.get(self.policy).map_or("", String::as_str)
     }
 
     pub fn template(&self) -> &'static str {
@@ -290,6 +342,10 @@ impl CreateForm {
             args.push("--name".into());
             args.push(self.name.clone());
         }
+        if !self.policy().is_empty() {
+            args.push("--policy".into());
+            args.push(self.policy().to_owned());
+        }
         if self.clone {
             args.push("--clone".into());
         }
@@ -297,9 +353,50 @@ impl CreateForm {
     }
 }
 
+/// A published port's identity: host address, host port (0 when the OS
+/// picks it) and sandbox port.
+pub type PortKey = (String, u32, u32);
+
+fn port_key(p: &PublishedPort) -> PortKey {
+    (p.host_ip.clone(), p.host_port, p.sandbox_port)
+}
+
+/// What the details view is doing besides showing a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailsSub {
+    None,
+    /// Typing a port spec to publish.
+    Publish(String),
+    /// About to unpublish `spec`, which takes these ports away.
+    ConfirmUnpublish {
+        spec: String,
+        ports: Vec<String>,
+    },
+    /// Choosing another policy for the sandbox.
+    PickPolicy(PolicyPick),
+    /// About to swap its policy from `from` to `to`.
+    ConfirmPolicy {
+        from: String,
+        to: String,
+    },
+}
+
+/// One sandbox's settings, opened with `i`. Port actions go to `id`, the
+/// sandbox opened, whatever is selected behind it since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailsView {
+    pub id: String,
+    pub name: String,
+    pub port_pick: Option<PortKey>,
+    /// Lines scrolled past, for terminals too short to show it all.
+    pub scroll: u16,
+    pub sub: DetailsSub,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
     None,
+    Details(DetailsView),
     Help,
     ConfirmQuit,
     ConfirmRemove {
@@ -319,13 +416,23 @@ pub enum Modal {
         id: String,
         summary: String,
     },
-    /// A global allow or deny rule for one literal destination, shown in
-    /// full before it is saved.
+    /// An allow or deny rule for one literal destination seen on the
+    /// Network tab, shown in full before it is saved: into the custom
+    /// policy the sandbox uses, else as a rule for that sandbox only.
     ConfirmRule {
         allow: bool,
         resource: String,
         seen_from: String,
+        sandbox_id: String,
+        /// The custom policy it goes into; empty for the sandbox's own.
+        policy: String,
     },
+    NewPolicy(PolicyForm),
+    ConfirmDefault {
+        name: String,
+        previous: String,
+    },
+    ConfirmDeletePolicy(String),
 }
 
 /// What the event loop is to do after a key.
@@ -342,8 +449,6 @@ pub enum Action {
     Shell(String),
     /// `sbx run` with these arguments.
     Create(Vec<String>),
-    Allow(String),
-    Deny(String),
     /// Store a secret; `sandbox` empty for every sandbox. `replace` when
     /// one is already stored there.
     SetSecret {
@@ -366,13 +471,36 @@ pub enum Action {
         service: String,
         sandbox: String,
     },
-    /// Add rules from the Policy panel; `sandbox` empty for every sandbox.
+    /// Add rules to a custom policy, or to one sandbox (by id) on top of
+    /// its policy; exactly one is set.
     AddRules {
         decision: Decision,
         resources: Vec<String>,
         sandbox: String,
+        policy: String,
     },
     RemoveRule(String),
+    CreatePolicy {
+        name: String,
+        from: String,
+    },
+    DeletePolicy(String),
+    /// Give the sandbox with this id a policy; an empty id makes it the
+    /// default.
+    UsePolicy {
+        name: String,
+        sandbox: String,
+    },
+    /// Publish one port spec on the sandbox with this id.
+    PublishPort {
+        id: String,
+        spec: String,
+    },
+    /// Stop publishing what `spec` names on the sandbox with this id.
+    UnpublishPort {
+        id: String,
+        spec: String,
+    },
     Quit,
 }
 
@@ -431,18 +559,34 @@ pub struct App {
     pub busy: HashMap<String, &'static str>,
     /// Why the last refresh failed, while it keeps failing.
     pub offline: Option<String>,
-    /// Cards per row, as last drawn; ↑↓ move by this much.
-    pub columns: usize,
+    /// The current tab shows its selected row in full rather than the
+    /// list (k9s-style: enter drills in, esc comes back). The Sandboxes
+    /// tab drills into [`Modal::Details`] instead.
+    pub drilled: bool,
+    /// Each tab's `/` filter, by [`Panel::index`]; empty shows every row.
+    filters: [String; 4],
+    /// The `/` prompt is open: keys type into the current tab's filter.
+    pub filtering: bool,
+    /// Lines the details view shows at once, as last drawn.
+    pub details_height: u16,
     /// Stored secrets (never values), and the services one can be stored for.
     pub secrets: Vec<StoredSecret>,
     pub services: Vec<ServiceInfo>,
     /// The selected secret, by identity, for the same reason as `log_pick`.
     secret_pick: Option<SecretKey>,
-    /// The egress policy, once fetched; its preset is empty when none has
-    /// been chosen.
-    pub policy: Option<Policy>,
+    /// The egress policies, once fetched.
+    pub policy: Option<PolicySnapshot>,
+    /// The selected policy on the Policy tab's list, by name.
+    policy_pick: Option<String>,
+    /// The policy opened from that list: the tab lists its rules.
+    pub policy_open: Option<String>,
     /// The selected rule, by id.
     rule_pick: Option<String>,
+    /// The latest inspection of the sandbox the details view shows, by
+    /// its id, or why it could not be had.
+    pub details: Option<(String, Result<Inspection, String>)>,
+    /// When the dashboard opened: the header's mark spins from here.
+    pub started: Instant,
     cwd: String,
 }
 
@@ -460,25 +604,120 @@ impl App {
             toast: None,
             busy: HashMap::new(),
             offline: None,
-            columns: 1,
+            drilled: false,
+            filters: Default::default(),
+            filtering: false,
+            details_height: u16::MAX,
             secrets: Vec::new(),
             services: Vec::new(),
             secret_pick: None,
             policy: None,
+            policy_pick: None,
+            policy_open: None,
             rule_pick: None,
+            details: None,
+            started: Instant::now(),
             cwd,
         }
     }
 
+    /// The selected sandbox, if the filter shows it: keys never act on a
+    /// row the user cannot see.
     pub fn selected(&self) -> Option<&Sandbox> {
-        self.sandboxes.get(self.selected)
+        self.sandboxes
+            .get(self.selected)
+            .filter(|s| self.shows_sandbox(s))
+    }
+
+    /// The current tab's filter.
+    pub fn filter(&self) -> &str {
+        &self.filters[self.panel.index()]
+    }
+
+    fn shows(&self, panel: Panel, fields: &[&str]) -> bool {
+        let f = self.filters[panel.index()].trim().to_lowercase();
+        f.is_empty() || fields.iter().any(|v| v.to_lowercase().contains(&f))
+    }
+
+    fn shows_sandbox(&self, s: &Sandbox) -> bool {
+        let ports: Vec<String> = s.ports.iter().map(port_display).collect();
+        self.shows(
+            Panel::Sandboxes,
+            &[
+                &s.name,
+                crate::state_name(s.state),
+                &s.template,
+                &s.workspace,
+                &ports.join(" "),
+            ],
+        )
+    }
+
+    /// The sandboxes the filter shows, with where each is in the full list.
+    pub fn sandbox_rows(&self) -> Vec<(usize, &Sandbox)> {
+        self.sandboxes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.shows_sandbox(s))
+            .collect()
+    }
+
+    /// Where the selected sandbox is among the rows shown.
+    pub fn sandbox_row(&self) -> Option<usize> {
+        self.sandbox_rows()
+            .iter()
+            .position(|(i, _)| *i == self.selected)
+    }
+
+    /// After the filter changed: a selection it hid moves to the first row
+    /// it shows.
+    fn refilter(&mut self) {
+        if self.panel == Panel::Sandboxes
+            && self.selected().is_none()
+            && let Some((i, _)) = self.sandbox_rows().first()
+        {
+            self.selected = *i;
+        }
+    }
+
+    /// Keys while the `/` prompt is open.
+    fn on_filter_key(&mut self, k: KeyEvent, now: Instant) -> Action {
+        let f = &mut self.filters[self.panel.index()];
+        match k.code {
+            KeyCode::Esc => {
+                f.clear();
+                self.filtering = false;
+            }
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Backspace => {
+                f.pop();
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => f.clear(),
+            KeyCode::Char(c) if !c.is_control() && !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                f.push(c);
+            }
+            // Arrows still move through what the filter shows.
+            KeyCode::Up | KeyCode::Down => return self.on_panel_key(k.code, now),
+            _ => {}
+        }
+        self.refilter();
+        Action::None
+    }
+
+    fn on_panel_key(&mut self, code: KeyCode, now: Instant) -> Action {
+        match self.panel {
+            Panel::Sandboxes => self.on_sandbox_key(code, now),
+            Panel::Network => self.on_network_key(code, now),
+            Panel::Policy => self.on_policy_key(code, now),
+            Panel::Secrets => self.on_secrets_key(code, now),
+        }
     }
 
     /// A new list from the daemon. Keeps the same sandbox selected when it
     /// is still there, and clamps the selection when the list shrank.
     pub fn set_sandboxes(&mut self, mut list: Vec<Sandbox>) {
         list.sort_by(|a, b| a.name.cmp(&b.name));
-        let keep = self.selected().map(|s| s.id.clone());
+        let keep = self.sandboxes.get(self.selected).map(|s| s.id.clone());
         self.sandboxes = list;
         if let Some(id) = keep
             && let Some(i) = self.sandboxes.iter().position(|s| s.id == id)
@@ -531,18 +770,129 @@ impl App {
         }
     }
 
-    /// The policy, as the daemon has it now.
-    pub fn set_policy(&mut self, p: Policy) {
+    /// The policies, as the daemon has them now. A policy that went away
+    /// takes its open view with it.
+    pub fn set_policies(&mut self, p: PolicySnapshot) {
+        if let Some(open) = &self.policy_open
+            && !p.list.iter().any(|n| &n.name == open)
+        {
+            self.policy_open = None;
+            self.drilled &= self.panel != Panel::Policy;
+        }
+        if let Some(pick) = &self.policy_pick
+            && !p.list.iter().any(|n| &n.name == pick)
+        {
+            self.policy_pick = None;
+        }
+        self.policy = Some(p);
         if let Some(pick) = &self.rule_pick
-            && !p.rules.iter().any(|r| &r.id == pick)
+            && !self.all_rules().iter().any(|r| &r.id == pick)
         {
             self.rule_pick = None;
         }
-        self.policy = Some(p);
     }
 
-    pub fn rules(&self) -> &[PolicyRule] {
-        self.policy.as_ref().map_or(&[], |p| p.rules.as_slice())
+    /// Every policy, as listed by the daemon.
+    pub fn policies(&self) -> &[NamedPolicy] {
+        self.policy.as_ref().map_or(&[], |p| p.list.as_slice())
+    }
+
+    /// The default policy, if there is one.
+    pub fn default_policy(&self) -> Option<&NamedPolicy> {
+        self.policies().iter().find(|p| p.default)
+    }
+
+    fn named(&self, name: &str) -> Option<&NamedPolicy> {
+        self.policies().iter().find(|p| p.name == name)
+    }
+
+    /// The policies the Policy tab's filter shows (when none is open).
+    pub fn policy_rows(&self) -> Vec<&NamedPolicy> {
+        self.policies()
+            .iter()
+            .filter(|p| {
+                self.shows(
+                    Panel::Policy,
+                    &[
+                        &p.name,
+                        if p.builtin { "built-in" } else { "custom" },
+                        &p.from,
+                        &p.sandboxes.join(" "),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// Where the selected policy is in the list, if one is selected.
+    pub fn policy_selected(&self) -> Option<usize> {
+        let pick = self.policy_pick.as_ref()?;
+        self.policy_rows().iter().position(|p| &p.name == pick)
+    }
+
+    /// The selected policy, if the filter shows it.
+    pub fn picked_policy(&self) -> Option<&NamedPolicy> {
+        self.policy_selected()
+            .and_then(|i| self.policy_rows().get(i).copied())
+    }
+
+    /// The policy opened on the Policy tab.
+    pub fn opened_policy(&self) -> Option<&NamedPolicy> {
+        self.named(self.policy_open.as_deref()?)
+    }
+
+    /// The open policy's rules, then the own rules of each sandbox that
+    /// uses it: everything in force for those sandboxes.
+    fn all_rules(&self) -> Vec<&PolicyRule> {
+        let (Some(p), Some(open)) = (&self.policy, &self.policy_open) else {
+            return Vec::new();
+        };
+        let users: Vec<&str> = self
+            .sandboxes
+            .iter()
+            .filter(|s| &s.policy == open)
+            .map(|s| s.id.as_str())
+            .collect();
+        p.rules
+            .get(open)
+            .into_iter()
+            .flatten()
+            .chain(
+                p.whole
+                    .rules
+                    .iter()
+                    .filter(|r| users.contains(&r.sandbox_id.as_str())),
+            )
+            .collect()
+    }
+
+    /// The rules the Policy tab's filter shows, for the open policy.
+    pub fn rules(&self) -> Vec<&PolicyRule> {
+        self.all_rules()
+            .into_iter()
+            .filter(|r| {
+                let decision = if r.decision == i32::from(Decision::Deny) {
+                    "deny"
+                } else {
+                    "allow"
+                };
+                self.shows(
+                    Panel::Policy,
+                    &[&r.id, decision, &r.resource, &r.origin, &rule_scope(r)],
+                )
+            })
+            .collect()
+    }
+
+    /// How many rules the open policy has, filter or not.
+    pub fn rule_total(&self) -> usize {
+        self.all_rules().len()
+    }
+
+    /// The selected rule, if the filter shows it.
+    pub fn picked_rule(&self) -> Option<&PolicyRule> {
+        self.rule_selected()
+            .and_then(|i| self.rules().get(i).copied())
     }
 
     /// Where the selected rule is in the list, if one is selected.
@@ -551,31 +901,35 @@ impl App {
         self.rules().iter().position(|r| &r.id == pick)
     }
 
-    /// The scopes a form offers: every sandbox, then every sandbox at once
-    /// last. A new entry starts at the sandbox selected on the Sandboxes
-    /// panel, the narrowest choice.
-    fn scope_choices(&self) -> (Vec<(String, String)>, usize) {
-        let mut scopes: Vec<(String, String)> = self
-            .sandboxes
-            .iter()
-            .map(|s| (s.id.clone(), s.name.clone()))
-            .collect();
-        scopes.push((String::new(), GLOBAL_SCOPE.into()));
-        let at = self
-            .selected()
-            .and_then(|sel| scopes.iter().position(|(id, _)| *id == sel.id))
-            .unwrap_or(scopes.len() - 1);
-        (scopes, at)
-    }
-
     /// Where the selected secret is in the list, if one is selected.
     pub fn secret_selected(&self) -> Option<usize> {
         let pick = self.secret_pick.as_ref()?;
-        self.secrets.iter().position(|s| &secret_key(s) == pick)
+        self.secret_rows()
+            .iter()
+            .position(|s| &secret_key(s) == pick)
     }
 
-    fn picked_secret(&self) -> Option<&StoredSecret> {
-        self.secret_selected().and_then(|i| self.secrets.get(i))
+    pub fn picked_secret(&self) -> Option<&StoredSecret> {
+        self.secret_selected()
+            .and_then(|i| self.secret_rows().get(i).copied())
+    }
+
+    /// The secrets the Secrets tab's filter shows.
+    pub fn secret_rows(&self) -> Vec<&StoredSecret> {
+        self.secrets
+            .iter()
+            .filter(|s| {
+                self.shows(
+                    Panel::Secrets,
+                    &[
+                        &s.service,
+                        &scope_label(s),
+                        &s.env.join(" "),
+                        &s.hosts.join(" "),
+                    ],
+                )
+            })
+            .collect()
     }
 
     /// A form for a secret. A new one's scope starts at the sandbox
@@ -654,6 +1008,90 @@ impl App {
         }
     }
 
+    /// The sandbox the details view shows, if it is open.
+    pub fn details_id(&self) -> Option<&str> {
+        match &self.modal {
+            Modal::Details(v) => Some(&v.id),
+            _ => None,
+        }
+    }
+
+    /// The open sandbox and its policy, fresh from the daemon; kept only
+    /// while its details are open. Its secrets are the ones listed here.
+    pub fn set_details(&mut self, id: String, r: Result<(Sandbox, Policy), String>) {
+        if self.details_id() == Some(id.as_str()) {
+            let r = r.map(|(s, p)| Inspection::new(s, p, self.secrets.clone()));
+            self.details = Some((id, r));
+        }
+        let ports: Vec<PortKey> = self.details_ports().iter().map(port_key).collect();
+        if let Modal::Details(v) = &mut self.modal
+            && v.port_pick.as_ref().is_some_and(|k| !ports.contains(k))
+        {
+            v.port_pick = None;
+        }
+    }
+
+    /// The inspection for the open details view, if one has arrived.
+    pub fn inspection(&self) -> Option<&Inspection> {
+        let id = self.details_id()?;
+        match &self.details {
+            Some((at, Ok(i))) if at == id => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Why the open details view could not be refreshed, if it could not.
+    pub fn details_error(&self) -> Option<&str> {
+        let id = self.details_id()?;
+        match &self.details {
+            Some((at, Err(e))) if at == id => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Lines the details view of `id` draws: each section's title and
+    /// rows, a blank line between sections, and two live-usage rows.
+    pub fn details_lines(&self, id: &str) -> u16 {
+        let n = match &self.details {
+            Some((at, Ok(i))) if at == id => {
+                let all = crate::inspect::sections(i, crate::unix_now());
+                all.iter().map(|s| s.rows.len() + 1).sum::<usize>() + all.len() - 1 + LIVE_ROWS
+            }
+            _ => 1,
+        };
+        u16::try_from(n).unwrap_or(u16::MAX)
+    }
+
+    /// The open sandbox's published ports.
+    pub fn details_ports(&self) -> &[PublishedPort] {
+        self.details_id().map_or(&[], |id| self.ports_of(id))
+    }
+
+    /// A sandbox's published ports: from its inspection, else from the
+    /// sandbox list until the first inspection arrives. By id, because the
+    /// details view is out of `modal` while one of its keys is handled.
+    fn ports_of(&self, id: &str) -> &[PublishedPort] {
+        match &self.details {
+            Some((at, Ok(i))) if at == id => &i.sandbox.ports,
+            _ => self
+                .sandboxes
+                .iter()
+                .find(|s| s.id == id)
+                .map_or(&[], |s| &s.ports),
+        }
+    }
+
+    /// Where the selected port is in [`Self::details_ports`].
+    pub fn port_selected(&self) -> Option<usize> {
+        let Modal::Details(v) = &self.modal else {
+            return None;
+        };
+        let pick = v.port_pick.as_ref()?;
+        self.details_ports()
+            .iter()
+            .position(|p| &port_key(p) == pick)
+    }
+
     /// The daemon's aggregated log, fetched on (re)connecting: it replaces
     /// what is shown, so nothing is counted twice across a reconnect.
     pub fn replace_log(&mut self, entries: Vec<LogEntry>) {
@@ -707,13 +1145,25 @@ impl App {
         self.log_rows().iter().position(|e| &log_key(e) == pick)
     }
 
-    /// Log rows, most recently seen first.
+    /// Log rows before the filter.
+    pub fn log_total(&self) -> usize {
+        self.log.len()
+    }
+
+    /// Log rows the filter shows, most recently seen first.
     pub fn log_rows(&self) -> Vec<&LogEntry> {
         let mut rows: Vec<&LogEntry> = self.log.values().collect();
         rows.sort_by(|a, b| {
             b.last_seen_ms
                 .cmp(&a.last_seen_ms)
                 .then_with(|| a.host.cmp(&b.host))
+        });
+        rows.retain(|e| {
+            let verdict = if e.allowed { "allow" } else { "block" };
+            self.shows(
+                Panel::Network,
+                &[&e.sandbox_name, &target(e), verdict, &e.rule, &e.reason],
+            )
         });
         rows
     }
@@ -745,6 +1195,7 @@ impl App {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         match std::mem::replace(&mut self.modal, Modal::None) {
             Modal::None => {}
+            Modal::Details(view) => return self.on_details_key(view, k, ctrl_c, now),
             Modal::Help => return Action::None,
             Modal::ConfirmQuit => {
                 return if matches!(k.code, KeyCode::Char('y' | 'Y')) {
@@ -764,15 +1215,51 @@ impl App {
             Modal::Create(form) => return self.on_form_key(form, k, ctrl_c),
             Modal::Secret(form) => return self.on_secret_form_key(form, k, ctrl_c, now),
             Modal::ConfirmRule {
-                allow, resource, ..
+                allow,
+                resource,
+                seen_from,
+                sandbox_id,
+                policy,
             } => {
                 if matches!(k.code, KeyCode::Char('y' | 'Y')) {
-                    self.notify(format!("Saving a global rule for {resource}…"), now);
-                    return if allow {
-                        Action::Allow(resource)
+                    let into = if policy.is_empty() {
+                        seen_from
                     } else {
-                        Action::Deny(resource)
+                        policy.clone()
                     };
+                    self.notify(format!("Saving a rule for {resource} in {into}…"), now);
+                    return Action::AddRules {
+                        decision: if allow {
+                            Decision::Allow
+                        } else {
+                            Decision::Deny
+                        },
+                        resources: vec![resource],
+                        sandbox: if policy.is_empty() {
+                            sandbox_id
+                        } else {
+                            String::new()
+                        },
+                        policy,
+                    };
+                }
+                return Action::None;
+            }
+            Modal::NewPolicy(form) => return self.on_policy_form_key(form, k, ctrl_c, now),
+            Modal::ConfirmDefault { name, .. } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Making {name} the default…"), now);
+                    return Action::UsePolicy {
+                        name,
+                        sandbox: String::new(),
+                    };
+                }
+                return Action::None;
+            }
+            Modal::ConfirmDeletePolicy(name) => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Deleting {name}…"), now);
+                    return Action::DeletePolicy(name);
                 }
                 return Action::None;
             }
@@ -796,73 +1283,310 @@ impl App {
                 return Action::None;
             }
         }
+        if self.filtering && !ctrl_c {
+            return self.on_filter_key(k, now);
+        }
         if ctrl_c || k.code == KeyCode::Char('q') {
             self.modal = Modal::ConfirmQuit;
             return Action::None;
         }
+        // A row that went away (removed, aged out) takes its view with it.
+        self.drilled &= self.has_selection();
         match k.code {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.panel = self.panel.next(k.code == KeyCode::Tab);
+                self.drilled = false;
+                self.filtering = false;
+                self.refilter();
+                Action::None
+            }
+            // Esc backs out one level: the open row, then the filter, then
+            // the open policy.
+            KeyCode::Esc => {
+                if self.drilled {
+                    self.drilled = false;
+                } else if !self.filter().is_empty() {
+                    self.filters[self.panel.index()].clear();
+                    self.refilter();
+                } else if self.panel == Panel::Policy
+                    && let Some(open) = self.policy_open.take()
+                {
+                    self.policy_pick = Some(open);
+                    self.rule_pick = None;
+                }
+                Action::None
+            }
+            KeyCode::Char('/') if !self.drilled => {
+                self.filtering = true;
+                Action::None
+            }
+            // Drilled in, the row stays put: moving would change what the
+            // keys act on behind the user's back.
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Char('j' | 'k')
+                if self.drilled =>
+            {
+                Action::None
+            }
+            KeyCode::Enter
+                if !self.drilled && self.panel == Panel::Policy && self.policy_open.is_none() =>
+            {
+                if let Some(p) = self.picked_policy() {
+                    self.policy_open = Some(p.name.clone());
+                    self.filters[self.panel.index()].clear();
+                    self.rule_pick = None;
+                }
+                Action::None
+            }
+            KeyCode::Enter if !self.drilled && self.panel != Panel::Sandboxes => {
+                self.drilled = self.has_selection();
                 Action::None
             }
             KeyCode::Char('?') => {
                 self.modal = Modal::Help;
                 Action::None
             }
-            _ => match self.panel {
-                Panel::Sandboxes => self.on_sandbox_key(k.code, now),
-                Panel::Network => self.on_network_key(k.code, now),
-                Panel::Policy => self.on_policy_key(k.code, now),
-                Panel::Secrets => self.on_secrets_key(k.code, now),
-            },
+            _ => self.on_panel_key(k.code, now),
         }
     }
 
     fn on_sandbox_key(&mut self, code: KeyCode, now: Instant) -> Action {
-        let n = self.sandboxes.len();
-        let cols = self.columns.max(1);
+        let rows = self.sandbox_rows();
+        if let Some(i) = step(code, self.sandbox_row(), rows.len()) {
+            self.selected = rows[i].0;
+            return Action::None;
+        }
         match code {
-            KeyCode::Left | KeyCode::Char('h') => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('l') => {
-                self.selected = (self.selected + 1).min(n.saturating_sub(1));
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selected = self.selected.saturating_sub(cols);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected + cols < n {
-                    self.selected += cols;
-                }
-            }
-            KeyCode::Home => self.selected = 0,
-            KeyCode::End => self.selected = n.saturating_sub(1),
             KeyCode::Char('c') => {
-                self.modal = Modal::Create(CreateForm::new(self.cwd.clone()));
+                let mut form = CreateForm::new(self.cwd.clone());
+                form.policies
+                    .extend(self.policies().iter().map(|p| p.name.clone()));
+                form.default_policy = self
+                    .default_policy()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                self.modal = Modal::Create(form);
             }
-            KeyCode::Enter | KeyCode::Char('x' | 's' | 'r') => {
-                let Some(s) = self.selected().cloned() else {
-                    return Action::None;
-                };
-                if let Some(what) = self.busy.get(&s.id) {
-                    self.notify(format!("{} is {what}", s.name), now);
-                    return Action::None;
+            KeyCode::Enter => {
+                if let Some(s) = self.selected() {
+                    self.modal = Modal::Details(DetailsView {
+                        id: s.id.clone(),
+                        name: s.name.clone(),
+                        port_pick: None,
+                        scroll: 0,
+                        sub: DetailsSub::None,
+                    });
                 }
-                return match code {
-                    KeyCode::Enter => Action::Attach(s.id),
-                    KeyCode::Char('x') => Action::Shell(s.id),
-                    KeyCode::Char('r') => {
-                        self.modal = Modal::ConfirmRemove {
-                            id: s.id,
-                            name: s.name,
-                        };
-                        Action::None
-                    }
-                    _ => self.toggle(&s, now),
-                };
+            }
+            KeyCode::Char('a' | 'x' | 's' | 'r') => {
+                if let Some(s) = self.selected().cloned() {
+                    return self.on_sandbox_action(&s, code, now);
+                }
             }
             _ => {}
         }
         Action::None
+    }
+
+    /// `a` attach, `x` shell, `s` start/stop, `r` remove: from the list
+    /// or from inside the sandbox's details.
+    fn on_sandbox_action(&mut self, s: &Sandbox, code: KeyCode, now: Instant) -> Action {
+        if let Some(what) = self.busy.get(&s.id) {
+            self.notify(format!("{} is {what}", s.name), now);
+            return Action::None;
+        }
+        match code {
+            KeyCode::Char('a') => Action::Attach(s.id.clone()),
+            KeyCode::Char('x') => Action::Shell(s.id.clone()),
+            KeyCode::Char('r') => {
+                self.modal = Modal::ConfirmRemove {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                };
+                Action::None
+            }
+            KeyCode::Char('s') => self.toggle(s, now),
+            _ => Action::None,
+        }
+    }
+
+    /// Whether the current tab has a row selected to drill into.
+    fn has_selection(&self) -> bool {
+        match self.panel {
+            Panel::Sandboxes => self.selected().is_some(),
+            Panel::Network => self.log_selected().is_some(),
+            Panel::Policy if self.policy_open.is_some() => self.rule_selected().is_some(),
+            Panel::Policy => self.policy_selected().is_some(),
+            Panel::Secrets => self.secret_selected().is_some(),
+        }
+    }
+
+    /// Keys while the details view is open. It stays open after a port
+    /// action; Esc (or `i`) closes it.
+    fn on_details_key(
+        &mut self,
+        mut v: DetailsView,
+        k: KeyEvent,
+        ctrl_c: bool,
+        now: Instant,
+    ) -> Action {
+        let mut action = Action::None;
+        match std::mem::replace(&mut v.sub, DetailsSub::None) {
+            DetailsSub::Publish(mut spec) => match k.code {
+                _ if ctrl_c => {}
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let spec = spec.trim().to_owned();
+                    if spec.is_empty() {
+                        v.sub = DetailsSub::Publish(spec);
+                    } else {
+                        self.notify(format!("Publishing {spec} on {}…", v.name), now);
+                        action = Action::PublishPort {
+                            id: v.id.clone(),
+                            spec,
+                        };
+                    }
+                }
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    v.sub = DetailsSub::Publish(String::new());
+                }
+                KeyCode::Backspace => {
+                    spec.pop();
+                    v.sub = DetailsSub::Publish(spec);
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    spec.push(c);
+                    v.sub = DetailsSub::Publish(spec);
+                }
+                _ => v.sub = DetailsSub::Publish(spec),
+            },
+            DetailsSub::ConfirmUnpublish { spec, .. } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Unpublishing {spec} on {}…", v.name), now);
+                    action = Action::UnpublishPort {
+                        id: v.id.clone(),
+                        spec,
+                    };
+                }
+            }
+            DetailsSub::PickPolicy(mut pick) => {
+                let n = pick.names.len().max(1);
+                match k.code {
+                    _ if ctrl_c => {}
+                    KeyCode::Esc => {}
+                    KeyCode::Enter if pick.name() == pick.current => {
+                        self.notify(format!("{} already uses {}", v.name, pick.current), now);
+                    }
+                    KeyCode::Enter => {
+                        v.sub = DetailsSub::ConfirmPolicy {
+                            from: pick.current.clone(),
+                            to: pick.name().to_owned(),
+                        };
+                    }
+                    KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => {
+                        pick.at = (pick.at + n - 1) % n;
+                        v.sub = DetailsSub::PickPolicy(pick);
+                    }
+                    KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => {
+                        pick.at = (pick.at + 1) % n;
+                        v.sub = DetailsSub::PickPolicy(pick);
+                    }
+                    _ => v.sub = DetailsSub::PickPolicy(pick),
+                }
+            }
+            DetailsSub::ConfirmPolicy { to, .. } => {
+                if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                    self.notify(format!("Giving {} the {to} policy…", v.name), now);
+                    action = Action::UsePolicy {
+                        name: to,
+                        sandbox: v.id.clone(),
+                    };
+                }
+            }
+            DetailsSub::None => match k.code {
+                _ if ctrl_c => {
+                    self.modal = Modal::ConfirmQuit;
+                    return Action::None;
+                }
+                KeyCode::Esc => {
+                    self.details = None;
+                    return Action::None;
+                }
+                KeyCode::Char(c @ ('a' | 'x' | 's' | 'r')) => {
+                    // The sandbox opened, by id, never the list selection.
+                    let Some(s) = self.sandboxes.iter().find(|s| s.id == v.id).cloned() else {
+                        self.notify(format!("{} is gone", v.name), now);
+                        return Action::None;
+                    };
+                    let action = self.on_sandbox_action(&s, KeyCode::Char(c), now);
+                    if c == 'r' {
+                        // The remove confirm replaces the details; after
+                        // a removal there is nothing to come back to.
+                        self.details = None;
+                        return action;
+                    }
+                    self.modal = Modal::Details(v);
+                    return action;
+                }
+                KeyCode::Char('q') => {
+                    self.modal = Modal::ConfirmQuit;
+                    return Action::None;
+                }
+                KeyCode::Char('p') => v.sub = DetailsSub::Publish(String::new()),
+                KeyCode::Char('P') => {
+                    let names: Vec<String> =
+                        self.policies().iter().map(|p| p.name.clone()).collect();
+                    if names.is_empty() {
+                        self.notify("Reading the policies…", now);
+                    } else {
+                        let current = self
+                            .sandboxes
+                            .iter()
+                            .find(|s| s.id == v.id)
+                            .map(|s| s.policy.clone())
+                            .unwrap_or_default();
+                        let at = names.iter().position(|n| *n == current).unwrap_or(0);
+                        v.sub = DetailsSub::PickPolicy(PolicyPick { current, names, at });
+                    }
+                }
+                KeyCode::PageDown => {
+                    let most = self
+                        .details_lines(&v.id)
+                        .saturating_sub(self.details_height);
+                    v.scroll = v.scroll.saturating_add(10).min(most);
+                }
+                KeyCode::PageUp => v.scroll = v.scroll.saturating_sub(10),
+                KeyCode::Char('u') => {
+                    let ports = self.ports_of(&v.id);
+                    let picked = v
+                        .port_pick
+                        .as_ref()
+                        .and_then(|k| ports.iter().find(|p| &port_key(p) == k));
+                    match picked {
+                        Some(p) => {
+                            let (spec, gone) = unpublish_spec(ports, p);
+                            v.sub = DetailsSub::ConfirmUnpublish { spec, ports: gone };
+                        }
+                        None => self.notify("Select a port first (↑↓)", now),
+                    }
+                }
+                code => {
+                    let ports = self.ports_of(&v.id);
+                    let at = v
+                        .port_pick
+                        .as_ref()
+                        .and_then(|k| ports.iter().position(|p| &port_key(p) == k));
+                    if let Some(i) = step(code, at, ports.len()) {
+                        v.port_pick = ports.get(i).map(port_key);
+                    }
+                }
+            },
+        }
+        self.modal = Modal::Details(v);
+        action
     }
 
     /// `s`: stop what runs, start what does not.
@@ -900,12 +1624,28 @@ impl App {
         };
         // What is shown in the confirm is exactly what gets saved: the
         // target is fixed now, not looked up again when the user says yes.
+        let Some(sandbox) = self.sandboxes.iter().find(|s| s.id == e.sandbox_id) else {
+            self.fail(
+                format!("{} is gone; no rule made", log_sandbox_label(e)),
+                now,
+            );
+            return Action::None;
+        };
+        // Into its policy when that is custom; a built-in is read-only, so
+        // the rule is the sandbox's own.
+        let policy = self
+            .named(&sandbox.policy)
+            .filter(|p| !p.builtin)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
         match rule_target(e) {
             Some(resource) => {
                 self.modal = Modal::ConfirmRule {
                     allow: c == 'a',
                     resource,
-                    seen_from: e.sandbox_name.clone(),
+                    seen_from: sandbox.name.clone(),
+                    sandbox_id: sandbox.id.clone(),
+                    policy,
                 };
             }
             None => self.fail(
@@ -920,36 +1660,117 @@ impl App {
     }
 
     fn on_policy_key(&mut self, code: KeyCode, now: Instant) -> Action {
+        if self.policy_open.is_some() {
+            return self.on_rules_key(code, now);
+        }
+        let rows = self.policy_rows();
+        if let Some(i) = step(code, self.policy_selected(), rows.len()) {
+            self.policy_pick = rows.get(i).map(|p| p.name.clone());
+            return Action::None;
+        }
+        let picked = self.picked_policy().cloned();
+        match (code, picked) {
+            (KeyCode::Char('n'), p) => {
+                if self.policy.is_none() {
+                    self.fail("Reading the policies…", now);
+                    return Action::None;
+                }
+                let froms: Vec<String> = self.policies().iter().map(|p| p.name.clone()).collect();
+                // Copy what is selected, else the default, else the first.
+                let from = p
+                    .map(|p| p.name)
+                    .or_else(|| self.default_policy().map(|d| d.name.clone()))
+                    .and_then(|n| froms.iter().position(|f| *f == n))
+                    .unwrap_or(0);
+                self.modal = Modal::NewPolicy(PolicyForm {
+                    name: String::new(),
+                    froms,
+                    from,
+                });
+            }
+            (KeyCode::Char('d'), Some(p)) if p.default => {
+                self.notify(format!("{} is already the default", p.name), now);
+            }
+            (KeyCode::Char('d'), Some(p)) => {
+                self.modal = Modal::ConfirmDefault {
+                    name: p.name,
+                    previous: self
+                        .default_policy()
+                        .map(|d| d.name.clone())
+                        .unwrap_or_default(),
+                };
+            }
+            (KeyCode::Char('r'), Some(p)) => {
+                if p.builtin {
+                    self.fail(format!("{} is built-in; it cannot be deleted", p.name), now);
+                } else if p.default {
+                    self.fail(
+                        format!(
+                            "{} is the default; make another the default first (d)",
+                            p.name
+                        ),
+                        now,
+                    );
+                } else if !p.sandboxes.is_empty() {
+                    self.fail(
+                        format!(
+                            "{} is used by {}; give them another policy first (P in their details)",
+                            p.name,
+                            p.sandboxes.join(", ")
+                        ),
+                        now,
+                    );
+                } else {
+                    self.modal = Modal::ConfirmDeletePolicy(p.name);
+                }
+            }
+            (KeyCode::Char('d' | 'r'), None) => self.notify("Select a policy first (↑↓)", now),
+            (KeyCode::Char('a' | 'b'), _) => {
+                self.notify("Open a policy first (enter)", now);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// Keys on the open policy's rules, or on one rule opened from them.
+    fn on_rules_key(&mut self, code: KeyCode, now: Instant) -> Action {
         if let Some(i) = step(code, self.rule_selected(), self.rules().len()) {
             self.rule_pick = self.rules().get(i).map(|r| r.id.clone());
             return Action::None;
         }
+        let Some(open) = self.opened_policy().cloned() else {
+            return Action::None;
+        };
+        let read_only = || {
+            format!(
+                "{} is built-in and read-only; esc, then n to copy it",
+                open.name
+            )
+        };
         match code {
             KeyCode::Char(c @ ('a' | 'b')) => {
-                if self.policy.as_ref().is_none_or(|p| p.preset.is_empty()) {
-                    self.fail(
-                        "No egress policy yet; start one with `sbx policy init balanced`",
-                        now,
-                    );
-                    return Action::None;
+                if open.builtin {
+                    self.fail(read_only(), now);
+                } else {
+                    self.modal = Modal::Rule(RuleForm {
+                        allow: c == 'a',
+                        resources: String::new(),
+                        policy: open.name,
+                    });
                 }
-                let (scopes, scope) = self.scope_choices();
-                self.modal = Modal::Rule(RuleForm {
-                    allow: c == 'a',
-                    resources: String::new(),
-                    scopes,
-                    scope,
-                    field: RuleField::Resource,
-                });
             }
-            KeyCode::Char('r') => {
-                if let Some(r) = self.rule_selected().and_then(|i| self.rules().get(i)) {
+            KeyCode::Char('r') => match self.picked_rule() {
+                // A sandbox's own rule can go even under a built-in.
+                Some(r) if open.builtin && r.sandbox_id.is_empty() => self.fail(read_only(), now),
+                Some(r) => {
                     self.modal = Modal::ConfirmRemoveRule {
                         id: r.id.clone(),
                         summary: rule_summary(r),
                     };
                 }
-            }
+                None => self.notify("Select a rule first (↑↓)", now),
+            },
             _ => {}
         }
         Action::None
@@ -966,17 +1787,13 @@ impl App {
             return Action::None;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        match (k.code, f.field) {
-            (KeyCode::Enter, _) => {
+        match k.code {
+            KeyCode::Enter => {
                 let resources = split_list(&f.resources);
-                if resources.is_empty() {
-                    f.field = RuleField::Resource;
-                } else {
-                    let (sandbox, label) = f.scope();
-                    let (sandbox, label) = (sandbox.to_owned(), label.to_owned());
+                if !resources.is_empty() {
                     let kind = if f.allow { "allow" } else { "deny" };
                     self.notify(
-                        format!("Saving {kind} {} for {label}…", resources.join(", ")),
+                        format!("Saving {kind} {} in {}…", resources.join(", "), f.policy),
                         now,
                     );
                     return Action::AddRules {
@@ -986,40 +1803,68 @@ impl App {
                             Decision::Deny
                         },
                         resources,
-                        sandbox,
+                        sandbox: String::new(),
+                        policy: f.policy,
                     };
                 }
             }
-            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up, _) => {
-                f.field = match f.field {
-                    RuleField::Resource => RuleField::Scope,
-                    RuleField::Scope => RuleField::Resource,
-                };
-            }
-            (KeyCode::Left | KeyCode::Right, RuleField::Scope) => {
-                let n = f.scopes.len().max(1);
-                f.scope = if k.code == KeyCode::Right {
-                    (f.scope + 1) % n
-                } else {
-                    (f.scope + n - 1) % n
-                };
-            }
-            (KeyCode::Backspace, RuleField::Resource) => {
+            KeyCode::Backspace => {
                 f.resources.pop();
             }
-            (KeyCode::Char('u'), RuleField::Resource) if ctrl => f.resources.clear(),
-            (KeyCode::Char(c), RuleField::Resource) if !ctrl && !c.is_control() => {
-                f.resources.push(c);
-            }
+            KeyCode::Char('u') if ctrl => f.resources.clear(),
+            KeyCode::Char(c) if !ctrl && !c.is_control() => f.resources.push(c),
             _ => {}
         }
         self.modal = Modal::Rule(f);
         Action::None
     }
 
+    fn on_policy_form_key(
+        &mut self,
+        mut f: PolicyForm,
+        k: KeyEvent,
+        ctrl_c: bool,
+        now: Instant,
+    ) -> Action {
+        if ctrl_c || k.code == KeyCode::Esc {
+            return Action::None;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let n = f.froms.len().max(1);
+        match k.code {
+            KeyCode::Enter => {
+                let name = f.name.trim().to_owned();
+                match sbx_policy::validate_name(&name) {
+                    Ok(()) if !f.from().is_empty() => {
+                        self.notify(format!("Creating {name} from {}…", f.from()), now);
+                        // Selected on the list once the daemon has it.
+                        self.policy_pick = Some(name.clone());
+                        return Action::CreatePolicy {
+                            name,
+                            from: f.from().to_owned(),
+                        };
+                    }
+                    Ok(()) => self.fail("Nothing to copy from", now),
+                    Err(e) => self.fail(format!("{e}"), now),
+                }
+            }
+            KeyCode::Left => f.from = (f.from + n - 1) % n,
+            KeyCode::Right | KeyCode::Tab => f.from = (f.from + 1) % n,
+            KeyCode::Backspace => {
+                f.name.pop();
+            }
+            KeyCode::Char('u') if ctrl => f.name.clear(),
+            KeyCode::Char(c) if !ctrl && !c.is_control() => f.name.push(c),
+            _ => {}
+        }
+        self.modal = Modal::NewPolicy(f);
+        Action::None
+    }
+
     fn on_secrets_key(&mut self, code: KeyCode, now: Instant) -> Action {
-        if let Some(i) = step(code, self.secret_selected(), self.secrets.len()) {
-            self.secret_pick = self.secrets.get(i).map(secret_key);
+        let rows = self.secret_rows();
+        if let Some(i) = step(code, self.secret_selected(), rows.len()) {
+            self.secret_pick = rows.get(i).map(|s| secret_key(s));
             return Action::None;
         }
         match code {
@@ -1030,8 +1875,8 @@ impl App {
                     self.modal = Modal::Secret(self.secret_form(None));
                 }
             }
-            // Enter replaces the selected secret's value.
-            KeyCode::Enter => {
+            // `e` (k9s: edit) replaces the selected secret's value.
+            KeyCode::Char('e') => {
                 if let Some(s) = self.picked_secret().cloned() {
                     self.modal = Modal::Secret(self.secret_form(Some(&s)));
                 }
@@ -1160,6 +2005,13 @@ impl App {
             (KeyCode::Right | KeyCode::Char(' '), Field::Template) => {
                 f.template = (f.template + 1) % TEMPLATES.len();
             }
+            (KeyCode::Left, Field::Policy) => {
+                let n = f.policies.len().max(1);
+                f.policy = (f.policy + n - 1) % n;
+            }
+            (KeyCode::Right | KeyCode::Char(' '), Field::Policy) => {
+                f.policy = (f.policy + 1) % f.policies.len().max(1);
+            }
             (KeyCode::Left | KeyCode::Right | KeyCode::Char(' '), Field::Clone) => {
                 f.clone = !f.clone;
             }
@@ -1188,10 +2040,14 @@ pub fn rule_summary(r: &PolicyRule) -> String {
     format!("{}: {kind} {} for {}", r.id, r.resource, rule_scope(r))
 }
 
-/// [`GLOBAL_SCOPE`], or the sandbox a rule is limited to.
+/// The policy a rule belongs to, or the sandbox it is limited to.
 pub fn rule_scope(r: &PolicyRule) -> String {
     if r.sandbox_id.is_empty() {
-        GLOBAL_SCOPE.into()
+        if r.policy.is_empty() {
+            GLOBAL_SCOPE.into()
+        } else {
+            format!("policy {}", r.policy)
+        }
     } else if r.sandbox_name.is_empty() {
         r.sandbox_id.clone()
     } else {
@@ -1232,6 +2088,30 @@ fn accumulate(row: &mut LogEntry, e: LogEntry) {
     }
 }
 
+/// The spec that unpublishes exactly `p`, and every port it takes away.
+/// A fixed host port, or the one the OS gave, names `p` alone; an
+/// OS-picked port that is not bound now can only be named by its address
+/// and sandbox port, which takes the others published that way too.
+pub fn unpublish_spec(ports: &[PublishedPort], p: &PublishedPort) -> (String, Vec<String>) {
+    let host = if p.host_port != 0 {
+        p.host_port
+    } else {
+        p.bound_port
+    };
+    if host != 0 {
+        return (
+            format!("{}:{host}:{}", p.host_ip, p.sandbox_port),
+            vec![port_display(p)],
+        );
+    }
+    let gone = ports
+        .iter()
+        .filter(|o| o.host_ip == p.host_ip && o.sandbox_port == p.sandbox_port)
+        .map(port_display)
+        .collect();
+    (format!("{}::{}", p.host_ip, p.sandbox_port), gone)
+}
+
 /// ↑↓ / jk / Home / End over `n` rows from `at`: the row to select, or
 /// `None` when `code` is not a move. Nothing selected yet starts at the top.
 fn step(code: KeyCode, at: Option<usize>, n: usize) -> Option<usize> {
@@ -1254,6 +2134,15 @@ fn step(code: KeyCode, at: Option<usize>, n: usize) -> Option<usize> {
 /// `None` for anything that is not a plain host name or IP address. These
 /// strings come from the guest, and a rule resource can be a pattern
 /// (`*.x`, `**`, a CIDR) or a list, so nothing else may pass.
+/// The sandbox a log row came from, by name when it is known.
+fn log_sandbox_label(e: &LogEntry) -> &str {
+    if e.sandbox_name.is_empty() {
+        &e.sandbox_id
+    } else {
+        &e.sandbox_name
+    }
+}
+
 pub fn rule_target(e: &LogEntry) -> Option<String> {
     use sbx_policy::Destination;
     use std::net::IpAddr;
@@ -1334,7 +2223,7 @@ mod tests {
         assert_eq!(a.busy.get("1"), Some(&"starting"));
         // A second press while it starts does nothing.
         assert_eq!(a.on_key(key(KeyCode::Char('s')), now), Action::None);
-        a.on_key(key(KeyCode::Right), now);
+        a.on_key(key(KeyCode::Down), now);
         assert_eq!(
             a.on_key(key(KeyCode::Char('s')), now),
             Action::Stop("2".into())
@@ -1364,11 +2253,11 @@ mod tests {
     }
 
     #[test]
-    fn enter_attaches_and_x_opens_a_shell() {
+    fn a_attaches_and_x_opens_a_shell() {
         let now = Instant::now();
         let mut a = app_with(vec![sb("1", "a", State::Stopped)]);
         assert_eq!(
-            a.on_key(key(KeyCode::Enter), now),
+            a.on_key(key(KeyCode::Char('a')), now),
             Action::Attach("1".into())
         );
         assert_eq!(
@@ -1376,24 +2265,29 @@ mod tests {
             Action::Shell("1".into())
         );
         let mut empty = app_with(vec![]);
+        assert_eq!(empty.on_key(key(KeyCode::Char('a')), now), Action::None);
         assert_eq!(empty.on_key(key(KeyCode::Enter), now), Action::None);
+        assert_eq!(empty.modal, Modal::None);
     }
 
     #[test]
-    fn selection_moves_by_rows_and_survives_a_shrinking_list() {
+    fn selection_moves_a_row_at_a_time_and_survives_a_shrinking_list() {
         let now = Instant::now();
         let list: Vec<_> = (0..5)
             .map(|i| sb(&i.to_string(), &format!("s{i}"), State::Stopped))
             .collect();
         let mut a = app_with(list.clone());
-        a.columns = 2;
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Down), now);
-        assert_eq!(a.selected, 4);
+        a.on_key(key(KeyCode::Char('j')), now);
+        assert_eq!(a.selected, 2);
+        a.on_key(key(KeyCode::End), now);
         a.on_key(key(KeyCode::Down), now);
         assert_eq!(a.selected, 4, "no row below");
         a.on_key(key(KeyCode::Up), now);
-        assert_eq!(a.selected, 2);
+        assert_eq!(a.selected, 3);
+        a.on_key(key(KeyCode::Home), now);
+        assert_eq!(a.selected, 0);
+        a.selected = 2;
 
         // The selected sandbox stays selected when others come and go...
         a.set_sandboxes(list[2..].to_vec());
@@ -1424,7 +2318,13 @@ mod tests {
     fn create_form_builds_run_arguments() {
         let now = Instant::now();
         let mut a = app_with(vec![]);
+        a.set_policies(snapshot());
         a.on_key(key(KeyCode::Char('c')), now);
+        let Modal::Create(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert_eq!(f.default_policy, "balanced");
+        assert_eq!(f.policy(), "", "the default unless one is chosen");
         a.on_key(key(KeyCode::Right), now); // codex
         a.on_key(key(KeyCode::Tab), now); // workspace
         for _ in 0.."/work".len() {
@@ -1442,14 +2342,18 @@ mod tests {
         for c in "web".chars() {
             a.on_key(key(KeyCode::Char(c)), now);
         }
+        a.on_key(key(KeyCode::Tab), now); // policy
+        a.on_key(key(KeyCode::Left), now); // mine, the last
         a.on_key(key(KeyCode::Tab), now); // clone
         a.on_key(key(KeyCode::Char(' ')), now);
         assert_eq!(
             a.on_key(key(KeyCode::Enter), now),
             Action::Create(
-                ["run", "codex", "/src/app", "--name", "web", "--clone"]
-                    .map(String::from)
-                    .to_vec()
+                [
+                    "run", "codex", "/src/app", "--name", "web", "--policy", "mine", "--clone",
+                ]
+                .map(String::from)
+                .to_vec()
             )
         );
         assert_eq!(a.modal, Modal::None);
@@ -1492,10 +2396,35 @@ mod tests {
         }
     }
 
+    /// web (id 1) uses the built-in balanced; api (id 2) the custom mine.
     fn network_app() -> App {
-        let mut a = app_with(vec![]);
+        let mut a = app_with(vec![
+            Sandbox {
+                policy: "balanced".into(),
+                ..sb("1", "web", State::Running)
+            },
+            Sandbox {
+                policy: "mine".into(),
+                ..sb("2", "api", State::Running)
+            },
+        ]);
+        a.set_policies(snapshot());
         a.panel = Panel::Network;
         a
+    }
+
+    /// A rule of web's own for `host`, as the Network tab saves it.
+    fn own_rule(allow: bool, host: &str) -> Action {
+        Action::AddRules {
+            decision: if allow {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            },
+            resources: vec![host.into()],
+            sandbox: "1".into(),
+            policy: String::new(),
+        }
     }
 
     /// Presses `key`, then `y` on the confirm; returns the action and the
@@ -1526,13 +2455,41 @@ mod tests {
         assert!(
             matches!(shown, Modal::ConfirmRule { allow: false, ref resource, .. } if resource == "evil.test")
         );
-        assert_eq!(action, Action::Deny("evil.test".into()));
+        assert_eq!(action, own_rule(false, "evil.test"));
         a.on_key(key(KeyCode::Down), now);
         let (_, action) = confirm_rule(&mut a, 'a', now);
-        assert_eq!(action, Action::Allow("api.example.com".into()));
+        assert_eq!(action, own_rule(true, "api.example.com"));
         // No to the confirm saves nothing.
         a.on_key(key(KeyCode::Char('a')), now);
         assert_eq!(a.on_key(key(KeyCode::Char('n')), now), Action::None);
+    }
+
+    #[test]
+    fn a_host_seen_from_a_custom_policy_goes_into_that_policy() {
+        let now = Instant::now();
+        let mut a = network_app();
+        a.merge_log(LogEntry {
+            sandbox_id: "2".into(),
+            sandbox_name: "api".into(),
+            ..entry("evil.test", "", 1)
+        });
+        a.on_key(key(KeyCode::Down), now);
+        let (shown, action) = confirm_rule(&mut a, 'b', now);
+        assert!(matches!(shown, Modal::ConfirmRule { ref policy, .. } if policy == "mine"));
+        assert_eq!(
+            action,
+            Action::AddRules {
+                decision: Decision::Deny,
+                resources: vec!["evil.test".into()],
+                sandbox: String::new(),
+                policy: "mine".into(),
+            }
+        );
+        // A sandbox that is gone gets no rule.
+        a.set_sandboxes(vec![]);
+        a.on_key(key(KeyCode::Char('a')), now);
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.toast(now).unwrap().error);
     }
 
     #[test]
@@ -1605,7 +2562,7 @@ mod tests {
         a.merge_log(entry("two.test", "", 2));
         assert_eq!(a.log_selected(), Some(1));
         let (_, action) = confirm_rule(&mut a, 'a', now);
-        assert_eq!(action, Action::Allow("one.test".into()));
+        assert_eq!(action, own_rule(true, "one.test"));
 
         // The confirm keeps the target it showed, even if the row's TLS
         // name changes before the yes.
@@ -1613,7 +2570,7 @@ mod tests {
         a.merge_log(entry("one.test", "other.test", 3));
         assert_eq!(
             a.on_key(key(KeyCode::Char('y')), now),
-            Action::Allow("one.test".into())
+            own_rule(true, "one.test")
         );
 
         // A row that disappears takes the selection with it.
@@ -1719,67 +2676,195 @@ mod tests {
                 "web".into()
             },
             origin: "added".into(),
+            policy: String::new(),
+        }
+    }
+
+    fn in_policy(mut r: PolicyRule, policy: &str) -> PolicyRule {
+        r.policy = policy.into();
+        r
+    }
+
+    fn named(name: &str, builtin: bool, users: &[&str], default: bool) -> NamedPolicy {
+        NamedPolicy {
+            name: name.into(),
+            builtin,
+            from: if builtin { "" } else { "balanced" }.into(),
+            rule_count: 1,
+            sandboxes: users.iter().map(|u| (*u).to_owned()).collect(),
+            default,
+        }
+    }
+
+    /// The built-ins, balanced the default; mine, a copy, used by api.
+    fn snapshot() -> PolicySnapshot {
+        PolicySnapshot {
+            whole: Policy {
+                name: "balanced".into(),
+                builtin: true,
+                default: "balanced".into(),
+                rules: vec![
+                    in_policy(
+                        rule("balanced:1", Decision::Allow, "api.anthropic.com", ""),
+                        "balanced",
+                    ),
+                    rule("r2", Decision::Deny, "evil.test", "1"),
+                ],
+                ..Default::default()
+            },
+            list: vec![
+                named("allow-all", true, &[], false),
+                named("balanced", true, &["web"], true),
+                named("deny-all", true, &[], false),
+                named("mine", false, &["api"], false),
+            ],
+            rules: [
+                (
+                    "allow-all",
+                    vec![in_policy(
+                        rule("allow-all:1", Decision::Allow, "**", ""),
+                        "allow-all",
+                    )],
+                ),
+                (
+                    "balanced",
+                    vec![in_policy(
+                        rule("balanced:1", Decision::Allow, "api.anthropic.com", ""),
+                        "balanced",
+                    )],
+                ),
+                ("deny-all", vec![]),
+                (
+                    "mine",
+                    vec![in_policy(
+                        rule("r1", Decision::Allow, "github.com", ""),
+                        "mine",
+                    )],
+                ),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
         }
     }
 
     fn policy_app() -> App {
         let mut a = app_with(vec![
-            sb("1", "web", State::Running),
-            sb("2", "api", State::Stopped),
+            Sandbox {
+                policy: "balanced".into(),
+                ..sb("1", "web", State::Running)
+            },
+            Sandbox {
+                policy: "mine".into(),
+                ..sb("2", "api", State::Stopped)
+            },
         ]);
-        a.set_policy(Policy {
-            preset: "balanced".into(),
-            rules: vec![
-                rule("r1", Decision::Allow, "api.anthropic.com", ""),
-                rule("r2", Decision::Deny, "evil.test", "1"),
-            ],
-        });
+        a.set_policies(snapshot());
         a.panel = Panel::Policy;
         a
     }
 
+    /// Selects the policy called `name` on the list and opens it.
+    fn open_policy(a: &mut App, name: &str, now: Instant) {
+        while a.picked_policy().is_none_or(|p| p.name != name) {
+            a.on_key(key(KeyCode::Down), now);
+        }
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.policy_open.as_deref(), Some(name));
+    }
+
     #[test]
-    fn a_and_b_on_the_policy_panel_add_rules_for_typed_hosts() {
+    fn the_policy_tab_drills_from_policies_to_rules_to_one_rule_and_back() {
         let now = Instant::now();
         let mut a = policy_app();
+        let names: Vec<&str> = a.policy_rows().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["allow-all", "balanced", "deny-all", "mine"]);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.policy_open, None, "nothing selected, nothing to open");
+        open_policy(&mut a, "balanced", now);
+        // Its rules, then web's own: web uses balanced.
+        let ids: Vec<&str> = a.rules().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["balanced:1", "r2"]);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        assert_eq!(a.picked_rule().unwrap().id, "balanced:1");
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(!a.drilled);
+        assert_eq!(a.policy_open.as_deref(), Some("balanced"));
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.policy_open, None);
+        assert_eq!(
+            a.picked_policy().map(|p| p.name.as_str()),
+            Some("balanced"),
+            "back on the policy it came from"
+        );
+    }
+
+    #[test]
+    fn the_filter_works_on_policies_and_on_rules() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        a.on_key(key(KeyCode::Char('/')), now);
+        type_str(&mut a, "custom", now);
+        a.on_key(key(KeyCode::Enter), now);
+        let names: Vec<&str> = a.policy_rows().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["mine"]);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.policy_open.as_deref(), Some("mine"));
+        assert_eq!(a.filter(), "", "opening a policy starts unfiltered");
+        a.on_key(key(KeyCode::Char('/')), now);
+        type_str(&mut a, "nothing-matches", now);
+        assert!(a.rules().is_empty());
+        assert_eq!(a.rule_total(), 1);
+        // esc clears the filter first, then leaves the policy.
+        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.policy_open.as_deref(), Some("mine"));
+        assert_eq!(a.rules().len(), 1);
+    }
+
+    #[test]
+    fn a_and_b_add_typed_hosts_to_the_open_custom_policy() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        a.on_key(key(KeyCode::Char('a')), now);
+        assert_eq!(a.modal, Modal::None, "no policy open");
+        open_policy(&mut a, "mine", now);
         a.on_key(key(KeyCode::Char('a')), now);
         let Modal::Rule(f) = &a.modal else {
             panic!("{:?}", a.modal)
         };
         assert!(f.allow);
-        // "api" sorts first, so it is the selected sandbox.
-        assert_eq!(f.scope(), ("2", "api"));
+        assert_eq!(f.policy, "mine");
         assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None, "no hosts");
         type_str(&mut a, "digin.shebash.dev, *.example.orgX", now);
         a.on_key(key(KeyCode::Backspace), now);
-        a.on_key(key(KeyCode::Tab), now);
-        a.on_key(key(KeyCode::Right), now); // web
-        a.on_key(key(KeyCode::Right), now); // global
-        // Letters on the scope field go nowhere.
-        type_str(&mut a, "zz", now);
         assert_eq!(
             a.on_key(key(KeyCode::Enter), now),
             Action::AddRules {
                 decision: Decision::Allow,
                 resources: vec!["digin.shebash.dev".into(), "*.example.org".into()],
                 sandbox: String::new(),
+                policy: "mine".into(),
             }
         );
-        a.on_key(key(KeyCode::Char('b')), now);
-        type_str(&mut a, "bad.test", now);
-        assert!(matches!(
-            a.on_key(key(KeyCode::Enter), now),
-            Action::AddRules { decision: Decision::Deny, ref sandbox, .. } if sandbox == "2"
-        ));
     }
 
     #[test]
-    fn r_on_the_policy_panel_removes_the_selected_rule_after_a_yes() {
+    fn built_in_policies_refuse_edits_but_their_users_own_rules_can_go() {
         let now = Instant::now();
         let mut a = policy_app();
-        a.on_key(key(KeyCode::Char('r')), now);
-        assert_eq!(a.modal, Modal::None, "nothing selected yet");
+        open_policy(&mut a, "balanced", now);
+        for k in ['a', 'b'] {
+            a.on_key(key(KeyCode::Char(k)), now);
+            assert_eq!(a.modal, Modal::None);
+            assert!(a.toast(now).unwrap().text.contains("read-only"));
+        }
         a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(a.modal, Modal::None, "a built-in's rule stays");
         a.on_key(key(KeyCode::Down), now);
         a.on_key(key(KeyCode::Char('r')), now);
         assert_eq!(
@@ -1796,25 +2881,95 @@ mod tests {
             Action::RemoveRule("r2".into())
         );
         // A rule that goes away drops the selection.
-        a.set_policy(Policy {
-            preset: "balanced".into(),
-            rules: vec![rule("r1", Decision::Allow, "api.anthropic.com", "")],
-        });
+        let mut snap = snapshot();
+        snap.whole.rules.retain(|r| r.id != "r2");
+        a.set_policies(snap);
         assert_eq!(a.rule_selected(), None);
     }
 
     #[test]
-    fn rules_cannot_be_added_before_there_is_a_policy() {
+    fn n_copies_the_selected_policy_by_name() {
         let now = Instant::now();
         let mut a = policy_app();
-        a.set_policy(Policy::default());
-        a.on_key(key(KeyCode::Char('a')), now);
-        assert_eq!(a.modal, Modal::None);
-        assert!(
-            a.toast
-                .as_ref()
-                .is_some_and(|t| t.error && t.text.contains("policy init"))
+        open_policy(&mut a, "balanced", now);
+        a.on_key(key(KeyCode::Esc), now);
+        a.on_key(key(KeyCode::Char('n')), now);
+        let Modal::NewPolicy(f) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        assert_eq!(f.from(), "balanced");
+        // A bad name is refused here, before the daemon.
+        type_str(&mut a, "Bad Name", now);
+        assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None);
+        assert!(matches!(a.modal, Modal::NewPolicy(_)));
+        a.on_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            now,
         );
+        type_str(&mut a, "work", now);
+        a.on_key(key(KeyCode::Right), now); // deny-all
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::CreatePolicy {
+                name: "work".into(),
+                from: "deny-all".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn d_makes_the_default_and_r_deletes_only_unused_custom_policies() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        open_policy(&mut a, "deny-all", now);
+        a.on_key(key(KeyCode::Esc), now);
+        a.on_key(key(KeyCode::Char('d')), now);
+        assert_eq!(
+            a.modal,
+            Modal::ConfirmDefault {
+                name: "deny-all".into(),
+                previous: "balanced".into(),
+            }
+        );
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::UsePolicy {
+                name: "deny-all".into(),
+                sandbox: String::new(),
+            }
+        );
+        // Built-in, default, in use: each refused with why.
+        for (name, why) in [("deny-all", "built-in"), ("mine", "used by api")] {
+            open_policy(&mut a, name, now);
+            a.on_key(key(KeyCode::Esc), now);
+            a.on_key(key(KeyCode::Char('r')), now);
+            assert_eq!(a.modal, Modal::None);
+            assert!(a.toast(now).unwrap().text.contains(why), "{name}");
+        }
+        let mut snap = snapshot();
+        snap.list[3].sandboxes.clear();
+        a.set_policies(snap);
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert_eq!(a.modal, Modal::ConfirmDeletePolicy("mine".into()));
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::DeletePolicy("mine".into())
+        );
+    }
+
+    #[test]
+    fn a_policy_that_goes_away_closes_its_view() {
+        let now = Instant::now();
+        let mut a = policy_app();
+        open_policy(&mut a, "mine", now);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        let mut snap = snapshot();
+        snap.list.pop();
+        a.set_policies(snap);
+        assert_eq!(a.policy_open, None);
+        assert!(!a.drilled);
     }
 
     #[test]
@@ -1856,13 +3011,13 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_secret_replaces_it_and_r_removes_it_after_a_yes() {
+    fn e_on_a_secret_replaces_it_and_r_removes_it_after_a_yes() {
         let now = Instant::now();
         let mut a = secrets_app();
-        assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None);
+        assert_eq!(a.on_key(key(KeyCode::Char('e')), now), Action::None);
         assert_eq!(a.modal, Modal::None, "nothing selected yet");
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         let Modal::Secret(f) = &a.modal else {
             panic!("{:?}", a.modal)
         };
@@ -1949,7 +3104,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_custom_secret_reopens_it_and_r_removes_it() {
+    fn e_on_a_custom_secret_reopens_it_and_r_removes_it() {
         let now = Instant::now();
         let mut a = secrets_app();
         a.set_secrets(ListSecretsResponse {
@@ -1964,7 +3119,7 @@ mod tests {
             services: a.services.clone(),
         });
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         let Modal::Secret(f) = &a.modal else {
             panic!("{:?}", a.modal)
         };
@@ -2006,7 +3161,7 @@ mod tests {
             services: a.services.clone(),
         });
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         let Modal::Secret(f) = &a.modal else { panic!() };
         assert!(f.headers.is_empty(), "{:?}", f.headers);
     }
@@ -2016,11 +3171,11 @@ mod tests {
         let now = Instant::now();
         let mut a = secrets_app();
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         type_str(&mut a, "secret", now);
         assert_eq!(a.on_key(key(KeyCode::Esc), now), Action::None);
         assert_eq!(a.modal, Modal::None);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         let Modal::Secret(f) = &a.modal else { panic!() };
         assert!(f.value.is_empty());
     }
@@ -2041,7 +3196,7 @@ mod tests {
             services: vec![],
         });
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         type_str(&mut a, "dummy", now);
         assert_eq!(
             a.on_key(key(KeyCode::Enter), now),
@@ -2072,7 +3227,7 @@ mod tests {
 
         // Opened to replace, then moved to another scope: that one is new.
         a.on_key(key(KeyCode::Down), now);
-        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('e')), now);
         a.on_key(key(KeyCode::Up), now); // scope field
         a.on_key(key(KeyCode::Right), now); // all sandboxes
         a.on_key(key(KeyCode::Tab), now);
@@ -2136,5 +3291,317 @@ mod tests {
         a.fail("boom", now);
         assert!(a.toast(now).unwrap().error);
         assert!(a.toast(now + ERROR_FOR).is_none());
+    }
+
+    fn port(host_port: u32, sandbox_port: u32, bound_port: u32) -> PublishedPort {
+        PublishedPort {
+            host_ip: "127.0.0.1".into(),
+            host_port,
+            sandbox_port,
+            protocol: "tcp4".into(),
+            state: if bound_port == 0 {
+                "inactive"
+            } else {
+                "active"
+            }
+            .into(),
+            bound_port,
+            error: String::new(),
+        }
+    }
+
+    fn with_ports(id: &str, name: &str, ports: Vec<PublishedPort>) -> Sandbox {
+        Sandbox {
+            ports,
+            ..sb(id, name, State::Running)
+        }
+    }
+
+    fn policy() -> Policy {
+        Policy {
+            name: "balanced".into(),
+            builtin: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enter_opens_the_selected_sandboxs_details_and_esc_closes_them() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            sb("1", "a", State::Running),
+            sb("2", "b", State::Running),
+        ]);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.details_id(), Some("2"));
+        a.set_details("2".into(), Ok((sb("2", "b", State::Running), policy())));
+        assert!(a.inspection().is_some());
+        // Another sandbox's late answer is not kept.
+        a.set_details("1".into(), Ok((sb("1", "a", State::Running), policy())));
+        assert_eq!(a.inspection().unwrap().sandbox.id, "2");
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.details.is_none());
+    }
+
+    #[test]
+    fn p_in_details_swaps_the_policy_of_the_sandbox_opened() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            Sandbox {
+                policy: "balanced".into(),
+                ..sb("1", "web", State::Running)
+            },
+            sb("2", "api", State::Running),
+        ]);
+        a.set_policies(snapshot());
+        a.on_key(key(KeyCode::Down), now); // web; api sorts first
+        a.on_key(key(KeyCode::Enter), now);
+        a.selected = 0; // the list moves behind the view
+        a.on_key(key(KeyCode::Char('P')), now);
+        let Modal::Details(v) = &a.modal else {
+            panic!("{:?}", a.modal)
+        };
+        let DetailsSub::PickPolicy(pick) = &v.sub else {
+            panic!("{:?}", v.sub)
+        };
+        assert_eq!(pick.name(), "balanced", "starts on what it uses");
+        // The same policy again is not a swap.
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(matches!(&a.modal, Modal::Details(v) if v.sub == DetailsSub::None));
+        a.on_key(key(KeyCode::Char('P')), now);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Down), now); // mine
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(matches!(
+            &a.modal,
+            Modal::Details(v) if v.sub == DetailsSub::ConfirmPolicy {
+                from: "balanced".into(),
+                to: "mine".into(),
+            }
+        ));
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::UsePolicy {
+                name: "mine".into(),
+                sandbox: "1".into(),
+            }
+        );
+        assert_eq!(a.details_id(), Some("1"), "the view stays open");
+    }
+
+    #[test]
+    fn port_actions_go_to_the_sandbox_opened_not_the_one_selected_since() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            with_ports("1", "a", vec![port(8080, 3000, 8080)]),
+            sb("2", "b", State::Running),
+        ]);
+        a.on_key(key(KeyCode::Enter), now);
+        // The list changes under the view: the card selection moves.
+        a.set_sandboxes(vec![
+            sb("0", "0-new", State::Running),
+            with_ports("1", "a", vec![port(8080, 3000, 8080)]),
+            sb("2", "b", State::Running),
+        ]);
+        a.selected = 2;
+        a.on_key(key(KeyCode::Char('p')), now);
+        for c in "9000:9000".chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+        assert_eq!(
+            a.on_key(key(KeyCode::Enter), now),
+            Action::PublishPort {
+                id: "1".into(),
+                spec: "9000:9000".into()
+            }
+        );
+        assert_eq!(a.details_id(), Some("1"), "the view stays open");
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('u')), now);
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('y')), now),
+            Action::UnpublishPort {
+                id: "1".into(),
+                spec: "127.0.0.1:8080:3000".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unpublishing_needs_a_selected_port_and_a_yes() {
+        let now = Instant::now();
+        let mut a = app_with(vec![with_ports("1", "a", vec![port(8080, 3000, 8080)])]);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.on_key(key(KeyCode::Char('u')), now), Action::None);
+        assert!(a.toast(now).unwrap().text.contains("Select a port"));
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('u')), now);
+        assert_eq!(a.on_key(key(KeyCode::Char('n')), now), Action::None);
+        assert!(matches!(
+            &a.modal,
+            Modal::Details(v) if v.sub == DetailsSub::None
+        ));
+    }
+
+    #[test]
+    fn an_empty_publish_spec_does_nothing_and_esc_cancels() {
+        let now = Instant::now();
+        let mut a = app_with(vec![sb("1", "a", State::Running)]);
+        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Char('p')), now);
+        a.on_key(key(KeyCode::Char(' ')), now);
+        assert_eq!(a.on_key(key(KeyCode::Enter), now), Action::None);
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(matches!(
+            &a.modal,
+            Modal::Details(v) if v.sub == DetailsSub::None
+        ));
+    }
+
+    #[test]
+    fn unpublish_names_one_port_unless_only_its_sandbox_port_can() {
+        let fixed = port(8080, 3000, 8080);
+        let picked = port(0, 3000, 53123);
+        let unbound = port(0, 3000, 0);
+        let all = [fixed.clone(), picked.clone(), unbound.clone()];
+        assert_eq!(unpublish_spec(&all, &fixed).0, "127.0.0.1:8080:3000");
+        assert_eq!(unpublish_spec(&all, &picked).0, "127.0.0.1:53123:3000");
+        let (spec, gone) = unpublish_spec(&all, &unbound);
+        assert_eq!(spec, "127.0.0.1::3000");
+        assert_eq!(gone.len(), 3, "the confirm lists every port it takes");
+    }
+
+    #[test]
+    fn enter_drills_into_a_row_and_esc_comes_back_on_every_tab() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(!a.drilled, "nothing selected, nothing to open");
+        a.on_key(key(KeyCode::Down), now);
+        let picked = a.secret_selected();
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        // Drilled in, the selection stays on the row being shown...
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Char('j')), now);
+        assert_eq!(a.secret_selected(), picked);
+        // ...and the row's keys still work on it.
+        a.on_key(key(KeyCode::Char('e')), now);
+        assert!(matches!(a.modal, Modal::Secret(_)));
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(a.drilled, "esc closes the form, not the view");
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(!a.drilled);
+        // Tab leaves the view too.
+        a.on_key(key(KeyCode::Enter), now);
+        a.on_key(key(KeyCode::Tab), now);
+        assert!(!a.drilled);
+        assert_eq!(a.panel, Panel::Sandboxes);
+    }
+
+    #[test]
+    fn a_row_that_goes_away_closes_its_view() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        a.set_secrets(ListSecretsResponse::default());
+        a.on_key(key(KeyCode::Down), now);
+        assert!(!a.drilled);
+    }
+
+    #[test]
+    fn sandbox_keys_in_details_act_on_the_sandbox_opened() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            sb("1", "a", State::Stopped),
+            sb("2", "b", State::Running),
+        ]);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        a.selected = 0; // the list moves behind the view
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('a')), now),
+            Action::Attach("2".into())
+        );
+        assert!(
+            matches!(a.modal, Modal::Details(_)),
+            "attach comes back to it"
+        );
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('x')), now),
+            Action::Shell("2".into())
+        );
+        assert_eq!(
+            a.on_key(key(KeyCode::Char('s')), now),
+            Action::Stop("2".into())
+        );
+        a.busy.clear();
+        a.on_key(key(KeyCode::Char('r')), now);
+        assert!(matches!(&a.modal, Modal::ConfirmRemove { id, .. } if id == "2"));
+        assert!(a.details.is_none());
+    }
+
+    #[test]
+    fn keys_never_act_on_a_row_the_filter_hides() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            sb("1", "web", State::Stopped),
+            sb("2", "api", State::Stopped),
+        ]);
+        a.on_key(key(KeyCode::Char('/')), now);
+        for c in "nothing".chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+        // While typing, letters are text, not keys.
+        assert!(a.filtering);
+        assert_eq!(a.filter(), "nothing");
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(!a.filtering);
+        assert!(a.selected().is_none());
+        assert_eq!(a.on_key(key(KeyCode::Char('s')), now), Action::None);
+        assert_eq!(a.on_key(key(KeyCode::Char('a')), now), Action::None);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.modal, Modal::None);
+        // Esc clears it; each tab keeps its own.
+        a.on_key(key(KeyCode::Tab), now);
+        assert_eq!(a.filter(), "");
+        a.on_key(key(KeyCode::BackTab), now);
+        assert_eq!(a.filter(), "nothing");
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.filter(), "");
+        assert!(a.selected().is_some());
+    }
+
+    #[test]
+    fn a_filter_narrows_rules_and_secrets_too() {
+        let now = Instant::now();
+        let mut a = secrets_app();
+        let mut both = a.secrets.clone();
+        both.push(StoredSecret {
+            service: "anthropic".into(),
+            ..Default::default()
+        });
+        a.set_secrets(ListSecretsResponse {
+            secrets: both,
+            services: a.services.clone(),
+        });
+        let all = a.secret_rows().len();
+        a.on_key(key(KeyCode::Char('/')), now);
+        for c in "github".chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+        let shown = a.secret_rows();
+        assert!(!shown.is_empty() && shown.len() < all);
+        assert!(shown.iter().all(|s| s.service.contains("github")));
+        // Arrows still move while typing.
+        a.on_key(key(KeyCode::Down), now);
+        assert!(
+            a.picked_secret()
+                .is_some_and(|s| s.service.contains("github"))
+        );
     }
 }

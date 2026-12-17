@@ -28,6 +28,7 @@ Your sandboxes stay in `~/Library/Application Support/sbx` until you delete it.
 ```bash
 sbx run base ~/code/myproject                 # create or resume, boot, open a shell
 sbx ls
+sbx inspect myproject-base                    # how it was made, what can change; --json
 sbx exec myproject-base -- uname -a
 sbx exec -u root myproject-base -- id
 sbx shell myproject-base
@@ -42,36 +43,81 @@ workspace path and template). Its name is `<folder>-<template>` unless you
 pass `--name`. `sbx attach NAME` reattaches to a sandbox's agent from anywhere,
 starting it first if it is stopped.
 
+`sbx inspect NAME` shows how a sandbox was made and what still applies to it.
+Each section says whether it can change:
+
+| Section | Shows | Can change? |
+|---|---|---|
+| Sandbox | name, id, state, template, image digest, driver, age | — |
+| Resources | CPUs, memory | no: fixed when the sandbox is made |
+| Workspace | path, mounted or cloned, extra mounts and their modes | no: fixed when the sandbox is made |
+| Ports | published ports and their state | yes: `sbx port` |
+| Network | the policy it uses (built-in or custom, and what a custom one was copied from), that policy's rule count, this sandbox's own rules | yes: `sbx policy use NAME --sandbox NAME`, and `sbx policy allow\|deny --sandbox` for its own rules |
+| Secrets | services stored for it or for all sandboxes; a global one it overrides is marked | yes: `sbx secret` |
+
+Secret values are never shown. `--json` prints the same as JSON.
+
 ## Dashboard
 
 `sbx` with no command, in a terminal, opens a live dashboard. So does `sbx tui`.
-Each sandbox is a card showing its state, live CPU and memory, workspace,
-published ports and age. A second panel shows the network log as it happens.
-A third shows the [egress policy](#egress-policy): its preset and every rule
-(id, allow or deny, resource, default or added, and scope). A fourth holds
-secrets ([below](#secrets)): what is stored, for which
-sandbox, and the env vars and hosts each one covers (for a custom secret, also
-its headers when they are not the defaults). Values are never shown.
+It works like k9s. A banner at the top shows how many sandboxes run, their CPU
+and memory, the default policy and how many custom ones there are, and the
+version (it gives its room to the lists
+on a terminal under 26 rows). Below it, `tab` moves between four tabs, and
+each tab starts as a list:
+
+- **Sandboxes**: name, state, agent, vCPUs, CPU and memory now, published
+  ports, workspace and age.
+- **Network**: the network log as it happens.
+- **Policy**: the [egress policies](#egress-policy): the built-ins, then
+  yours, with what each was copied from, its rule count, the sandboxes that
+  use it and which is the default (`*`). `enter` lists a policy's rules (id,
+  allow or deny, resource, copied or added, and scope), then the own rules of
+  the sandboxes that use it; `enter` again opens one rule.
+- **Secrets** ([below](#secrets)): what is stored, for which sandbox, and the
+  env vars and hosts each one covers (for a custom secret, also its headers
+  when they are not the defaults). Values are never shown.
+
+`enter` opens the selected row and `esc` comes back to the list (on the Policy
+tab, one level at a time: rule, rules, policies). While a row is open, ↑↓ do
+nothing, so a key never moves on to another row unseen; the tab line shows
+what is open. `/` filters the list: rows narrow as you type
+(any field, any case), `enter` keeps the filter and `esc` clears it. Each tab
+keeps its own filter, and keys only ever act on a row the filter shows.
 
 | Key | Sandboxes | Network | Policy | Secrets |
 |---|---|---|---|---|
-| `←↑↓→` / `hjkl` | select a sandbox | select a connection | select a rule | select a secret |
-| `enter` | attach to its agent (starts it if needed) | | | replace its value |
+| `↑↓` / `jk`, `home` / `end` | select a sandbox | select a connection | select a policy, or a rule | select a secret |
+| `enter` | open its details | open the connection | open the policy's rules, then a rule | open the secret |
+| `esc` | back to the list, then clear the filter | same | same, then back to the policies | same |
+| `/` | filter | filter | filter | filter |
+| `a` | attach to its agent (starts it if needed) | allow that host (see below) | in a custom policy: allow hosts you type | |
+| `b` | | block that host (see below) | in a custom policy: block hosts you type | |
 | `x` | open a shell (starts it if needed) | | | |
 | `s` | start or stop it | | | |
-| `c` | create a sandbox (agent, workspace, name, clone), then attach | | | |
-| `n` | | | | store a secret |
-| `r` | remove it, after a yes (stops it first) | | remove the rule, after a yes | remove it, after a yes |
-| `a` / `b` | | allow / block that host for every sandbox | allow / block hosts you type | |
-| `tab` | next panel | next panel | next panel | next panel |
+| `c` | create a sandbox (agent, workspace, name, policy, clone), then attach | | | |
+| `n` | | | new policy, a copy of the selected one | store a secret |
+| `d` | | | make the selected policy the default, after a yes | |
+| `e` | | | | replace its value |
+| `r` | remove it, after a yes (stops it first) | | delete the policy, or remove the rule, after a yes | remove it, after a yes |
+| `tab` | next tab | next tab | next tab | next tab |
 | `?` | every key | every key | every key | every key |
 | `q`, `ctrl-c` | quit after a yes; sandboxes keep running | | | |
 
-On the Policy panel, `a` and `b` ask for hosts, in the syntax
+On the Policy tab, `n` asks for a name (lowercase letters, digits and dashes)
+and, with ←→, the policy to copy; it starts at the one selected. In a custom
+policy's rules, `a` and `b` ask for hosts, in the syntax
 `sbx policy allow network` takes (several at once, separated by commas or
-spaces), and a scope: the sandbox selected on the Sandboxes panel first, or
-"global (all sandboxes)". The panel cannot start or reset a policy; use
-`sbx policy init` and `sbx policy reset` for that.
+spaces), and add them to that policy. A built-in's rules are read-only: `a`,
+`b` and `r` say so, and `n` on the list copies it. A sandbox's own rule,
+listed under its policy, can be removed with `r` even under a built-in.
+`r` on the list deletes a custom policy only when it is not the default and
+no sandbox uses it; otherwise it says which.
+
+On the Network tab, `a` and `b` turn the selected connection's host into a
+rule. When the sandbox it came from uses a custom policy, the rule goes into
+that policy; under a built-in, it becomes a rule of that sandbox's own. The
+confirm says which.
 
 `n` asks for the service, the scope and the value. The scope starts at the
 sandbox selected on the Sandboxes panel; ←→ changes it, with "all sandboxes"
@@ -82,9 +128,20 @@ The last service choice, "other API (custom)", stores a
 [custom secret](#custom-secrets), like `sbx secret set-custom`. It adds three
 fields: the variable the sandbox sees (Env), the hosts the value is sent to,
 separated by commas or spaces, and the headers to send it in (leave Headers
-blank for the defaults). `enter` on a custom secret opens it with its hosts and
+blank for the defaults). `e` on a custom secret opens it with its hosts and
 headers filled in. Storing it again needs the value again, and keeps the
 placeholder the sandbox already has.
+
+`enter` on a sandbox opens its details in place of the list: everything
+`sbx inspect` shows, plus its CPU and memory right now. Each section says
+whether it is fixed at creation or changeable, and where to change it. There,
+`a`, `x`, `s` and `r` act on that sandbox as on the list, ↑↓ selects a
+published port, `p` publishes a new one (`8080:3000`, or `3000` to let the OS
+pick the host port) and `u` unpublishes the selected one after a yes. `P`
+picks another egress policy for it; after a yes, its new connections follow
+that policy at once (open ones are not re-checked). Every
+key there goes to the sandbox you opened, even if the list behind it moves.
+PgUp/PgDn scroll it on a short terminal, and `esc` goes back.
 
 When you attach, open a shell or create a sandbox, the dashboard hands the
 terminal over. You get exactly what `sbx attach`, `sbx shell` or `sbx run`
@@ -135,14 +192,15 @@ sbx run gemini .               # Gemini CLI (secret: google)
 VM only sees a placeholder). Without one, it offers its own sign-in (Claude
 subscription or Console, ChatGPT, Google): open the link it prints in your
 Mac's browser and paste the code back. The sign-in token is then kept on the
-sandbox's state disk, inside the VM. The `balanced` preset allows each
-agent's sign-in hosts (`platform.claude.com`, `claude.ai`, `auth.openai.com`,
-`chatgpt.com`, `oauth2.googleapis.com`, `cloudcode-pa.googleapis.com`, …).
-A policy made from an older `balanced` lacks them, and Claude Code then stops
-at "Unable to connect to Anthropic services". Allow them once:
+sandbox's state disk, inside the VM. The built-in `balanced` policy allows
+each agent's sign-in hosts (`platform.claude.com`, `claude.ai`,
+`auth.openai.com`, `chatgpt.com`, `oauth2.googleapis.com`,
+`cloudcode-pa.googleapis.com`, …). A custom policy copied from an older
+`balanced` lacks them, and Claude Code then stops at "Unable to connect to
+Anthropic services". Allow them in it once:
 
 ```bash
-sbx policy allow network platform.claude.com,claude.ai,claude.com,mcp-proxy.anthropic.com,code.claude.com
+sbx policy allow network --policy NAME platform.claude.com,claude.ai,claude.com,mcp-proxy.anthropic.com,code.claude.com
 ```
 
 The CLIs are not in the image. The first `sbx run` in a sandbox installs the
@@ -163,7 +221,7 @@ the agent's group, so `docker`, `docker compose` and `docker buildx` work
 without sudo; images and volumes live in `/var/lib/docker` on the state disk.
 Containers' traffic leaves through the sandbox's gateway like everything
 else, so the egress policy applies to them and to image pulls (the balanced
-preset allows Docker Hub, ghcr.io, cgr.dev, quay.io and public.ecr.aws). The
+policy allows Docker Hub, ghcr.io, cgr.dev, quay.io and public.ecr.aws). The
 host's Docker is never reachable. Engine log: `sbx exec -u root <sbx> -- cat
 /var/log/dockerd.log`.
 
@@ -261,21 +319,49 @@ resume, connections that went through the gateway are reset.
 
 ## Egress policy
 
-Sandboxes are deny-by-default on the network, as in Docker Sandboxes. Pick a
-preset once (`sbx run` asks on a terminal):
+Sandboxes are deny-by-default on the network, as in Docker Sandboxes. Rules
+live in named policies, and each sandbox uses one. Three are built in and
+read-only: `allow-all`, `balanced` and `deny-all`. They change only when sbx
+does. To change one, copy it: the copy is yours, starts with every rule the
+original has now, and does not follow later sbx updates.
+
+Choose the default once (`sbx run` asks on a terminal). Sandboxes get it when
+made without `--policy`:
 
 ```bash
-sbx policy init balanced     # or allow-all, deny-all
-sbx policy allow network api.example.com,**.example.org:443
-sbx policy deny network --sandbox myproject-base github.com:22
-sbx policy check network example.com   # exit 1 when denied
-sbx policy ls
+sbx policy init balanced                     # the default: allow-all, balanced or deny-all
+sbx policy create work --from balanced       # a copy you can edit
+sbx policy use work --default                # new sandboxes, and those never given one, use it
+sbx policy allow network api.example.com,**.example.org:443   # into the default (work)
+sbx policy allow network --policy work example.net            # into a named policy
+sbx run claude . --policy deny-all           # this sandbox starts with deny-all
+sbx policy use work --sandbox myproject-claude                # swap one sandbox's policy
+sbx policy deny network --sandbox myproject-base github.com:22   # one sandbox's own rule
+sbx policy check network example.com         # exit 1 when denied
+sbx policy show                              # every policy, the default (*), who uses each
+sbx policy show work                         # one policy's rules
+sbx policy ls myproject-claude               # what is in force for one sandbox
+sbx policy delete work                       # only when it is not the default and unused
 ```
 
-Deny beats allow. Private networks, the host, link-local and cloud metadata
-are blocked under every preset. The `balanced` list is in
-`crates/sbx-policy/src/presets.rs`. Changes apply to the next DNS lookup and
-connection in every running sandbox.
+`allow`, `deny` and `rm` change the default policy unless given `--policy` or
+`--sandbox`; when the default is a built-in they refuse and say how to copy
+it. A sandbox's own rules (`--sandbox`) sit on top of whichever policy it
+uses. Deny beats allow. Private networks, the host, link-local and cloud
+metadata are blocked under every policy. The `balanced` list is in
+`crates/sbx-policy/src/presets.rs`. Rule changes and swaps apply to the next
+DNS lookup and connection in every running sandbox; connections already open
+are not re-checked.
+
+`sbx policy reset` forgets the default, which sandbox uses which policy, and
+every sandbox's own rules; sandboxes then have no network until a default is
+chosen again. Custom policies are kept: delete them with `sbx policy delete`.
+
+A `policy.json` from before named policies is converted when sbxd starts,
+with the same verdicts as before. A preset left as it was becomes that
+built-in as the default. A preset with rules added to it, or with any of its
+rules removed, becomes a custom policy called `custom`, copied from that
+preset, and the default.
 
 Inside a sandbox, only TCP gets out, and only where the policy says:
 

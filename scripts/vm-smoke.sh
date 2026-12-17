@@ -52,10 +52,15 @@ sbx policy check network github.com >/dev/null || fail "balanced does not allow 
 set +e; sbx policy check network example.com >/dev/null; code=$?; set -e
 [[ ${code} == 1 ]] || fail "check of a denied host exited ${code}, want 1"
 [[ "$(sbx policy check network 169.254.169.254:80 || true)" == *"always blocked"* ]] || fail "metadata not hard-denied"
+set +e; refused="$(sbx policy allow network example.com 2>&1)"; code=$?; set -e
+[[ ${code} != 0 && "${refused}" == *"built-in"* ]] || fail "a built-in default was edited: ${refused}"
+sbx policy create smoke --from balanced >/dev/null || fail "policy create"
+sbx policy use smoke --default >/dev/null || fail "policy use --default"
 sbx policy allow network example.com >/dev/null || fail "policy allow"
 sbx policy check network example.com >/dev/null || fail "allowed host still denied"
 sbx policy rm network --resource example.com >/dev/null || fail "policy rm"
-sbx policy ls | grep -q '^Preset: balanced' || fail "policy ls"
+sbx policy ls | grep -q '^Policy: smoke (custom, from balanced), the default' || fail "policy ls"
+sbx policy show | grep -q '^smoke \*' || fail "policy show"
 
 echo "==> run (pulls base, builds its disk, boots the VM)"
 start=$(date +%s)
@@ -136,7 +141,7 @@ python3 -m http.server "${port}" --bind 127.0.0.1 --directory "${work}" >/dev/nu
 http_pid=$!
 sleep 1
 [[ "$(gcurl "http://host.docker.internal:${port}/")" == *" 7" ]] || fail "host port reachable without a localhost rule"
-sbx policy allow network "localhost:${port}" >/dev/null || fail "policy allow localhost:${port}"
+sbx policy allow network --sandbox "${name}" "localhost:${port}" >/dev/null || fail "policy allow localhost:${port}"
 [[ "$(gcurl "http://host.docker.internal:${port}/")" == "200 0" ]] || fail "host port not reachable with a localhost rule"
 kill "${http_pid}" 2>/dev/null || true
 wait "${http_pid}" 2>/dev/null || true

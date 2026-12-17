@@ -250,6 +250,81 @@ async fn stats_come_only_from_running_guests() {
     h.shutdown().await;
 }
 
+#[tokio::test]
+async fn inspect_shows_how_a_sandbox_was_made_and_what_applies_to_it() {
+    use sbx_proto::v1::{
+        AddRulesRequest, Decision, GetRequest, InitPolicyRequest, SetSecretRequest,
+    };
+    let mut h = harness().await;
+    let req = h.create_req();
+    let s = h.client.sandboxes.create(req).await.unwrap().into_inner();
+    let got = h
+        .client
+        .sandboxes
+        .get(GetRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        got.image, "sha256:test",
+        "the record's image reaches the client"
+    );
+
+    h.client
+        .policies
+        .init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+    h.client
+        .policies
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["internal.example".into()],
+            sandbox: s.id.clone(),
+            policy: String::new(),
+        })
+        .await
+        .unwrap();
+    for sandbox in ["", s.id.as_str()] {
+        h.client
+            .secrets
+            .set(SetSecretRequest {
+                service: "github".into(),
+                sandbox: sandbox.into(),
+                value: "gho_never_shown_0001".into(),
+                force: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    assert_eq!(i.sandbox.id, s.id);
+    assert_eq!((i.policy.as_str(), i.builtin), ("balanced", true));
+    assert_eq!(i.own_rules.len(), 1);
+    assert_eq!(i.own_rules[0].resource, "internal.example");
+    assert!(!i.policy_rules.is_empty());
+    assert!(
+        i.policy_rules
+            .iter()
+            .all(|r| r.sandbox_id.is_empty() && r.policy == "balanced")
+    );
+    let scopes: Vec<&str> = i.secrets.iter().map(|x| x.scope()).collect();
+    assert_eq!(scopes, ["this sandbox", "global (overridden)"]);
+
+    let text = sbx::inspect::table(&i, sbx::unix_now());
+    let json = sbx::inspect::json(&i).to_string();
+    for out in [&text, &json] {
+        assert!(!out.contains("gho_never_shown"), "{out}");
+    }
+    assert!(text.contains("internal.example"), "{text}");
+    h.shutdown().await;
+}
+
 async fn exec_once(
     c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
     start: ExecStart,
@@ -437,8 +512,9 @@ async fn clone_shares_the_repository_read_only() {
 #[tokio::test]
 async fn egress_policy_lifecycle() {
     use sbx_proto::v1::{
-        AddRulesRequest, CheckPolicyRequest, Decision, GetPolicyRequest, InitPolicyRequest,
-        RemoveRulesRequest, ResetPolicyRequest, remove_rules_request::By,
+        AddRulesRequest, CheckPolicyRequest, CreatePolicyRequest, Decision, GetPolicyRequest,
+        InitPolicyRequest, RemoveRulesRequest, ResetPolicyRequest, UsePolicyRequest,
+        remove_rules_request::By, use_policy_request::Target,
     };
     let mut h = harness().await;
     let req = h.create_req();
@@ -451,7 +527,7 @@ async fn egress_policy_lifecycle() {
         .await
         .unwrap()
         .into_inner();
-    assert!(pol.preset.is_empty());
+    assert!(pol.name.is_empty());
     let check = |target: &str, sandbox: &str| CheckPolicyRequest {
         target: target.into(),
         sandbox: sandbox.into(),
@@ -467,6 +543,7 @@ async fn egress_policy_lifecycle() {
         decision: d.into(),
         resources: res.iter().map(|r| (*r).to_owned()).collect(),
         sandbox: sandbox.into(),
+        policy: String::new(),
     };
     let err = p
         .add_rules(add(Decision::Allow, &["a.com"], ""))
@@ -489,8 +566,16 @@ async fn egress_policy_lifecycle() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(pol.preset, "balanced");
+    assert_eq!((pol.name.as_str(), pol.builtin), ("balanced", true));
+    assert_eq!(pol.default, "balanced");
     assert!(pol.rules.iter().all(|r| r.origin == "default"));
+    // A built-in default is read-only: copy it to edit.
+    let err = p
+        .add_rules(add(Decision::Allow, &["a.com"], ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("built-in"), "{}", err.message());
     let err = p
         .init(InitPolicyRequest {
             preset: "deny-all".into(),
@@ -545,11 +630,34 @@ async fn egress_policy_lifecycle() {
     let scoped = p
         .get(GetPolicyRequest {
             sandbox: s.name.clone(),
+            policy: String::new(),
         })
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(scoped.name, "balanced");
     assert_eq!(scoped.rules.len(), pol.rules.len() + 2);
+
+    // An editable copy, made the default: plain `allow` edits it.
+    let mine = p
+        .create_policy(CreatePolicyRequest {
+            name: "mine".into(),
+            from: "balanced".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(mine.rule_count as usize, pol.rules.len());
+    let was = p
+        .use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Default(true)),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .previous;
+    assert_eq!(was, "balanced");
 
     // Deny beats allow; a contradiction in one scope is refused.
     p.add_rules(add(Decision::Deny, &["github.com:22"], ""))
@@ -583,6 +691,7 @@ async fn egress_policy_lifecycle() {
         .remove_rules(RemoveRulesRequest {
             by: Some(By::Resource("github.com:22".into())),
             sandbox: String::new(),
+            policy: String::new(),
         })
         .await
         .unwrap()
@@ -592,6 +701,7 @@ async fn egress_policy_lifecycle() {
         .remove_rules(RemoveRulesRequest {
             by: Some(By::Id(added.rules[1].id.clone())),
             sandbox: String::new(),
+            policy: String::new(),
         })
         .await
         .unwrap()
@@ -629,6 +739,190 @@ async fn egress_policy_lifecycle() {
             .allowed
     );
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_policies_per_sandbox() {
+    use sbx_proto::v1::{
+        AddRulesRequest, CheckPolicyRequest, CreatePolicyRequest, Decision, DeletePolicyRequest,
+        GetPolicyRequest, InitPolicyRequest, ListPoliciesRequest, UsePolicyRequest,
+        use_policy_request::Target,
+    };
+    let mut h = harness().await;
+    h.client
+        .policies
+        .init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+
+    // An unknown policy is refused before anything is made.
+    let err = h
+        .client
+        .sandboxes
+        .create(CreateRequest {
+            policy: "nope".into(),
+            ..h.create_req()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("nope"), "{}", err.message());
+    let none = h.client.sandboxes.list(ListRequest {}).await.unwrap();
+    assert!(none.into_inner().sandboxes.is_empty());
+
+    // Given a policy at create; the list shows it.
+    let s = h
+        .client
+        .sandboxes
+        .create(CreateRequest {
+            policy: "deny-all".into(),
+            ..h.create_req()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(s.policy, "deny-all");
+    let listed = h.client.sandboxes.list(ListRequest {}).await.unwrap();
+    assert_eq!(listed.into_inner().sandboxes[0].policy, "deny-all");
+
+    let p = &mut h.client.policies;
+    let check = |target: &str, sandbox: &str| CheckPolicyRequest {
+        target: target.into(),
+        sandbox: sandbox.into(),
+    };
+    assert!(
+        !p.check(check("github.com", &s.name))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    // The default still allows it, by a built-in rule with a stable id.
+    let v = p.check(check("github.com", "")).await.unwrap().into_inner();
+    assert!(v.allowed, "{}", v.reason);
+    let builtin_id = v.rule.unwrap().id;
+    assert!(builtin_id.starts_with("balanced:"), "{builtin_id}");
+
+    // A copy, swapped in live, with a rule of its own.
+    p.create_policy(CreatePolicyRequest {
+        name: "mine".into(),
+        from: "balanced".into(),
+    })
+    .await
+    .unwrap();
+    let was = p
+        .use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Sandbox(s.name.clone())),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .previous;
+    assert_eq!(was, "deny-all");
+    assert!(
+        p.check(check("github.com", &s.name))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    let added = p
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["example.org".into()],
+            sandbox: String::new(),
+            policy: "mine".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(added.rules[0].policy, "mine");
+    let v = p
+        .check(check("example.org", &s.name))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(v.allowed, "{}", v.reason);
+    assert_eq!(v.rule.unwrap().id, added.rules[0].id);
+    assert!(
+        !p.check(check("example.org", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed,
+        "only for sandboxes using mine"
+    );
+    let rules = p
+        .get(GetPolicyRequest {
+            sandbox: String::new(),
+            policy: "mine".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (rules.name.as_str(), rules.from.as_str()),
+        ("mine", "balanced")
+    );
+    assert!(rules.rules.iter().any(|r| r.resource == "example.org"));
+
+    // Built-ins cannot be written to by name either.
+    let err = p
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["x.org".into()],
+            sandbox: String::new(),
+            policy: "balanced".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Listed with its user; not deleted while used.
+    let list = p
+        .list_policies(ListPoliciesRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .policies;
+    let names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["allow-all", "balanced", "deny-all", "mine"]);
+    let mine = &list[3];
+    assert_eq!(mine.sandboxes, std::slice::from_ref(&s.name));
+    assert!(!mine.builtin && !mine.default);
+    assert!(list[1].default);
+    let err = p
+        .delete_policy(DeletePolicyRequest {
+            name: "mine".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains(&s.name), "{}", err.message());
+
+    // Inspect names it.
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    assert_eq!((i.policy.as_str(), i.from.as_str()), ("mine", "balanced"));
+
+    // Removing the sandbox frees the policy.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let p = &mut h.client.policies;
+    p.delete_policy(DeletePolicyRequest {
+        name: "mine".into(),
+    })
+    .await
+    .unwrap();
     h.shutdown().await;
 }
 
@@ -1536,10 +1830,25 @@ async fn custom_secrets_go_only_to_their_hosts_and_headers() {
     // Allowing one host takes it off the blocked list; the wildcard is
     // still blocked under `balanced`.
     {
-        use sbx_proto::v1::{AddRulesRequest, Decision, InitPolicyRequest};
+        use sbx_proto::v1::{
+            AddRulesRequest, CreatePolicyRequest, Decision, InitPolicyRequest, UsePolicyRequest,
+            use_policy_request::Target,
+        };
         let p = &mut h.client.policies;
         p.init(InitPolicyRequest {
             preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+        p.create_policy(CreatePolicyRequest {
+            name: "mine".into(),
+            from: "balanced".into(),
+        })
+        .await
+        .unwrap();
+        p.use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Default(true)),
         })
         .await
         .unwrap();
@@ -1547,6 +1856,7 @@ async fn custom_secrets_go_only_to_their_hosts_and_headers() {
             decision: Decision::Allow.into(),
             resources: vec!["api.example.com".into()],
             sandbox: String::new(),
+            policy: String::new(),
         })
         .await
         .unwrap();

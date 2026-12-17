@@ -2,36 +2,40 @@
 //! structure, and green spent on one thing at a time: what is selected
 //! or running.
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Points};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState, Wrap,
 };
-use sbx_proto::v1::{Decision, Sandbox, State, StoredSecret};
+use sbx_proto::v1::{Decision, LogEntry, PolicyRule, Sandbox, State, StoredSecret};
 
 use super::app::{
-    App, CreateForm, Field, Modal, Panel, RuleField, RuleForm, SecretField, SecretForm, TEMPLATES,
-    Usage, rule_scope, scope_label, target,
+    App, CreateForm, DetailsSub, DetailsView, Field, Modal, Panel, PolicyForm, PolicyPick,
+    RuleForm, SecretField, SecretForm, TEMPLATES, Usage, rule_scope, scope_label, target,
 };
+use super::logo;
+use crate::inspect::{Change, sections};
 
 const GREEN: Color = Color::Rgb(0x73, 0xef, 0x4b);
 const DARK_GREY: Color = Color::Rgb(0x35, 0x35, 0x34);
 const GREY: Color = Color::Rgb(0xd1, 0xd1, 0xd1);
 const MUTED: Color = Color::Rgb(0x8a, 0x8a, 0x88);
 const RED: Color = Color::Rgb(0xff, 0x5f, 0x56);
+/// The dark end of the brand's slash gradient: the far face of the mark.
+const DEEP_GREEN: Color = Color::Rgb(0x2b, 0x59, 0x1a);
 
-const CARD_WIDTH: u16 = 40;
-const CARD_HEIGHT: u16 = 9;
-const BAR: usize = 14;
-
-/// Cards that fit side by side in `width` columns.
-pub fn columns(width: u16) -> usize {
-    usize::from((width / CARD_WIDTH).max(1))
-}
+/// Rows the banner (facts and the spinning mark) takes above the tabs.
+const BANNER: u16 = 6;
+/// Columns the spinning mark takes.
+const MARK_WIDTH: u16 = 28;
+/// Below this many rows the banner gives its room to the panels.
+const BANNER_MIN_ROWS: u16 = 26;
 
 pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     let area = f.area();
@@ -39,19 +43,23 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
         Block::new().style(Style::new().bg(Color::Black).fg(GREY)),
         area,
     );
-    let [top, body, toast, footer] = Layout::vertical([
+    let banner_rows = banner_rows(area.height);
+    let [banner_area, top, body, toast, footer] = Layout::vertical([
+        Constraint::Length(banner_rows),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(area);
-    header(f, app, top);
-    match app.panel {
-        Panel::Sandboxes => sandboxes(f, app, body),
-        Panel::Network => network(f, app, body),
-        Panel::Policy => policy(f, app, body),
-        Panel::Secrets => secrets(f, app, body),
+    if banner_rows > 0 {
+        banner(f, app, banner_area, now);
+    }
+    header(f, app, top, banner_rows == 0);
+    if let Modal::Details(v) = &app.modal {
+        details(f, app, body, v);
+    } else {
+        panel(f, app, body);
     }
     if let Some(t) = app.toast(now) {
         let style = if t.error {
@@ -73,6 +81,7 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     keys(f, app, footer);
     match &app.modal {
         Modal::None => {}
+        Modal::Details(_) => {}
         Modal::Help => help(f, area),
         Modal::ConfirmQuit => confirm(
             f,
@@ -92,18 +101,45 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
             allow,
             resource,
             seen_from,
-        } => confirm(
+            policy,
+            ..
+        } => {
+            let kind = if *allow { "allow" } else { "deny" };
+            let text = if policy.is_empty() {
+                format!(
+                    "Save a {kind} rule for exactly {resource}, for {seen_from} only? Its policy is built-in, so the rule is the sandbox's own.  y / n"
+                )
+            } else {
+                format!(
+                    "Save a {kind} rule for exactly {resource} in the {policy} policy? It applies to every sandbox that uses {policy} (seen from {seen_from}).  y / n"
+                )
+            };
+            confirm(
+                f,
+                area,
+                if *allow { "Allow rule" } else { "Deny rule" },
+                &text,
+            );
+        }
+        Modal::NewPolicy(form) => policy_form(f, area, form),
+        Modal::ConfirmDefault { name, previous } => confirm(
             f,
             area,
-            if *allow {
-                "Global allow rule"
-            } else {
-                "Global deny rule"
-            },
+            "Default policy",
             &format!(
-                "Save a global {} rule for exactly {resource}? It applies to every sandbox (seen from {seen_from}); a sandbox's own rules can still override it.  y / n",
-                if *allow { "allow" } else { "deny" }
+                "Make {name} the default{}? Sandboxes never given a policy switch to it on their next connection, and new ones start with it.  y / n",
+                if previous.is_empty() {
+                    String::new()
+                } else {
+                    format!(" instead of {previous}")
+                }
             ),
+        ),
+        Modal::ConfirmDeletePolicy(name) => confirm(
+            f,
+            area,
+            "Delete policy",
+            &format!("Delete the {name} policy and its rules? No sandbox uses it.  y / n"),
         ),
         Modal::Rule(form) => rule_form(f, area, form),
         Modal::ConfirmRemoveRule { summary, .. } => confirm(
@@ -125,7 +161,118 @@ pub fn draw(f: &mut Frame, app: &App, now: Instant) {
     }
 }
 
-fn header(f: &mut Frame, app: &App, area: Rect) {
+/// The current tab: its list, or the row opened from it.
+fn panel(f: &mut Frame, app: &App, body: Rect) {
+    match (app.panel, app.drilled) {
+        (Panel::Network, true) => match app
+            .log_selected()
+            .and_then(|i| app.log_rows().get(i).copied())
+        {
+            Some(e) => connection(f, body, e),
+            None => network(f, app, body),
+        },
+        (Panel::Policy, true) => match app.picked_rule() {
+            Some(r) => rule_item(f, body, r),
+            None => policy_rules(f, app, body),
+        },
+        (Panel::Secrets, true) => match app.picked_secret() {
+            Some(s) => secret_item(f, body, s),
+            None => secrets(f, app, body),
+        },
+        (Panel::Sandboxes, _) => sandboxes(f, app, body),
+        (Panel::Network, _) => network(f, app, body),
+        (Panel::Policy, _) if app.policy_open.is_some() => policy_rules(f, app, body),
+        (Panel::Policy, _) => policies(f, app, body),
+        (Panel::Secrets, _) => secrets(f, app, body),
+    }
+}
+
+/// The k9s-style banner: facts about the whole box on the left, the
+/// spinning SBX mark on the right.
+fn banner(f: &mut Frame, app: &App, area: Rect, now: Instant) {
+    let [facts_area, mark_area] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(MARK_WIDTH)]).areas(area);
+    let running: Vec<&Sandbox> = app
+        .sandboxes
+        .iter()
+        .filter(|s| s.state == i32::from(State::Running))
+        .collect();
+    let usage: Vec<&Usage> = running
+        .iter()
+        .filter_map(|s| app.usage.get(&s.id))
+        .collect();
+    let cpu: Vec<f64> = usage.iter().filter_map(|u| u.cpu_pct).collect();
+    let cpu = if cpu.is_empty() {
+        "—".to_owned()
+    } else {
+        format!("{:.0}% avg", cpu.iter().sum::<f64>() / cpu.len() as f64)
+    };
+    let mem = if usage.is_empty() {
+        "—".to_owned()
+    } else {
+        format!(
+            "{} / {}",
+            bytes(usage.iter().map(|u| u.mem_used).sum()),
+            bytes(usage.iter().map(|u| u.mem_total).sum())
+        )
+    };
+    let custom = app.policies().iter().filter(|p| !p.builtin).count();
+    let policy = match (&app.policy, app.default_policy()) {
+        (None, _) => "—".to_owned(),
+        (Some(_), Some(d)) => format!("default {} · {custom} custom", d.name),
+        (Some(_), None) => format!("no default · {custom} custom"),
+    };
+    let fact = |key: &'static str, value: String| {
+        Line::from(vec![
+            Span::styled(format!(" {key:<10}"), Style::new().fg(MUTED)),
+            Span::styled(value, Style::new().fg(Color::White)),
+        ])
+    };
+    let facts = vec![
+        Line::from(Span::styled(
+            " SHE BASH Sandbox",
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        )),
+        fact(
+            "Sandboxes",
+            format!("{} · {} running", app.sandboxes.len(), running.len()),
+        ),
+        fact("CPU", cpu),
+        fact("Memory", mem),
+        fact("Policy", policy),
+        fact("Version", env!("CARGO_PKG_VERSION").to_owned()),
+    ];
+    f.render_widget(Paragraph::new(facts), facts_area);
+    mark(f, mark_area, now.saturating_duration_since(app.started));
+}
+
+/// The SBX mark, turned as far as `elapsed` into its spin: the far face
+/// in the gradient's dark green, the near face over it in green.
+fn mark(f: &mut Frame, area: Rect, elapsed: std::time::Duration) {
+    // Braille cells are two dots wide and four tall.
+    let (w, h) = (f64::from(area.width) * 2.0, f64::from(area.height) * 4.0);
+    let (far, near) = logo::project(logo::angle(elapsed), 2.6);
+    let canvas = Canvas::default()
+        .marker(Marker::Braille)
+        .background_color(Color::Black)
+        .x_bounds([-w / 2.0, w / 2.0])
+        .y_bounds([-h / 2.0, h / 2.0])
+        .paint(|ctx| {
+            ctx.draw(&Points {
+                coords: &far,
+                color: DEEP_GREEN,
+            });
+            ctx.layer();
+            ctx.draw(&Points {
+                coords: &near,
+                color: GREEN,
+            });
+        });
+    f.render_widget(canvas, area);
+}
+
+/// The tabs; with `brief` (no banner above) also the title and counts.
+fn header(f: &mut Frame, app: &App, area: Rect, brief: bool) {
     let tab = |label: &'static str, on: bool| {
         if on {
             Span::styled(
@@ -144,9 +291,10 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         .iter()
         .filter(|s| s.state == i32::from(State::Running))
         .count();
+    let title = if brief { " SHE BASH Sandbox  " } else { " " };
     let left = Line::from(vec![
         Span::styled(
-            " SHE BASH Sandbox  ",
+            title,
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
         ),
         tab("Sandboxes", app.panel == Panel::Sandboxes),
@@ -164,7 +312,41 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
     .alignment(Alignment::Right)
     .style(Style::new().fg(MUTED));
     f.render_widget(Paragraph::new(left), area);
-    f.render_widget(Paragraph::new(right), area);
+    if brief {
+        f.render_widget(Paragraph::new(right), area);
+    } else if let Some(crumb) = crumb(app) {
+        f.render_widget(
+            Paragraph::new(
+                Line::from(vec![
+                    Span::styled("‹ ", Style::new().fg(MUTED)),
+                    Span::styled(crumb, Style::new().fg(Color::White)),
+                    Span::styled(" ›  esc back ", Style::new().fg(MUTED)),
+                ])
+                .alignment(Alignment::Right),
+            ),
+            area,
+        );
+    }
+}
+
+/// What the current tab has drilled into, if anything.
+fn crumb(app: &App) -> Option<String> {
+    match (&app.modal, app.panel, app.drilled) {
+        (Modal::Details(v), ..) => Some(v.name.clone()),
+        (_, Panel::Network, true) => app
+            .log_selected()
+            .and_then(|i| app.log_rows().get(i).map(|e| target(e))),
+        (_, Panel::Policy, true) => app.picked_rule().map(|r| {
+            format!(
+                "{} › rule {}",
+                app.policy_open.as_deref().unwrap_or_default(),
+                r.id
+            )
+        }),
+        (_, Panel::Policy, false) => app.policy_open.clone(),
+        (_, Panel::Secrets, true) => app.picked_secret().map(|s| s.service.clone()),
+        _ => None,
+    }
 }
 
 fn sandboxes(f: &mut Frame, app: &App, area: Rect) {
@@ -183,120 +365,250 @@ fn sandboxes(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let cols = columns(area.width);
-    let visible_rows = usize::from((area.height / CARD_HEIGHT).max(1));
-    let selected_row = app.selected / cols;
-    let first_row = selected_row.saturating_sub(visible_rows - 1);
-    let rows = Layout::vertical(vec![Constraint::Length(CARD_HEIGHT); visible_rows]).split(area);
-    for (r, row_area) in rows.iter().enumerate() {
-        let cells = Layout::horizontal(vec![Constraint::Length(CARD_WIDTH); cols]).split(*row_area);
-        for (c, cell) in cells.iter().enumerate() {
-            let i = (first_row + r) * cols + c;
-            if let Some(s) = app.sandboxes.get(i) {
-                card(f, app, s, i == app.selected, *cell);
-            }
-        }
-    }
+    let now = crate::unix_now();
+    let shown = app.sandbox_rows();
+    let count = shown.len();
+    let rows = shown.into_iter().map(|(_, s)| {
+        let state = State::try_from(s.state).unwrap_or(State::Unspecified);
+        let running = state == State::Running;
+        let label = app
+            .busy
+            .get(&s.id)
+            .copied()
+            .unwrap_or_else(|| state_label(state));
+        let state_cell = if state == State::Error {
+            Span::styled(label.to_owned(), Style::new().fg(RED))
+        } else {
+            Span::styled(
+                format!("● {label}"),
+                Style::new().fg(if running { GREEN } else { MUTED }),
+            )
+        };
+        let usage = app.usage.get(&s.id).filter(|_| running);
+        let cpu = usage
+            .and_then(|u| u.cpu_pct)
+            .map_or_else(|| "—".to_owned(), |p| format!("{p:.0}%"));
+        let limit = bytes(s.memory_mib.saturating_mul(1 << 20));
+        let mem = match usage {
+            Some(u) if u.mem_total > 0 => format!("{} / {}", bytes(u.mem_used), bytes(u.mem_total)),
+            _ => format!("— / {limit}"),
+        };
+        Row::new(vec![
+            Line::from(Span::styled(
+                s.name.clone(),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(state_cell),
+            Line::from(s.template.clone()),
+            Line::from(s.cpus.to_string()),
+            Line::from(cpu),
+            Line::from(mem),
+            Line::from(ports(s)).style(Style::new().fg(MUTED)),
+            Line::from(home_relative(&s.workspace)),
+            Line::from(age(s.created_at_unix, now)).style(Style::new().fg(MUTED)),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(24),
+            Constraint::Length(11),
+            Constraint::Length(8),
+            Constraint::Length(4),
+            Constraint::Length(5),
+            Constraint::Length(13),
+            Constraint::Min(16),
+            Constraint::Min(16),
+            Constraint::Length(5),
+        ],
+    )
+    .header(
+        Row::new([
+            "NAME",
+            "STATE",
+            "AGENT",
+            "CPUS",
+            "CPU",
+            "MEMORY",
+            "PORTS",
+            "WORKSPACE",
+            "AGE",
+        ])
+        .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
+    );
+    let mut state = TableState::new().with_selected(app.sandbox_row());
+    f.render_stateful_widget(
+        list(table, app, count, app.sandboxes.len()),
+        area,
+        &mut state,
+    );
 }
 
-fn card(f: &mut Frame, app: &App, s: &Sandbox, selected: bool, area: Rect) {
-    let state = State::try_from(s.state).unwrap_or(State::Unspecified);
-    let running = state == State::Running;
-    let border = if selected {
-        Style::new().fg(GREEN)
-    } else {
-        Style::new().fg(DARK_GREY)
-    };
+/// The look every tab's list shares: a highlighted row with a green bar,
+/// and k9s-style, the `/` filter on the top border with how many rows it
+/// shows of how many.
+fn list<'a>(table: Table<'a>, app: &App, shown: usize, total: usize) -> Table<'a> {
+    let mut block = Block::new()
+        .borders(Borders::TOP)
+        .border_style(Style::new().fg(DARK_GREY));
+    if app.filtering || !app.filter().is_empty() {
+        block = block.title(Line::from(vec![
+            Span::styled(" /", Style::new().fg(GREEN)),
+            Span::styled(
+                app.filter().to_owned(),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(if app.filtering { "▏" } else { "" }, Style::new().fg(GREEN)),
+            Span::styled(format!("  {shown} of {total} "), Style::new().fg(MUTED)),
+        ]));
+    }
+    table
+        .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
+        .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
+        .block(block)
+}
+
+/// One row of a tab in full, k9s describe-style: labelled fields.
+fn item(f: &mut Frame, area: Rect, title: &str, fields: Vec<(&'static str, String)>) {
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(border)
+        .border_style(Style::new().fg(GREEN))
         .title(Span::styled(
-            format!(" {} ", s.name),
+            format!(" {title} "),
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
-        ));
-    let inner_width = usize::from(area.width.saturating_sub(4));
-
-    let label = app
-        .busy
-        .get(&s.id)
-        .copied()
-        .unwrap_or_else(|| state_label(state));
-    let dot = Span::styled("● ", Style::new().fg(if running { GREEN } else { MUTED }));
-    let mut status = vec![
-        dot,
-        Span::styled(label.to_owned(), Style::new().fg(Color::White)),
-        Span::styled(
-            format!("   {} · {} vCPU", s.template, s.cpus),
-            Style::new().fg(MUTED),
-        ),
-    ];
-    if state == State::Error && !s.error.is_empty() {
-        status = vec![Span::styled(format!("✗ {}", s.error), Style::new().fg(RED))];
-    }
-    let usage = app.usage.get(&s.id).filter(|_| running);
-    let lines = vec![
-        Line::from(status),
-        cpu_line(usage),
-        mem_line(usage, s.memory_mib),
-        Line::from(""),
-        Line::from(shorten(&home_relative(&s.workspace), inner_width)).style(Style::new().fg(GREY)),
-        Line::from(ports(s)).style(Style::new().fg(MUTED)),
-        Line::from(format!(
-            "created {} ago",
-            age(s.created_at_unix, now_unix())
         ))
-        .style(Style::new().fg(MUTED)),
-    ];
+        .padding(ratatui::widgets::Padding::new(2, 2, 1, 1));
+    let lines: Vec<Line> = fields
+        .into_iter()
+        .map(|(k, v)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<16}"), Style::new().fg(MUTED)),
+                Span::styled(v, Style::new().fg(Color::White)),
+            ])
+        })
+        .collect();
     f.render_widget(
-        Paragraph::new(lines).block(block.padding(ratatui::widgets::Padding::horizontal(1))),
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
         area,
     );
 }
 
-fn cpu_line(u: Option<&Usage>) -> Line<'static> {
-    match u.and_then(|u| u.cpu_pct) {
-        Some(pct) => meter("CPU ", pct / 100.0, format!("{pct:>3.0}%")),
-        None => Line::from(Span::styled("CPU  —", Style::new().fg(MUTED))),
+fn or_dash(s: &str) -> String {
+    if s.is_empty() {
+        "—".to_owned()
+    } else {
+        s.to_owned()
     }
 }
 
-fn mem_line(u: Option<&Usage>, limit_mib: u64) -> Line<'static> {
-    match u {
-        Some(u) if u.mem_total > 0 => {
-            #[allow(clippy::cast_precision_loss)]
-            let share = u.mem_used as f64 / u.mem_total as f64;
-            meter(
-                "MEM ",
-                share,
-                format!("{} / {}", bytes(u.mem_used), bytes(u.mem_total)),
-            )
-        }
-        _ => Line::from(Span::styled(
-            format!("MEM  —  of {}", bytes(limit_mib.saturating_mul(1 << 20))),
-            Style::new().fg(MUTED),
-        )),
-    }
+fn connection(f: &mut Frame, area: Rect, e: &LogEntry) {
+    let now_ms = crate::unix_now().saturating_mul(1000);
+    let dest = if e.port == 0 {
+        format!("{} (dns)", target(e))
+    } else {
+        format!("{}:{}", target(e), e.port)
+    };
+    item(
+        f,
+        area,
+        &dest,
+        vec![
+            (
+                "Verdict",
+                if e.allowed { "allowed" } else { "blocked" }.to_owned(),
+            ),
+            ("Sandbox", e.sandbox_name.clone()),
+            ("Host", or_dash(&e.host)),
+            ("TLS name (SNI)", or_dash(&e.sni)),
+            (
+                "Port",
+                if e.port == 0 {
+                    "— (dns)".to_owned()
+                } else {
+                    e.port.to_string()
+                },
+            ),
+            (
+                "Rule",
+                if e.rule.is_empty() {
+                    "—".to_owned()
+                } else {
+                    format!("{} ({})", e.rule, e.rule_id)
+                },
+            ),
+            ("Reason", or_dash(&e.reason)),
+            ("Hits", e.count.to_string()),
+            (
+                "First seen",
+                format!("{} ago", age(e.first_seen_ms / 1000, now_ms / 1000)),
+            ),
+            (
+                "Last seen",
+                format!("{} ago", age(e.last_seen_ms / 1000, now_ms / 1000)),
+            ),
+            (
+                "Sent / received",
+                format!("{} / {}", bytes(e.bytes_up), bytes(e.bytes_down)),
+            ),
+        ],
+    );
 }
 
-fn meter(label: &'static str, share: f64, value: String) -> Line<'static> {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
-    let filled = ((share.clamp(0.0, 1.0) * BAR as f64).round() as usize).min(BAR);
-    Line::from(vec![
-        Span::styled(label, Style::new().fg(MUTED)),
-        Span::styled("▮".repeat(filled), Style::new().fg(Color::White)),
-        Span::styled("▯".repeat(BAR - filled), Style::new().fg(DARK_GREY)),
-        Span::styled(format!(" {value}"), Style::new().fg(Color::White)),
-    ])
+fn rule_item(f: &mut Frame, area: Rect, r: &PolicyRule) {
+    let deny = r.decision == i32::from(Decision::Deny);
+    item(
+        f,
+        area,
+        &format!("Rule {}", r.id),
+        vec![
+            ("Decision", if deny { "deny" } else { "allow" }.to_owned()),
+            ("Resource", r.resource.clone()),
+            ("Origin", r.origin.clone()),
+            ("Scope", rule_scope(r)),
+            ("", String::new()),
+            (
+                "",
+                if deny {
+                    "A deny rule wins over every allow rule that covers the same host.".to_owned()
+                } else {
+                    "Sandboxes may connect here, unless a deny rule covers it.".to_owned()
+                },
+            ),
+        ],
+    );
+}
+
+fn secret_item(f: &mut Frame, area: Rect, s: &StoredSecret) {
+    let mut fields = vec![
+        ("Service", s.service.clone()),
+        ("Scope", scope_label(s)),
+        ("Value", "•••••• stored (never shown)".to_owned()),
+        ("Env in sandbox", s.env.join(", ")),
+        ("Sent only to", s.hosts.join(", ")),
+    ];
+    if s.custom {
+        let headers = if s.default_headers || s.headers.is_empty() {
+            "the defaults".to_owned()
+        } else {
+            s.headers.join(", ")
+        };
+        fields.push(("Headers", headers));
+    }
+    fields.push(("", String::new()));
+    fields.push((
+        "",
+        "Sandboxes see a placeholder; the gateway on this Mac sends the value.".to_owned(),
+    ));
+    item(f, area, &s.service, fields);
 }
 
 fn network(f: &mut Frame, app: &App, area: Rect) {
     let rows = app.log_rows();
-    if rows.is_empty() {
+    let shown = rows.len();
+    if app.log_total() == 0 {
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(""),
@@ -312,7 +624,7 @@ fn network(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let now_ms = now_unix().saturating_mul(1000);
+    let now_ms = crate::unix_now().saturating_mul(1000);
     let table_rows = rows.iter().map(|e| {
         let verdict = if e.allowed {
             Span::styled("ALLOW", Style::new().fg(GREY))
@@ -351,32 +663,18 @@ fn network(f: &mut Frame, app: &App, area: Rect) {
     .header(
         Row::new(["SEEN", "SANDBOX", "", "DESTINATION", "HITS", "RULE"])
             .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
-    )
-    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
-    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
-    .block(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(Style::new().fg(DARK_GREY)),
     );
     let mut state = TableState::new().with_selected(app.log_selected());
-    f.render_stateful_widget(table, area, &mut state);
+    f.render_stateful_widget(list(table, app, shown, app.log_total()), area, &mut state);
 }
 
-fn policy(f: &mut Frame, app: &App, area: Rect) {
-    let preset = app.policy.as_ref().map(|p| p.preset.as_str());
-    if preset.is_none_or(str::is_empty) {
-        let first = if preset.is_none() {
-            "Reading the egress policy…"
-        } else {
-            "No egress policy: sandboxes have no network."
-        };
+/// The Policy tab's first level: every policy, built-ins first.
+fn policies(f: &mut Frame, app: &App, area: Rect) {
+    if app.policy.is_none() {
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(""),
-                Line::from(first).style(Style::new().fg(Color::White)),
-                Line::from(""),
-                Line::from("Start one with `sbx policy init balanced` (or allow-all, deny-all)."),
+                Line::from("Reading the egress policies…").style(Style::new().fg(Color::White)),
             ])
             .alignment(Alignment::Center)
             .style(Style::new().fg(MUTED)),
@@ -384,21 +682,94 @@ fn policy(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    let shown = app.policy_rows();
+    let [top, table_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    let note = if app.default_policy().is_some() {
+        Span::styled(
+            " Each sandbox uses one policy; new ones get the default (*). Built-ins are read-only: n copies one.",
+            Style::new().fg(MUTED),
+        )
+    } else {
+        Span::styled(
+            " No default: sandboxes never given a policy have no network. Select one and press d.",
+            Style::new().fg(RED),
+        )
+    };
+    f.render_widget(Paragraph::new(Line::from(note)), top);
+    let rows = shown.iter().map(|p| {
+        Row::new(vec![
+            Line::from(Span::styled(
+                p.name.clone(),
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(if p.builtin { "built-in" } else { "custom" }).style(Style::new().fg(MUTED)),
+            Line::from(if p.from.is_empty() {
+                "—".to_owned()
+            } else {
+                p.from.clone()
+            })
+            .style(Style::new().fg(MUTED)),
+            Line::from(p.rule_count.to_string()),
+            Line::from(if p.sandboxes.is_empty() {
+                "—".to_owned()
+            } else {
+                p.sandboxes.join(", ")
+            }),
+            Line::from(Span::styled(
+                if p.default { "*" } else { "" },
+                Style::new().fg(GREEN),
+            )),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(24),
+            Constraint::Length(9),
+            Constraint::Length(14),
+            Constraint::Length(6),
+            Constraint::Min(20),
+            Constraint::Length(8),
+        ],
+    )
+    .header(
+        Row::new(["NAME", "KIND", "FROM", "RULES", "USED BY", "DEFAULT"])
+            .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
+    );
+    let mut state = TableState::new().with_selected(app.policy_selected());
+    f.render_stateful_widget(
+        list(table, app, shown.len(), app.policies().len()),
+        table_area,
+        &mut state,
+    );
+}
+
+/// The Policy tab's second level: the open policy's rules, then the own
+/// rules of the sandboxes that use it.
+fn policy_rules(f: &mut Frame, app: &App, area: Rect) {
+    let Some(open) = app.opened_policy() else {
+        return policies(f, app, area);
+    };
     let rules = app.rules();
     let [top, table_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
-    let added = rules.iter().filter(|r| r.origin != "default").count();
+    let what = if open.builtin {
+        "built-in, read-only (esc, then n to copy it)".to_owned()
+    } else {
+        crate::policy::kind_of(false, &open.from)
+    };
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(" Preset ", Style::new().fg(MUTED)),
+            Span::styled(" Policy ", Style::new().fg(MUTED)),
             Span::styled(
-                preset.unwrap_or_default().to_owned(),
+                open.name.clone(),
                 Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(
-                    "   {} rules, {added} added.  Deny wins over allow; anything no rule allows is blocked.",
-                    rules.len()
+                    "  {what}{}.  Deny wins over allow; anything no rule allows is blocked.",
+                    if open.default { ", the default" } else { "" }
                 ),
                 Style::new().fg(MUTED),
             ),
@@ -424,7 +795,7 @@ fn policy(f: &mut Frame, app: &App, area: Rect) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(6),
+            Constraint::Length(12),
             Constraint::Length(7),
             Constraint::Min(30),
             Constraint::Length(9),
@@ -434,16 +805,93 @@ fn policy(f: &mut Frame, app: &App, area: Rect) {
     .header(
         Row::new(["ID", "RULE", "RESOURCE", "ORIGIN", "SCOPE"])
             .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
-    )
-    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
-    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
-    .block(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(Style::new().fg(DARK_GREY)),
     );
     let mut state = TableState::new().with_selected(app.rule_selected());
-    f.render_stateful_widget(table, table_area, &mut state);
+    f.render_stateful_widget(
+        list(table, app, rules.len(), app.rule_total()),
+        table_area,
+        &mut state,
+    );
+}
+
+/// A small form row: a marker when the cursor is on it, then the label.
+fn form_label(on: bool, text: &str) -> Vec<Span<'static>> {
+    vec![
+        if on {
+            Span::styled("› ", Style::new().fg(GREEN))
+        } else {
+            Span::raw("  ")
+        },
+        Span::styled(
+            format!("{text:<9}"),
+            Style::new().fg(if on { Color::White } else { MUTED }),
+        ),
+    ]
+}
+
+/// `‹ value ›`, the way every ←→ choice is drawn.
+fn choice(value: &str) -> [Span<'static>; 3] {
+    [
+        Span::styled("‹ ", Style::new().fg(MUTED)),
+        Span::styled(
+            format!(" {value} "),
+            Style::new().fg(Color::Black).bg(Color::White),
+        ),
+        Span::styled(" ›", Style::new().fg(MUTED)),
+    ]
+}
+
+fn policy_form(f: &mut Frame, area: Rect, form: &PolicyForm) {
+    let inner = popup(f, area, 72, 10, "New policy");
+    let mut name = form_label(true, "Name");
+    name.push(Span::raw(format!("{}▏", form.name)));
+    let mut from = form_label(false, "Copy of");
+    from.extend(choice(form.from()));
+    let lines = vec![
+        Line::from(name),
+        Line::from(from),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Lowercase letters, digits and dashes. It starts with every rule the",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            "policy it copies has now; later changes to either stay apart.",
+            Style::new().fg(MUTED),
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The details view's policy picker.
+fn policy_picker(f: &mut Frame, area: Rect, pick: &PolicyPick) {
+    let height = u16::try_from(pick.names.len()).unwrap_or(10).min(12) + 5;
+    let inner = popup(f, area, 56, height, "Swap policy");
+    let mut lines: Vec<Line> = pick
+        .names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let now = if *n == pick.current { "  (now)" } else { "" };
+            if i == pick.at {
+                Line::from(vec![
+                    Span::styled("› ", Style::new().fg(GREEN)),
+                    Span::styled(
+                        format!("{n}{now}"),
+                        Style::new().fg(Color::Black).bg(Color::White),
+                    ),
+                ])
+            } else {
+                Line::from(format!("  {n}{now}"))
+            }
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "New connections follow it at once; open ones are not re-checked.",
+        Style::new().fg(MUTED),
+    )));
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn rule_form(f: &mut Frame, area: Rect, form: &RuleForm) {
@@ -453,50 +901,21 @@ fn rule_form(f: &mut Frame, area: Rect, form: &RuleForm) {
         "Block network"
     };
     let inner = popup(f, area, 72, 11, title);
-    let label = |on: bool, text: &str| {
-        vec![
-            if on {
-                Span::styled("› ", Style::new().fg(GREEN))
-            } else {
-                Span::raw("  ")
-            },
-            Span::styled(
-                format!("{text:<9}"),
-                Style::new().fg(if on { Color::White } else { MUTED }),
-            ),
-        ]
-    };
-    let on_resource = form.field == RuleField::Resource;
-    let mut resource = label(on_resource, "Hosts");
-    resource.push(if form.resources.is_empty() && !on_resource {
-        Span::styled(
-            "(api.example.com, *.example.org, 10.0.0.0/8:443)",
-            Style::new().fg(MUTED),
-        )
-    } else {
-        Span::raw(format!(
-            "{}{}",
-            form.resources,
-            if on_resource { "▏" } else { "" }
-        ))
-    });
-    let mut scope = label(form.field == RuleField::Scope, "For");
-    scope.extend([
-        Span::styled("‹ ", Style::new().fg(MUTED)),
-        Span::styled(
-            format!(" {} ", form.scope().1),
-            Style::new().fg(Color::Black).bg(Color::White),
-        ),
-        Span::styled(" ›", Style::new().fg(MUTED)),
-    ]);
+    let mut resource = form_label(true, "Hosts");
+    resource.push(Span::raw(format!("{}▏", form.resources)));
+    let mut into = form_label(false, "Into");
+    into.push(Span::styled(
+        form.policy.clone(),
+        Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+    ));
     let note = if form.allow {
-        "Sandboxes may then connect there, unless a deny rule covers it."
+        "Sandboxes using it may then connect there, unless a deny rule covers it."
     } else {
         "A deny rule wins over every allow rule that covers the same host."
     };
     let lines = vec![
         Line::from(resource),
-        Line::from(scope),
+        Line::from(into),
         Line::from(""),
         Line::from(Span::styled(
             "Same syntax as `sbx policy allow network`: host, *.host (one label),",
@@ -536,7 +955,9 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
         .max()
         .unwrap_or(0)
         .clamp(12, 32) as u16;
-    let rows = app.secrets.iter().map(|s| {
+    let shown = app.secret_rows();
+    let count = shown.len();
+    let rows = shown.into_iter().map(|s| {
         Row::new(vec![
             Line::from(scope_label(s)),
             Line::from(Span::styled(
@@ -567,16 +988,9 @@ fn secrets(f: &mut Frame, app: &App, area: Rect) {
             "SENT ONLY TO",
         ])
         .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
-    )
-    .row_highlight_style(Style::new().bg(DARK_GREY).fg(Color::White))
-    .highlight_symbol(Span::styled("▌", Style::new().fg(GREEN)))
-    .block(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(Style::new().fg(DARK_GREY)),
     );
     let mut state = TableState::new().with_selected(app.secret_selected());
-    f.render_stateful_widget(table, area, &mut state);
+    f.render_stateful_widget(list(table, app, count, app.secrets.len()), area, &mut state);
 }
 
 /// Where a secret's value goes: its hosts and, for a custom secret whose
@@ -705,8 +1119,194 @@ fn secret_form(f: &mut Frame, area: Rect, form: &SecretForm) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Lines the details view shows at once in a terminal `rows` high: the
+/// popup leaves a line above and below, then border and padding take two
+/// more on each side.
+pub fn details_height(rows: u16) -> u16 {
+    // Tabs, toast and footer take three rows; the frame two more.
+    rows.saturating_sub(banner_rows(rows) + 5)
+}
+
+/// Rows the banner takes on a terminal `rows` tall.
+fn banner_rows(rows: u16) -> u16 {
+    if rows >= BANNER_MIN_ROWS { BANNER } else { 0 }
+}
+
+/// One sandbox's settings: what it was made with, what it uses now, and
+/// which parts can still change.
+fn details(f: &mut Frame, app: &App, area: Rect, v: &DetailsView) {
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(GREEN))
+        .title(Span::styled(
+            format!(" {} ", v.name),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .padding(ratatui::widgets::Padding::horizontal(2));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let mut lines: Vec<Line> = Vec::new();
+    match (app.inspection(), app.details_error()) {
+        (Some(i), _) => {
+            let label_w = 14;
+            let picked = app.port_selected();
+            for (n, sec) in sections(i, crate::unix_now()).into_iter().enumerate() {
+                if n > 0 {
+                    lines.push(Line::raw(""));
+                }
+                let note = sec.change.dashboard_note();
+                let note_style = match sec.change {
+                    Change::With { .. } => Style::new().fg(GREY),
+                    _ => Style::new().fg(MUTED),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        sec.title,
+                        Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        if note.is_empty() {
+                            String::new()
+                        } else {
+                            format!("   {note}")
+                        },
+                        note_style,
+                    ),
+                ]));
+                let is_ports = sec.title == "Ports" && !i.sandbox.ports.is_empty();
+                for (row, (k, val)) in sec.rows.iter().enumerate() {
+                    let on = is_ports && picked == Some(row);
+                    let style = if on {
+                        Style::new().fg(GREEN).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(GREY)
+                    };
+                    let mark = if on { "› " } else { "  " };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{mark}{k:<label_w$}"), Style::new().fg(MUTED)),
+                        Span::styled(val.clone(), style),
+                    ]));
+                }
+                if sec.title == "Resources" {
+                    let u = app.usage.get(&i.sandbox.id);
+                    let (cpu, mem) = match u {
+                        Some(u) => (
+                            u.cpu_pct
+                                .map_or_else(|| "—".to_owned(), |c| format!("{c:.0}%")),
+                            format!("{} of {}", bytes(u.mem_used), bytes(u.mem_total)),
+                        ),
+                        None => ("—".to_owned(), "—".to_owned()),
+                    };
+                    for (k, val) in [("CPU now", cpu), ("Memory now", mem)] {
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("  {k:<label_w$}"), Style::new().fg(MUTED)),
+                            Span::styled(val, Style::new().fg(GREY)),
+                        ]));
+                    }
+                }
+            }
+        }
+        (None, Some(e)) => lines.push(Line::styled(format!("✗ {e}"), Style::new().fg(RED))),
+        (None, None) => lines.push(Line::styled("Loading…", Style::new().fg(MUTED))),
+    }
+    debug_assert!(
+        app.inspection().is_none() || usize::from(app.details_lines(&v.id)) == lines.len(),
+        "details_lines must count what is drawn"
+    );
+    // Scroll no further than the last line, even before a resize is seen.
+    let most = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_sub(inner.height);
+    f.render_widget(Paragraph::new(lines).scroll((v.scroll.min(most), 0)), inner);
+    match &v.sub {
+        DetailsSub::None => {}
+        DetailsSub::Publish(spec) => {
+            let inner = popup(f, area, 64, 9, "Publish a port");
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            spec.clone(),
+                            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("▏", Style::new().fg(GREEN)),
+                    ]),
+                    Line::raw(""),
+                    Line::styled(
+                        "[[HOST_IP:]HOST_PORT:]SANDBOX_PORT, e.g. 8080:3000 or 3000",
+                        Style::new().fg(MUTED),
+                    ),
+                    Line::styled(
+                        "Host side is 127.0.0.1 unless HOST_IP says otherwise; the",
+                        Style::new().fg(MUTED),
+                    ),
+                    Line::styled(
+                        "service in the sandbox must listen on 0.0.0.0.",
+                        Style::new().fg(MUTED),
+                    ),
+                ]),
+                inner,
+            );
+        }
+        DetailsSub::ConfirmUnpublish { spec, ports } => confirm(
+            f,
+            area,
+            "Unpublish",
+            &format!(
+                "Stop publishing {} ({spec})?  y / n",
+                if ports.is_empty() {
+                    "nothing published now".to_owned()
+                } else {
+                    ports.join(", ")
+                }
+            ),
+        ),
+        DetailsSub::PickPolicy(pick) => policy_picker(f, area, pick),
+        DetailsSub::ConfirmPolicy { from, to } => confirm(
+            f,
+            area,
+            "Swap policy",
+            &format!(
+                "Give {} the {to} policy{}? Its new connections follow {to} at once; open ones are not re-checked.  y / n",
+                v.name,
+                if from.is_empty() {
+                    String::new()
+                } else {
+                    format!(" instead of {from}")
+                }
+            ),
+        ),
+    }
+}
+
 fn keys(f: &mut Frame, app: &App, area: Rect) {
     let pairs: &[(&str, &str)] = match (&app.modal, app.panel) {
+        (Modal::None, _) if app.filtering => &[
+            ("type", "to filter"),
+            ("↑↓", "select"),
+            ("enter", "keep filter"),
+            ("esc", "clear"),
+        ],
+        (Modal::Details(v), _) => match v.sub {
+            DetailsSub::Publish(_) => {
+                &[("enter", "publish"), ("ctrl-u", "clear"), ("esc", "cancel")]
+            }
+            DetailsSub::ConfirmUnpublish { .. } => &[("y", "unpublish"), ("any key", "keep")],
+            DetailsSub::PickPolicy(_) => &[("↑↓", "choose"), ("enter", "swap"), ("esc", "cancel")],
+            DetailsSub::ConfirmPolicy { .. } => &[("y", "swap"), ("any key", "keep")],
+            DetailsSub::None => &[
+                ("a", "attach"),
+                ("x", "shell"),
+                ("s", "start/stop"),
+                ("↑↓", "select port"),
+                ("p", "publish"),
+                ("u", "unpublish"),
+                ("P", "policy"),
+                ("pgup/pgdn", "scroll"),
+                ("esc", "back"),
+            ],
+        },
         (Modal::Secret(_), _) => &[
             ("tab", "next"),
             ("←→", "change"),
@@ -714,11 +1314,11 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("enter", "store"),
             ("esc", "cancel"),
         ],
-        (Modal::Rule(_), _) => &[
-            ("tab", "next"),
-            ("←→", "change"),
+        (Modal::Rule(_), _) => &[("ctrl-u", "clear"), ("enter", "save"), ("esc", "cancel")],
+        (Modal::NewPolicy(_), _) => &[
+            ("←→", "copy of"),
             ("ctrl-u", "clear"),
-            ("enter", "save"),
+            ("enter", "create"),
             ("esc", "cancel"),
         ],
         (Modal::Create(_), _) => &[
@@ -728,7 +1328,9 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("esc", "cancel"),
         ],
         (_, Panel::Sandboxes) => &[
-            ("enter", "attach"),
+            ("enter", "open"),
+            ("/", "filter"),
+            ("a", "attach"),
             ("x", "shell"),
             ("s", "start/stop"),
             ("c", "create"),
@@ -737,19 +1339,56 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("?", "help"),
             ("q", "quit"),
         ],
-        (_, Panel::Policy) => &[
-            ("↑↓", "select"),
+        (_, Panel::Policy) if app.drilled => &[
             ("a", "allow"),
             ("b", "block"),
             ("r", "remove rule"),
+            ("esc", "back"),
+            ("tab", "secrets"),
+            ("q", "quit"),
+        ],
+        (_, Panel::Policy) if app.policy_open.is_some() => &[
+            ("↑↓", "select"),
+            ("enter", "open"),
+            ("/", "filter"),
+            ("a", "allow"),
+            ("b", "block"),
+            ("r", "remove rule"),
+            ("esc", "policies"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        (_, Panel::Secrets) if app.drilled => &[
+            ("e", "replace value"),
+            ("r", "remove"),
+            ("esc", "back"),
+            ("tab", "sandboxes"),
+            ("q", "quit"),
+        ],
+        (_, Panel::Network) if app.drilled => &[
+            ("a", "allow host"),
+            ("b", "block host"),
+            ("esc", "back"),
+            ("tab", "policy"),
+            ("q", "quit"),
+        ],
+        (_, Panel::Policy) => &[
+            ("↑↓", "select"),
+            ("enter", "rules"),
+            ("/", "filter"),
+            ("n", "new"),
+            ("d", "make default"),
+            ("r", "delete"),
             ("tab", "secrets"),
             ("?", "help"),
             ("q", "quit"),
         ],
         (_, Panel::Secrets) => &[
             ("↑↓", "select"),
+            ("enter", "open"),
+            ("/", "filter"),
             ("n", "new secret"),
-            ("enter", "replace value"),
+            ("e", "replace value"),
             ("r", "remove"),
             ("tab", "sandboxes"),
             ("?", "help"),
@@ -757,6 +1396,8 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
         ],
         (_, Panel::Network) => &[
             ("↑↓", "select"),
+            ("enter", "open"),
+            ("/", "filter"),
             ("a", "allow host"),
             ("b", "block host"),
             ("tab", "policy"),
@@ -810,27 +1451,38 @@ fn confirm(f: &mut Frame, area: Rect, title: &str, text: &str) {
 
 fn help(f: &mut Frame, area: Rect) {
     let rows: &[(&str, &str)] = &[
+        ("Every tab", ""),
+        ("  ↑↓ / jk", "select a row"),
+        ("  enter", "open it: every field, and its keys"),
+        ("  /", "filter the list; enter keeps it, esc clears it"),
+        (
+            "  esc",
+            "back: out of a row, off the filter, out of a policy",
+        ),
+        ("  tab", "next: Sandboxes, Network, Policy, Secrets"),
         ("Sandboxes", ""),
-        ("  ←↑↓→ / hjkl", "select a sandbox"),
-        ("  enter", "attach to its agent (starts it if needed)"),
+        ("  a", "attach to its agent (starts it if needed)"),
         ("  x", "open a shell in it"),
+        ("    p / u", "opened: publish or unpublish a port"),
+        ("    P", "opened: swap its egress policy"),
         ("  s", "start or stop it"),
         ("  c", "create a sandbox and attach"),
         ("  r", "remove it"),
         ("Network", ""),
-        ("  ↑↓ / jk", "select a connection"),
-        ("  a / b", "allow or block its host for every sandbox"),
+        ("  a / b", "allow or block its host: in the sandbox's"),
+        ("  ", "  custom policy, else for that sandbox only"),
         ("Policy", ""),
-        ("  ↑↓ / jk", "select a rule"),
-        ("  a / b", "allow or block hosts you type"),
-        ("  r", "remove the selected rule"),
+        ("  enter", "a policy's rules; again for one rule"),
+        ("  n", "new policy, a copy of the selected one"),
+        ("  d", "make the selected policy the default"),
+        ("  r", "delete a policy; on a rule, remove it"),
+        ("  a / b", "in a custom policy: allow or block hosts"),
         ("Secrets", ""),
         ("  n", "store a key for one sandbox or all"),
         ("  ", "  a known service, or any API (custom)"),
-        ("  enter", "replace the selected secret's value"),
+        ("  e", "replace the selected secret's value"),
         ("  r", "remove the selected secret"),
         ("Anywhere", ""),
-        ("  tab", "next: Sandboxes, Network, Policy, Secrets"),
         ("  ?", "this help"),
         ("  q, ctrl-c", "quit (sandboxes keep running)"),
     ];
@@ -861,7 +1513,7 @@ fn help(f: &mut Frame, area: Rect) {
 }
 
 fn create(f: &mut Frame, area: Rect, form: &CreateForm) {
-    let inner = popup(f, area, 64, 12, "New sandbox");
+    let inner = popup(f, area, 64, 13, "New sandbox");
     let field = |which: Field, label: &str, value: Line<'static>| {
         let on = form.field == which;
         let marker = if on {
@@ -918,6 +1570,19 @@ fn create(f: &mut Frame, area: Rect, form: &CreateForm) {
             }),
         ),
         field(
+            Field::Policy,
+            "Policy",
+            Line::from(Vec::from(choice(&if form.policy().is_empty() {
+                if form.default_policy.is_empty() {
+                    "default".to_owned()
+                } else {
+                    format!("default ({})", form.default_policy)
+                }
+            } else {
+                form.policy().to_owned()
+            }))),
+        ),
+        field(
             Field::Clone,
             "Clone repo",
             Line::from(if form.clone {
@@ -947,23 +1612,34 @@ fn state_label(s: State) -> &'static str {
     }
 }
 
+/// Published ports for a list cell: `host→sandbox`, the address only when
+/// it is not loopback, the port the OS picked when the host port was 0.
 fn ports(s: &Sandbox) -> String {
     if s.ports.is_empty() {
-        return "no published ports".into();
+        return "—".into();
     }
-    let list: Vec<String> = s.ports.iter().map(crate::ports::display).collect();
-    format!("ports {}", list.join(", "))
-}
-
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+    let list: Vec<String> = s
+        .ports
+        .iter()
+        .map(|p| {
+            let host = if p.host_port == 0 {
+                p.bound_port
+            } else {
+                p.host_port
+            };
+            let ip = if p.host_ip.is_empty() || p.host_ip == "127.0.0.1" {
+                String::new()
+            } else {
+                format!("{}:", p.host_ip)
+            };
+            format!("{ip}{host}→{}", p.sandbox_port)
+        })
+        .collect();
+    list.join(", ")
 }
 
 /// `then` to `now`, both Unix seconds, as "5s", "3m", "2h", "4d".
-pub fn age(then: i64, now: i64) -> String {
+pub(crate) fn age(then: i64, now: i64) -> String {
     let s = now.saturating_sub(then).max(0);
     match s {
         0..60 => format!("{s}s"),
@@ -974,7 +1650,7 @@ pub fn age(then: i64, now: i64) -> String {
 }
 
 /// Binary units, one decimal from a GiB up: "512M", "1.5G".
-pub fn bytes(n: u64) -> String {
+pub(crate) fn bytes(n: u64) -> String {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     if n >= GIB {
@@ -994,16 +1670,6 @@ fn home_relative(path: &str) -> String {
         },
         _ => path.to_owned(),
     }
-}
-
-/// Keeps the end of `s` (the interesting part of a path) within `width`.
-pub fn shorten(s: &str, width: usize) -> String {
-    let n = s.chars().count();
-    if n <= width || width < 2 {
-        return s.to_owned();
-    }
-    let tail: String = s.chars().skip(n - (width - 1)).collect();
-    format!("…{tail}")
 }
 
 #[cfg(test)]
@@ -1050,7 +1716,7 @@ mod tests {
     }
 
     #[test]
-    fn cards_show_state_usage_and_a_dash_without_stats() {
+    fn the_sandbox_list_shows_state_usage_and_a_dash_without_stats() {
         let mut app = App::new("/".into());
         app.set_sandboxes(vec![
             sandbox("1", "app-claude", State::Running),
@@ -1064,14 +1730,15 @@ mod tests {
         };
         app.set_stats(vec![("1".into(), g(0, 100))]);
         app.set_stats(vec![("1".into(), g(50, 200))]);
-        let out = render(&app, 100, 24);
+        let out = render(&app, 140, 24);
         assert!(out.contains("app-claude"), "{out}");
         assert!(out.contains("running"), "{out}");
         assert!(out.contains(" 50%"), "{out}");
         assert!(out.contains("1.0G / 2.0G"), "{out}");
         assert!(out.contains("old-codex"), "{out}");
         assert!(out.contains("stopped"), "{out}");
-        assert!(out.contains("CPU  —"), "{out}");
+        assert!(out.contains("— / 2.0G"), "{out}");
+        assert!(out.contains("NAME") && out.contains("WORKSPACE"), "{out}");
         assert!(out.contains("1 running · 2 total"), "{out}");
     }
 
@@ -1217,48 +1884,82 @@ mod tests {
     }
 
     #[test]
-    fn policy_panel_lists_the_preset_and_every_rule() {
-        use sbx_proto::v1::{Decision, Policy, PolicyRule};
+    fn policy_tab_lists_policies_then_the_open_ones_rules() {
+        use super::super::app::PolicySnapshot;
+        use sbx_proto::v1::{Decision, NamedPolicy, Policy, PolicyRule};
         let mut app = App::new("/".into());
         app.panel = Panel::Policy;
         let out = render(&app, 140, 12);
-        assert!(out.contains("Reading the egress policy"), "{out}");
-        app.set_policy(Policy::default());
-        let out = render(&app, 140, 12);
-        assert!(out.contains("No egress policy"), "{out}");
-        app.set_policy(Policy {
-            preset: "balanced".into(),
-            rules: vec![
-                PolicyRule {
-                    id: "r1".into(),
-                    decision: Decision::Allow.into(),
-                    resource: "api.anthropic.com".into(),
-                    origin: "default".into(),
+        assert!(out.contains("Reading the egress policies"), "{out}");
+        let builtin = |name: &str| NamedPolicy {
+            name: name.into(),
+            builtin: true,
+            rule_count: 1,
+            ..Default::default()
+        };
+        let mut snap = PolicySnapshot {
+            list: vec![
+                builtin("balanced"),
+                NamedPolicy {
+                    name: "mine".into(),
+                    from: "balanced".into(),
+                    rule_count: 2,
+                    sandboxes: vec!["web".into()],
                     ..Default::default()
                 },
-                PolicyRule {
+            ],
+            whole: Policy {
+                rules: vec![PolicyRule {
                     id: "r50".into(),
                     decision: Decision::Deny.into(),
                     resource: "**.evil.test".into(),
                     sandbox_id: "1".into(),
                     sandbox_name: "web".into(),
                     origin: "added".into(),
-                },
-            ],
-        });
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        snap.rules.insert(
+            "mine".into(),
+            vec![PolicyRule {
+                id: "r1".into(),
+                decision: Decision::Allow.into(),
+                resource: "api.anthropic.com".into(),
+                origin: "default".into(),
+                policy: "mine".into(),
+                ..Default::default()
+            }],
+        );
+        app.set_policies(snap.clone());
+        let out = render(&app, 140, 12);
+        assert!(out.contains("No default"), "{out}");
+        snap.list[0].default = true;
+        app.set_policies(snap);
+        app.set_sandboxes(vec![Sandbox {
+            policy: "mine".into(),
+            ..sandbox("1", "web", State::Running)
+        }]);
         let out = render(&app, 140, 12);
         for want in [
-            "Policy",
-            "balanced",
-            "2 rules, 1 added",
+            "NAME", "KIND", "USED BY", "balanced", "built-in", "mine", "custom", "web", "*",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        app.policy_open = Some("mine".into());
+        let out = render(&app, 140, 12);
+        for want in [
+            "Policy mine",
+            "custom, from balanced",
             "r1",
             "allow",
             "api.anthropic.com",
-            "global (all sandboxes)",
+            "policy mine",
             "r50",
             "deny",
             "**.evil.test",
-            "web",
         ] {
             assert!(out.contains(want), "{want}: {out}");
         }
@@ -1271,6 +1972,21 @@ mod tests {
             Modal::Help,
             Modal::ConfirmQuit,
             Modal::Create(CreateForm::new("/work".into())),
+            Modal::NewPolicy(PolicyForm {
+                name: "work".into(),
+                froms: vec!["balanced".into()],
+                from: 0,
+            }),
+            Modal::ConfirmDefault {
+                name: "deny-all".into(),
+                previous: "balanced".into(),
+            },
+            Modal::ConfirmDeletePolicy("work".into()),
+            Modal::Rule(RuleForm {
+                allow: true,
+                resources: "a.test".into(),
+                policy: "work".into(),
+            }),
         ] {
             app.modal = m;
             render(&app, 20, 5);
@@ -1285,7 +2001,126 @@ mod tests {
         assert_eq!(age(10, 0), "0s");
         assert_eq!(bytes(512 << 20), "512M");
         assert_eq!(bytes(3 << 29), "1.5G");
-        assert_eq!(shorten("/a/very/long/path", 8), "…ng/path");
-        assert_eq!(shorten("/short", 8), "/short");
+    }
+
+    #[test]
+    fn details_say_what_is_fixed_and_what_can_change_and_never_a_secret() {
+        use super::super::app::{DetailsSub, DetailsView};
+        use sbx_proto::v1::{Policy, StoredSecret};
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![sandbox("1", "app-claude", State::Running)]);
+        app.set_secrets(sbx_proto::v1::ListSecretsResponse {
+            secrets: vec![StoredSecret {
+                sandbox_id: "1".into(),
+                sandbox_name: "app-claude".into(),
+                service: "github".into(),
+                hosts: vec!["api.github.com".into()],
+                env: vec!["GH_TOKEN".into()],
+                ..Default::default()
+            }],
+            services: Vec::new(),
+        });
+        app.modal = Modal::Details(DetailsView {
+            id: "1".into(),
+            name: "app-claude".into(),
+            port_pick: None,
+            scroll: 0,
+            sub: DetailsSub::None,
+        });
+        let loading = render(&app, 110, 50);
+        assert!(loading.contains("Loading…"), "{loading}");
+        app.set_details(
+            "1".into(),
+            Ok((
+                sandbox("1", "app-claude", State::Running),
+                Policy {
+                    name: "balanced".into(),
+                    builtin: true,
+                    ..Default::default()
+                },
+            )),
+        );
+        let out = render(&app, 110, 50);
+        for want in [
+            "╭ app-claude ─",
+            "Resources   fixed at creation",
+            "Workspace   fixed at creation",
+            "Ports   changeable: p publish · u unpublish",
+            "Network   changeable: P to swap the policy",
+            "Secrets   changeable: Secrets tab",
+            "balanced (built-in)",
+            "this sandbox, env GH_TOKEN",
+            "CPU now",
+            "p publish",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+        assert!(!out.contains("gho_"), "{out}");
+    }
+
+    #[test]
+    fn a_short_terminal_scrolls_the_details_and_stops_at_the_end() {
+        use super::super::app::{DetailsSub, DetailsView};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use sbx_proto::v1::Policy;
+        let now = Instant::now();
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![sandbox("1", "app-claude", State::Running)]);
+        app.modal = Modal::Details(DetailsView {
+            id: "1".into(),
+            name: "app-claude".into(),
+            port_pick: None,
+            scroll: 0,
+            sub: DetailsSub::None,
+        });
+        app.set_details(
+            "1".into(),
+            Ok((
+                sandbox("1", "app-claude", State::Running),
+                Policy::default(),
+            )),
+        );
+        app.details_height = details_height(24);
+        let top = render(&app, 110, 24);
+        assert!(!top.contains("Secrets   changeable"), "{top}");
+        for _ in 0..5 {
+            app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), now);
+        }
+        let end = render(&app, 110, 24);
+        assert!(end.contains("Secrets   changeable"), "{end}");
+        // However far PgDn went, one PgUp moves back up at once.
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), now);
+        assert_ne!(render(&app, 110, 24), end);
+    }
+
+    #[test]
+    fn a_filter_shows_matching_rows_and_says_how_many() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let now = std::time::Instant::now();
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![
+            sandbox("1", "app-claude", State::Running),
+            sandbox("2", "old-codex", State::Stopped),
+        ]);
+        for c in ['/', 'C', 'O', 'D'] {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
+        }
+        let out = render(&app, 140, 24);
+        assert!(out.contains("/COD▏  1 of 2"), "{out}");
+        assert!(
+            out.contains("old-codex") && !out.contains("app-claude"),
+            "{out}"
+        );
+        assert_eq!(
+            app.selected().unwrap().id,
+            "2",
+            "selection moves onto a shown row"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+        let out = render(&app, 140, 24);
+        assert!(
+            out.contains("app-claude") && !out.contains(" of 2"),
+            "{out}"
+        );
     }
 }
