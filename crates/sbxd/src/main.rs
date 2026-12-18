@@ -67,13 +67,15 @@ struct Args {
     /// The API socket (default: `sbxd.sock` in the state directory).
     #[arg(long, env = "SBX_SOCKET", value_name = "PATH")]
     socket: Option<PathBuf>,
-    /// Hosted: also serve this uid, the control plane (sbx-api) that serves
-    /// this user through the browser. The socket is then made reachable by
-    /// it; its directory must not be reachable by other users. Off by default.
+    /// Hosted: also serve this user (a uid or a user name), the control
+    /// plane (sbx-api) that serves this user through the browser. The socket
+    /// is then made reachable by it; its directory must not be reachable by
+    /// other users. Off by default.
     #[arg(
         long,
         env = "SBX_CONTROL_UID",
-        value_name = "UID",
+        value_name = "USER",
+        value_parser = parse_user,
         requires = "workspace_root"
     )]
     control_uid: Option<u32>,
@@ -81,6 +83,18 @@ struct Args {
     /// paths, extra workspaces, host-repository clones and published ports.
     #[arg(long, env = "SBX_WORKSPACE_ROOT", value_name = "DIR")]
     workspace_root: Option<PathBuf>,
+}
+
+/// A uid, or the name of a user on this host.
+fn parse_user(s: &str) -> Result<u32, String> {
+    if let Ok(uid) = s.parse::<u32>() {
+        return Ok(uid);
+    }
+    match nix::unistd::User::from_name(s) {
+        Ok(Some(u)) => Ok(u.uid.as_raw()),
+        Ok(None) => Err(format!("no user {s:?}")),
+        Err(e) => Err(format!("looking up {s:?}: {e}")),
+    }
 }
 
 /// Opens the audit log, with an OTLP exporter when one is configured.
@@ -228,4 +242,17 @@ async fn run() -> Result<()> {
     let _ = std::fs::remove_file(&paths.socket);
     let _ = tokio::task::spawn_blocking(move || audit.shutdown()).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn control_users_are_uids_or_names() {
+        assert_eq!(parse_user("1234").unwrap(), 1234);
+        assert_eq!(parse_user("root").unwrap(), 0);
+        assert!(parse_user("no-such-user-sbx").is_err());
+    }
 }

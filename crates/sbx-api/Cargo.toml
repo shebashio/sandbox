@@ -53,3 +53,56 @@ tower.workspace = true
 
 [lints]
 workspace = true
+
+# The server package, built by scripts/package-linux.sh from the staged tree
+# in target/release/linux-pkg/server. It needs shebash-sbx (sbxd, the guest,
+# the VMM) at the same version; postinst warns when they differ.
+[package.metadata.deb]
+name = "shebash-sbx-server"
+maintainer = "SHE BASH <https://github.com/shebashio/sandbox/issues>"
+copyright = "SHE BASH"
+extended-description = """\
+The hosted SHE BASH Sandbox service for one KVM host: sbx-api serves the \
+web UI and API behind Cloudflare Access and gives each signed-in person a \
+tenant of their own, an sbxd running as its own Linux user (sbxd@.service), \
+with quotas, metering and an admin API. See docs/hosting.md."""
+section = "net"
+priority = "optional"
+depends = "libc6 (>= 2.34), shebash-sbx, systemd, passwd"
+recommends = ""
+maintainer-scripts = "../../packaging/linux/server/scripts/"
+# Files under /etc are conffiles: an admin's edits survive upgrades.
+assets = [
+  ["target/release/linux-pkg/server/usr/bin/sbx-api", "usr/bin/", "755"],
+  ["target/release/linux-pkg/server/usr/lib/systemd/system/sbx-api.service", "usr/lib/systemd/system/", "644"],
+  ["target/release/linux-pkg/server/usr/lib/systemd/system/sbxd@.service", "usr/lib/systemd/system/", "644"],
+  ["target/release/linux-pkg/server/usr/lib/sysusers.d/shebash-sbx-server.conf", "usr/lib/sysusers.d/", "644"],
+  ["target/release/linux-pkg/server/usr/lib/tmpfiles.d/shebash-sbx-server.conf", "usr/lib/tmpfiles.d/", "644"],
+  ["target/release/linux-pkg/server/etc/sbx/sbx-api.env", "etc/sbx/", "644"],
+  ["target/release/linux-pkg/server/etc/sbx/sbxd-tenant.env", "etc/sbx/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "shebash-sbx-server"
+summary = "SHE BASH Sandbox hosted service: sbx-api and per-tenant sbxd units"
+url = "https://github.com/shebashio/sandbox"
+vendor = "SHE BASH"
+license = "LicenseRef-SHEBASH-Proprietary"
+auto-req = "disabled"
+post_install_script = "../../packaging/linux/server/scripts/postinst"
+pre_uninstall_script = "../../packaging/linux/server/scripts/prerm"
+assets = [
+  { source = "target/release/linux-pkg/server/usr/bin/sbx-api", dest = "/usr/bin/sbx-api", mode = "755" },
+  { source = "target/release/linux-pkg/server/usr/lib/systemd/system/sbx-api.service", dest = "/usr/lib/systemd/system/sbx-api.service", mode = "644" },
+  { source = "target/release/linux-pkg/server/usr/lib/systemd/system/sbxd@.service", dest = "/usr/lib/systemd/system/sbxd@.service", mode = "644" },
+  { source = "target/release/linux-pkg/server/usr/lib/sysusers.d/shebash-sbx-server.conf", dest = "/usr/lib/sysusers.d/shebash-sbx-server.conf", mode = "644" },
+  { source = "target/release/linux-pkg/server/usr/lib/tmpfiles.d/shebash-sbx-server.conf", dest = "/usr/lib/tmpfiles.d/shebash-sbx-server.conf", mode = "644" },
+  { source = "target/release/linux-pkg/server/etc/sbx/sbx-api.env", dest = "/etc/sbx/sbx-api.env", mode = "644", config = "noreplace" },
+  { source = "target/release/linux-pkg/server/etc/sbx/sbxd-tenant.env", dest = "/etc/sbx/sbxd-tenant.env", mode = "644", config = "noreplace" },
+]
+
+[package.metadata.generate-rpm.requires]
+glibc = ">= 2.34"
+shebash-sbx = "*"
+systemd = "*"
+shadow-utils = "*"

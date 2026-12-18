@@ -3,6 +3,8 @@
 #   sbx-<version>-linux-<arch>.tar.gz          tarball with install.sh
 #   shebash-sbx_<version>-1_<amd64|arm64>.deb  cargo-deb
 #   shebash-sbx-<version>-1.<arch>.rpm         cargo-generate-rpm
+#   shebash-sbx-server_<version>-1_<arch>.deb  and its .rpm: the hosted
+#                                              service (docs/hosting.md)
 #   SHA256SUMS-linux-<arch>
 #
 # Layout (packages under /usr, the tarball under its PREFIX):
@@ -12,6 +14,11 @@
 #   share/sbx/apparmor/shebash-sbx-virtiofsd   (.deb postinst installs it)
 #   lib/systemd/user/sbxd.service
 #   share/doc/sbx/third-party/{cloud-hypervisor,virtiofsd}/LICENSE-*
+# and, for the server package (/usr and /etc only):
+#   bin/sbx-api
+#   lib/systemd/system/{sbx-api.service,sbxd@.service}
+#   lib/{sysusers.d,tmpfiles.d}/shebash-sbx-server.conf
+#   /etc/sbx/{sbx-api.env,sbxd-tenant.env}
 #
 # Runs on Linux (x86_64 or aarch64), natively: build on the oldest glibc the
 # packages support (Ubuntu 22.04). Needs cargo-deb and cargo-generate-rpm
@@ -46,6 +53,7 @@ dist="${root}/target/dist"
 # in crates/sbx/Cargo.toml as the real target directory.
 pkgdir="${target_dir}/release/linux-pkg"
 pkgroot="${pkgdir}/root"
+serverroot="${pkgdir}/server"
 name="sbx-${version}-linux-${arch}"
 tarroot="${pkgdir}/${name}"
 # The newest glibc symbol version the binaries may need: RHEL 9's.
@@ -64,12 +72,14 @@ fi
 
 echo "==> building ${name}"
 # A package always carries the browser UI: no web/dist (make web) is an error.
-SBX_WEB_REQUIRE_UI=1 cargo build --release --locked -p sbx -p sbxd
+SBX_WEB_REQUIRE_UI=1 cargo build --release --locked -p sbx -p sbxd -p sbx-api
 bins=("${target_dir}/release/sbx" "${target_dir}/release/sbxd" "${target_dir}/release/git-remote-sbx")
+api="${target_dir}/release/sbx-api"
 [[ "$("${bins[0]}" --version)" == "sbx ${version}" ]] || { echo "sbx --version does not say ${version}" >&2; exit 1; }
+[[ "$("${api}" --version)" == "sbx-api ${version}" ]] || { echo "sbx-api --version does not say ${version}" >&2; exit 1; }
 
 echo "==> checking glibc symbol versions (<= ${max_glibc})"
-for b in "${bins[@]}" "${vmm}/virtiofsd"; do
+for b in "${bins[@]}" "${api}" "${vmm}/virtiofsd"; do
   need="$(objdump -T "${b}" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -uV | tail -n1)"
   if [[ "$(printf '%s\n%s\n' "${need}" "${max_glibc}" | sort -V | tail -n1)" != "${max_glibc}" ]]; then
     echo "$(basename "${b}") needs glibc ${need}; build on an older distro (Ubuntu 22.04)" >&2
@@ -92,6 +102,18 @@ stage() {
   chmod 644 "${p}/lib/systemd/user/sbxd.service"
   cp -R "${vmm}/licenses/." "${p}/share/doc/sbx/third-party/"
   find "${p}/share/doc" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
+}
+
+# stage_server ROOT: the server package's tree (usr/ and etc/) under ROOT.
+stage_server() {
+  local r="$1" src=packaging/linux/server
+  install -d "${r}/usr/bin" "${r}/usr/lib/systemd/system" "${r}/usr/lib/sysusers.d" \
+    "${r}/usr/lib/tmpfiles.d" "${r}/etc/sbx"
+  install -m 755 "${api}" "${r}/usr/bin/"
+  install -m 644 "${src}/sbx-api.service" "${src}/sbxd@.service" "${r}/usr/lib/systemd/system/"
+  install -m 644 "${src}/sysusers.conf" "${r}/usr/lib/sysusers.d/shebash-sbx-server.conf"
+  install -m 644 "${src}/tmpfiles.conf" "${r}/usr/lib/tmpfiles.d/shebash-sbx-server.conf"
+  install -m 644 "${src}/sbx-api.env" "${src}/sbxd-tenant.env" "${r}/etc/sbx/"
 }
 
 rm -rf "${pkgdir}"
@@ -118,10 +140,16 @@ fi
 cargo deb -p sbx --no-build --no-strip "${deb_version[@]}" --output "${dist}/"
 cargo generate-rpm -p crates/sbx "${rpm_version[@]}" --output "${dist}/"
 
+echo "==> server .deb and .rpm"
+stage_server "${serverroot}"
+cargo deb -p sbx-api --no-build --no-strip "${deb_version[@]}" --output "${dist}/"
+cargo generate-rpm -p crates/sbx-api "${rpm_version[@]}" --output "${dist}/"
+
 rm -rf "${pkgdir}"
 (
   cd "${dist}"
   sha256sum -- "${name}.tar.gz" shebash-sbx[-_]"${version}"*.deb shebash-sbx-"${version}"*.rpm \
+    shebash-sbx-server[-_]"${version}"*.deb shebash-sbx-server-"${version}"*.rpm \
     > "SHA256SUMS-linux-${arch}"
   cat "SHA256SUMS-linux-${arch}"
 )

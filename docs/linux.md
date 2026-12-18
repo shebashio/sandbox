@@ -197,7 +197,7 @@ sudo apt install build-essential pkg-config libseccomp-dev libcap-ng-dev
 cargo install --locked cargo-deb --version 3.8.0
 cargo install --locked cargo-generate-rpm --version 0.21.1
 make guest            # or put the guest for this arch in target/guest
-make linux-packages   # target/dist: tarball, .deb, .rpm, SHA256SUMS-linux-<arch>
+make linux-packages   # target/dist: tarball, .deb, .rpm, the server .deb and .rpm, SHA256SUMS-linux-<arch>
 ```
 
 `make linux-packages` (`scripts/package-linux.sh`) runs only on Linux and

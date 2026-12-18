@@ -49,6 +49,20 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UsageCmd,
     },
+    /// sbx-api's audit logs: the server's and the tenant commands'.
+    Audit {
+        #[command(flatten)]
+        layout: Layout,
+        #[command(subcommand)]
+        cmd: AuditCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditCmd {
+    /// Check that no line of either chain was changed, removed, inserted or
+    /// reordered. Exits 1 if one is broken.
+    Verify,
 }
 
 #[derive(Debug, clap::Args)]
@@ -244,6 +258,38 @@ fn usage(layout: &Layout, cmd: UsageCmd) -> Result<()> {
     }
 }
 
+/// Verifies the server's chain and the tenant commands' own; true if both
+/// are intact (a chain not yet written is fine).
+fn audit(layout: &Layout, cmd: AuditCmd) -> Result<bool> {
+    let AuditCmd::Verify = cmd;
+    let mut intact = true;
+    for (what, dir) in [
+        ("server", layout.audit_dir.clone()),
+        ("tenant commands", layout.audit_dir.join("cli")),
+    ] {
+        if !dir.join(sbx_audit::CURRENT).exists() {
+            println!("{what}: no audit log yet in {}", dir.display());
+            continue;
+        }
+        match sbx_audit::verify(&dir) {
+            Ok(r) => println!(
+                "{what}: intact, {} events (seq {}-{}), last hash {}",
+                r.records, r.first_seq, r.last_seq, r.last_hash
+            ),
+            Err(e) => {
+                intact = false;
+                println!(
+                    "{what}: BROKEN at {} line {}: {}",
+                    e.file.display(),
+                    e.line,
+                    e.reason
+                );
+            }
+        }
+    }
+    Ok(intact)
+}
+
 async fn stop_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
     let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -294,6 +340,15 @@ async fn main() -> Result<()> {
                 return split_privileges(&cli.service_user, &layout);
             }
             usage(&layout, cmd)
+        }
+        Cmd::Audit { layout, cmd } => {
+            if root {
+                return split_privileges(&cli.service_user, &layout);
+            }
+            if !audit(&layout, cmd)? {
+                std::process::exit(1);
+            }
+            Ok(())
         }
     }
 }

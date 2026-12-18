@@ -1,0 +1,48 @@
+#!/bin/sh
+# Runs after shebash-sbx-server is installed or upgraded: as the .deb's
+# postinst (`configure`) and as the .rpm's %post (`1` install, `2` upgrade).
+#
+# It makes the sbx-api user and the service directories. It enables nothing:
+# sbx-api starts once /etc/sbx/sbx-api.env is filled in (docs/hosting.md),
+# and each tenant's sbxd when `sbx-api tenant add` makes the tenant.
+set -e
+
+case "${1:-}" in
+  configure | 1 | 2) ;;
+  *) exit 0 ;;
+esac
+
+systemd-sysusers shebash-sbx-server.conf
+systemd-tmpfiles --create shebash-sbx-server.conf
+
+upgrade=false
+if [ "$1" = 2 ] || { [ "$1" = configure ] && [ -n "${2:-}" ]; }; then
+  upgrade=true
+fi
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload
+  if [ "${upgrade}" = true ]; then
+    # What runs picks up the new version; tenants' sandboxes are saved
+    # and resume.
+    systemctl try-restart sbx-api.service || true
+    systemctl try-restart 'sbxd@*.service' || true
+  fi
+fi
+
+# sbx-api and every tenant's sbxd speak one API: keep the two packages at
+# one version.
+api="$(/usr/bin/sbx-api --version 2>/dev/null | awk '{print $2}')"
+daemon="$(/usr/bin/sbxd --version 2>/dev/null | awk '{print $2}')"
+if [ -n "${api}" ] && [ "${api}" != "${daemon}" ]; then
+  echo "shebash-sbx-server: sbx-api is ${api} but sbxd is ${daemon:-missing};" >&2
+  echo "  install shebash-sbx ${api} as well." >&2
+fi
+
+if [ "${upgrade}" = false ]; then
+  echo "shebash-sbx-server: next, see docs/hosting.md:"
+  echo "  1. fill in /etc/sbx/sbx-api.env"
+  echo "  2. systemctl enable --now sbx-api"
+  echo "  3. sudo sbx-api tenant add someone@example.com"
+fi
+exit 0

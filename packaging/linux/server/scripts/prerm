@@ -1,0 +1,22 @@
+#!/bin/sh
+# Runs before shebash-sbx-server is removed: as the .deb's prerm (`remove`)
+# and as the .rpm's %preun (`0` erase). Upgrades leave everything running;
+# postinst restarts it.
+#
+# Removing the package stops the control plane and every tenant's sbxd
+# (their sandboxes are saved), since their units go with it. Tenants'
+# users, homes, the tenant store and the audit log are kept.
+set -e
+
+case "${1:-}" in
+  remove | 0) ;;
+  *) exit 0 ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+  systemctl disable --now sbx-api.service >/dev/null 2>&1 || true
+  systemctl stop 'sbxd@*.service' || true
+fi
+echo "shebash-sbx-server: tenants' homes (/var/lib/sbx/tenants), the tenant store"
+echo "  and the audit log (/var/lib/sbx-api) are kept."
+exit 0

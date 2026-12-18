@@ -1,0 +1,54 @@
+# One hosted tenant's sbxd (docs/hosting.md). `sbx-api tenant add` makes the
+# tenant's user sbxt-<n> and home, then enables sbxd@<n>.service.
+[Unit]
+Description=SHE BASH Sandbox daemon for tenant t%i
+Documentation=https://github.com/shebashio/sandbox/blob/main/docs/hosting.md
+After=network-online.target
+Wants=network-online.target
+# Only for a tenant sbx-api has made.
+ConditionPathIsDirectory=/var/lib/sbx/tenants/%i
+
+[Service]
+Type=simple
+User=sbxt-%i
+Group=sbxt-%i
+SupplementaryGroups=kvm
+Environment=SBX_HOME=/var/lib/sbx/tenants/%i
+Environment=SBX_SOCKET=/run/sbx/tenants/%i/sbxd.sock
+Environment=SBX_WORKSPACE_ROOT=/var/lib/sbx/tenants/%i/workspaces
+Environment=SBX_CONTROL_UID=sbx-api
+# Settings for every tenant (SBX_IDLE_STOP, SBX_OTLP_ENDPOINT, SBX_LOG).
+EnvironmentFile=-/etc/sbx/sbxd-tenant.env
+ExecStart=/usr/bin/sbxd --driver kvm
+# The socket's directory: the tenant's own, and only sbx-api's group may
+# enter it besides (sbxd refuses anything looser). Made by root here, not
+# with RuntimeDirectory=, which hands the group back to sbxt-%i before
+# every command it runs. /run/sbx/tenants itself is root's (tmpfiles.d), so
+# no tenant can put anything in its place. Left behind at stop: sbxd clears
+# a stale socket when it starts, and /run is empty again at boot.
+ExecStartPre=+/usr/bin/install -d -m 0750 -o sbxt-%i -g sbx-api /run/sbx/tenants/%i
+Restart=on-failure
+RestartSec=2
+# SIGTERM to sbxd alone: it saves and stops its VMs itself, then exits.
+KillMode=mixed
+TimeoutStopSec=300
+UMask=0077
+
+# Hardening. sbxd needs /dev/kvm, user namespaces (virtiofsd sandboxes
+# itself in one) and Landlock (the VMM is confined with it).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sbx/tenants/%i /run/sbx/tenants/%i
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

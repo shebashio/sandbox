@@ -733,7 +733,9 @@ Sandbox identity = hash(workspace path, template) by default, so
     `/metrics` is served on a separate loopback listener.
 
   The HTTP API is the one `sbx web` serves ([web-api.md](web-api.md)), so
-  the browser UI is the same locally and hosted. Disk is limited with a host
+  the browser UI is the same locally and hosted. Installing and running it:
+  [hosting.md](hosting.md) (packages `shebash-sbx` and
+  `shebash-sbx-server`, units `sbx-api.service` and `sbxd@.service`). Disk is limited with a host
   filesystem quota on the tenant root, not from sbxd.
 - **GovCloud / FIPS build**: `rustls` on the `aws-lc-rs` FIPS provider
   (FIPS 140-3 validated module) behind a `fips` Cargo feature; Chainguard FIPS
