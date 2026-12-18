@@ -896,7 +896,15 @@ impl Daemon {
     async fn resume(&self, rec: &Record) -> bool {
         let dir = self.paths.sandbox_dir(&rec.id);
         let (state, spec_file) = (dir.join(VM_STATE), dir.join(VM_STATE_SPEC));
-        if !self.driver.capabilities().save_state || !state.exists() {
+        if !state.exists() {
+            return false;
+        }
+        if !self.driver.capabilities().save_state {
+            // This boot changes the disks, so the saved memory can never be
+            // resumed safely after it, even by a driver that could (one
+            // with a newer helper, say).
+            discard_saved(&dir);
+            info!(event = "sandbox.resume_skipped", sandbox = %rec.id, reason = "the driver cannot restore a saved VM", "booting instead");
             return false;
         }
         let saved_for = std::fs::read_to_string(&spec_file).unwrap_or_default();
@@ -936,10 +944,12 @@ impl Daemon {
             discard_saved(&dir);
             return Err(e.into());
         }
-        // Guest memory: the user's only. (The framework also encrypts it
-        // with a key tied to this Mac.)
+        // Guest memory: the user's only. (On macOS the framework also
+        // encrypts it with a key tied to this Mac.) A driver saves a file
+        // (vz) or a directory of files (kvm, whose files are already 0600).
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600))
+        let mode = if state.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode))
             .and_then(|()| write_private(&dir.join(VM_STATE_SPEC), fp.as_bytes()))
             .map_err(|e| {
                 discard_saved(&dir);
@@ -1397,7 +1407,7 @@ fn vm_fingerprint(spec: &VmSpec) -> Result<String> {
 /// Deletes a saved VM, if any.
 pub(crate) fn discard_saved(dir: &Path) {
     for f in [VM_STATE, VM_STATE_SPEC] {
-        let _ = std::fs::remove_file(dir.join(f));
+        let _ = crate::disk::remove_item(&dir.join(f));
     }
 }
 

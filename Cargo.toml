@@ -6,6 +6,7 @@ members = [
   "crates/sbx-proto",
   "crates/sbx-driver",
   "crates/driver-vz",
+  "crates/driver-kvm",
   "crates/sbx-init",
   "crates/sbx-monitor",
   "crates/sbx-image",
@@ -90,6 +91,21 @@ sbx-monitor = { path = "crates/sbx-monitor" }
 sbx-gateway = { path = "crates/sbx-gateway" }
 sbx-audit = { path = "crates/sbx-audit" }
 driver-vz = { path = "crates/driver-vz" }
+driver-kvm = { path = "crates/driver-kvm" }
+
+# Linux hosts (driver-kvm). Vetted with Sonatype on 2026-12-18: rust-vmm
+# crates (Apache-2.0 / BSD-3-Clause) and landlock (MIT / Apache-2.0).
+# virtio-bindings 0.2.7 is the version vhost-user-backend 0.24 requires;
+# Sonatype lists "BSD-3-Clause-GPL-2.0" for it because the bindings are
+# generated from Linux UAPI headers (GPL-2.0 WITH Linux-syscall-note, which
+# allows this use); the crate itself is Apache-2.0 OR BSD-3-Clause.
+landlock = "0.4.7"
+vhost = { version = "0.18.1", features = ["vhost-user-backend"] }
+vhost-user-backend = "0.24.1"
+virtio-bindings = "0.2.7"
+virtio-queue = "0.18.0"
+vm-memory = { version = "0.17.1", features = ["backend-mmap", "backend-atomic"] }
+vmm-sys-util = "0.15.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

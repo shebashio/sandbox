@@ -17,6 +17,52 @@ pub fn copy(src: &Path, dst: &Path) -> io::Result<()> {
     imp::copy(src, dst)
 }
 
+/// Copies `src`, a file or a directory of files, to `dst`. A saved VM is
+/// either: one file from Virtualization.framework, a directory from Cloud
+/// Hypervisor. A directory is copied into a new private directory at `dst`
+/// (which must not exist), each file as [`copy`] does.
+pub fn copy_item(src: &Path, dst: &Path) -> io::Result<()> {
+    if !std::fs::symlink_metadata(src)?.is_dir() {
+        return copy(src, dst);
+    }
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        copy_item(&entry.path(), &dst.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// Removes `path`, a file or a directory with what it holds; one that is
+/// not there is no error.
+pub fn remove_item(path: &Path) -> io::Result<()> {
+    let removed = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match removed {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Space `path` takes on disk: a file's allocated blocks, or the sum over a
+/// directory's contents.
+pub fn allocated(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.blocks().saturating_mul(512);
+    }
+    std::fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|e| allocated(&e.path())).sum())
+        .unwrap_or(0)
+}
+
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use std::io;
@@ -146,6 +192,34 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn items_are_files_or_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("vm.state");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("config.json"), b"{}").unwrap();
+        std::fs::create_dir(src.join("nested")).unwrap();
+        std::fs::write(src.join("nested").join("x"), b"x").unwrap();
+        let dst = dir.path().join("copy");
+        copy_item(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("config.json")).unwrap(), b"{}");
+        assert_eq!(std::fs::read(dst.join("nested").join("x")).unwrap(), b"x");
+        let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(allocated(&dst) > 0);
+
+        let file = dir.path().join("one");
+        std::fs::write(&file, b"one").unwrap();
+        copy_item(&file, &dir.path().join("two")).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("two")).unwrap(), b"one");
+
+        remove_item(&dst).unwrap();
+        remove_item(&file).unwrap();
+        assert!(!dst.exists() && !file.exists());
+        // Already gone is fine.
+        remove_item(&dst).unwrap();
+    }
 
     /// A 64 MiB file with data at 0, 20 MiB and in its last bytes.
     fn sparse_image(path: &Path) -> Vec<(u64, Vec<u8>)> {

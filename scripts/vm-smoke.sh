@@ -7,9 +7,23 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-bin="${root}/target/${PROFILE:-debug}"
+target="${CARGO_TARGET_DIR:-${root}/target}"
+bin="${target}/${PROFILE:-debug}"
 guest="${root}/target/guest"
-for f in Image builder.img sbx-init; do
+# The guest follows the host's architecture (vz on Apple Silicon, kvm on
+# Linux arm64 or x86_64), and so does its kernel's file name.
+case "$(uname -m)" in
+  x86_64) arch=x86_64 kernel=vmlinux ;;
+  *) arch=aarch64 kernel=Image ;;
+esac
+if [[ "$(uname -s)" == Darwin ]]; then
+  owner() { stat -f %u "$1"; }
+  mode() { stat -f %Lp "$1"; }
+else
+  owner() { stat -c %u "$1"; }
+  mode() { stat -c %a "$1"; }
+fi
+for f in "${kernel}" builder.img sbx-init; do
   [[ -f "${guest}/${f}" ]] || { echo "missing ${guest}/${f}; run 'make guest' first" >&2; exit 1; }
 done
 
@@ -32,7 +46,7 @@ trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; echo "--- sbxd log"; cat "${log}" >&2 || true; find "${SBX_HOME}" -name '*console.log' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; >&2; exit 1; }
 # Virtualization restores a saved VM only while the user's session is unlocked.
-session_locked() { [[ "$(ioreg -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]; }
+session_locked() { [[ "$(uname -s)" == Darwin && "$(ioreg -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]; }
 
 "${bin}/sbxd" --guest-dir "${guest}" --log-pretty >"${log}" 2>&1 &
 pid=$!
@@ -66,7 +80,7 @@ echo "==> run (pulls base, builds its disk, boots the VM)"
 start=$(date +%s)
 out="$(sbx run base "${work}" "${extra_ro}:/opt/extra:ro" "${extra_rw}" -- uname -sm < /dev/null)" || fail "run"
 echo "    ${out} (in $(( $(date +%s) - start ))s)"
-[[ "${out}" == "Linux aarch64" ]] || fail "unexpected uname: ${out}"
+[[ "${out}" == "Linux ${arch}" ]] || fail "unexpected uname: ${out}"
 
 name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
 id="$(sbx ls | awk 'NR>1 {print $2; exit}')"
@@ -193,9 +207,9 @@ sbx secret rm github 2>/dev/null || fail "secret rm"
 echo "==> ports"
 # A server in the guest on 0.0.0.0 (the template has none: build a tiny one
 # and run it from the shared workspace), published on an OS-picked host port.
-(cd "${root}" && cargo build -q -p sbx-init --example smoke_server --target aarch64-unknown-linux-musl) \
+(cd "${root}" && cargo build -q -p sbx-init --example smoke_server --target "${arch}-unknown-linux-musl") \
   || fail "building the guest test server"
-cp "${root}/target/aarch64-unknown-linux-musl/debug/examples/smoke_server" "${work}/smoke_server"
+cp "${target}/${arch}-unknown-linux-musl/debug/examples/smoke_server" "${work}/smoke_server"
 guest_server() {
   sbx exec -T "${name}" -- sh -c "setsid nohup '$(cd "${work}" && pwd -P)/smoke_server' 8080 from-guest-server >/dev/null 2>&1 &" < /dev/null
 }
@@ -238,9 +252,9 @@ echo from-host > "${work}/h.txt"
 [[ "$(sbx exec -T "${name}" -- cat h.txt < /dev/null)" == from-host ]] || fail "host write not visible in guest"
 sbx exec -T "${name}" -- sh -c 'echo from-guest > g.txt && echo more >> h.txt' < /dev/null || fail "guest write"
 [[ "$(cat "${work}/g.txt")" == from-guest && "$(tail -1 "${work}/h.txt")" == more ]] || fail "guest write not visible on host"
-[[ "$(stat -f %u "${work}/g.txt")" == "${uid}" ]] || fail "guest-created file not owned by the host user"
+[[ "$(owner "${work}/g.txt")" == "${uid}" ]] || fail "guest-created file not owned by the host user"
 sbx exec -T -u root "${name}" -- sh -c 'echo root > r.txt' < /dev/null || fail "root write"
-[[ "$(stat -f %u "${work}/r.txt")" == "${uid}" ]] || fail "root-created file owned by $(stat -f %u "${work}/r.txt") on the host"
+[[ "$(owner "${work}/r.txt")" == "${uid}" ]] || fail "root-created file owned by $(owner "${work}/r.txt") on the host"
 echo ro > "${extra_ro}/ro.txt"
 [[ "$(sbx exec -T "${name}" -- cat /opt/extra/ro.txt < /dev/null)" == ro ]] || fail "read-only extra not readable"
 set +e; sbx exec -T -u root "${name}" -- sh -c 'echo x > /opt/extra/new' < /dev/null 2>/dev/null; code=$?; set -e
@@ -305,16 +319,28 @@ if find "${SBX_HOME}" -name '*console.log' -exec grep -lE 'cannot lock the audit
 fi
 
 echo "==> stop / start / rm"
-# A plain stop saves the VM; start resumes it, memory (tmpfs) and all.
+# A plain stop saves the VM; start resumes it, memory (tmpfs) and all. The vz
+# driver always can; kvm only where virtiofsd can hand its state over.
+saves=1
+if [[ "$(uname -s)" != Darwin ]] && ! sbx doctor 2>/dev/null | grep -q 'resumes where it was'; then
+  saves=0
+fi
 sbx exec -T "${name}" -- sh -c 'echo resumed > /tmp/resume-marker' < /dev/null || fail "writing the tmpfs marker"
 sbx stop "${name}" | grep -q stopped || fail "stop"
-[[ -f "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "stop did not save the VM"
+if (( saves )); then
+  # A file (vz) or a directory (kvm).
+  [[ -e "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "stop did not save the VM"
+fi
 [[ "$(sbx port ls "${name}")" == *"127.0.0.1:${fixed}->8080/tcp4  inactive"* ]] || fail "published port not kept (inactive) while stopped"
 set +e; curl -sS -m 5 -o /dev/null "http://127.0.0.1:${fixed}/" 2>/dev/null; code=$?; set -e
 [[ ${code} == 7 ]] || fail "a stopped sandbox's port still answers (curl exit ${code})"
 sbx start "${name}" >/dev/null || fail "restart"
 start_mode() { grep 'sandbox.start' "${log}" | tail -1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -o 'mode="[a-z]*"'; }
-if session_locked; then
+if (( ! saves )); then
+  echo "    this host's virtiofsd cannot hand its state over: checking a cold boot instead of a resume"
+  [[ "$(start_mode)" == 'mode="boot"' ]] || fail "start without resume support: $(start_mode)"
+  guest_server || fail "restarting the guest server"
+elif session_locked; then
   # Virtualization decrypts a saved VM with a Secure Enclave key that only
   # works while the session is unlocked: start falls back to a cold boot.
   echo "    screen locked: checking the cold-boot fallback instead of a resume"
@@ -396,6 +422,6 @@ for kind in daemon.start policy.init sandbox.create image.verified sandbox.exec 
   grep -q "\"kind\":\"${kind}\"" "${audit}" || fail "no ${kind} in the audit log"
 done
 grep -q "${fake}" "${audit}" && fail "the secret value is in the audit log"
-[[ "$(stat -f %Lp "${audit}")" == 600 ]] || fail "audit log is not owner-only"
+[[ "$(mode "${audit}")" == 600 ]] || fail "audit log is not owner-only"
 
 echo "PASS"

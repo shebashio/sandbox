@@ -17,7 +17,7 @@
 //! temporary name before renaming each over the sandbox's own. Ids are made
 //! here and are the only names used in paths; labels are data.
 
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -151,10 +151,7 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 fn remove_if_exists(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    crate::disk::remove_item(path)
 }
 
 /// Clears what an interrupted create or remove left behind.
@@ -169,19 +166,6 @@ fn clear_leftovers(root: &Path) {
             warn!(path = %e.path().display(), error = %err, "cannot clear a leftover checkpoint");
         }
     }
-}
-
-/// Space a directory's files take on disk.
-fn allocated(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|e| e.metadata().ok())
-                .map(|m| m.blocks().saturating_mul(512))
-                .sum()
-        })
-        .unwrap_or(0)
 }
 
 /// Checkpoints the sandbox whose directory is `dir` at `now` (since the
@@ -199,7 +183,8 @@ pub fn create(dir: &Path, label: &str, now: Duration) -> Result<Checkpoint> {
     let id = new_id(&root);
     let tmp = root.join(format!("{TMP_PREFIX}{id}"));
     mkdir_private(&tmp).map_err(io("creating the checkpoint"))?;
-    let vm_state = dir.join(VM_STATE).is_file() && dir.join(VM_STATE_SPEC).is_file();
+    // A saved VM is a file or a directory, depending on the driver.
+    let vm_state = dir.join(VM_STATE).exists() && dir.join(VM_STATE_SPEC).is_file();
     let cp = Checkpoint {
         id: id.clone(),
         label: label.to_owned(),
@@ -211,10 +196,11 @@ pub fn create(dir: &Path, label: &str, now: Duration) -> Result<Checkpoint> {
     let built = (|| {
         for f in FILES {
             let saved_vm = f == VM_STATE || f == VM_STATE_SPEC;
-            if (saved_vm && !vm_state) || !dir.join(f).is_file() {
+            if (saved_vm && !vm_state) || !dir.join(f).exists() {
                 continue;
             }
-            crate::disk::copy(&dir.join(f), &tmp.join(f)).map_err(io(format!("copying {f}")))?;
+            crate::disk::copy_item(&dir.join(f), &tmp.join(f))
+                .map_err(io(format!("copying {f}")))?;
         }
         let meta = serde_json::to_vec_pretty(&cp).map_err(|e| Error::Io {
             context: "recording the checkpoint".into(),
@@ -230,7 +216,7 @@ pub fn create(dir: &Path, label: &str, now: Duration) -> Result<Checkpoint> {
         return Err(e);
     }
     Ok(Checkpoint {
-        size_bytes: allocated(&root.join(&id)),
+        size_bytes: crate::disk::allocated(&root.join(&id)),
         ..cp
     })
 }
@@ -256,7 +242,7 @@ pub fn list(dir: &Path) -> Result<Vec<Checkpoint>> {
             .and_then(|b| serde_json::from_slice::<Checkpoint>(&b).map_err(|e| e.to_string()));
         match meta {
             Ok(cp) if cp.id == name => out.push(Checkpoint {
-                size_bytes: allocated(&path),
+                size_bytes: crate::disk::allocated(&path),
                 ..cp
             }),
             Ok(_) => warn!(checkpoint = %path.display(), "checkpoint record names another id"),
@@ -335,12 +321,12 @@ pub fn restore(dir: &Path, cp: &Checkpoint) -> Result<()> {
             cp.id
         )));
     }
-    let has_vm = src.join(VM_STATE).is_file() && src.join(VM_STATE_SPEC).is_file();
+    let has_vm = src.join(VM_STATE).exists() && src.join(VM_STATE_SPEC).is_file();
     let wanted: Vec<&str> = FILES
         .into_iter()
         .filter(|f| {
             let saved_vm = *f == VM_STATE || *f == VM_STATE_SPEC;
-            (!saved_vm || has_vm) && src.join(f).is_file()
+            (!saved_vm || has_vm) && src.join(f).exists()
         })
         .collect();
 
@@ -350,12 +336,12 @@ pub fn restore(dir: &Path, cp: &Checkpoint) -> Result<()> {
         let tmp = dir.join(format!("{STAGE_PREFIX}{f}"));
         remove_if_exists(&tmp).map_err(io(format!("clearing {}", tmp.display())))?;
         staged.push((tmp.clone(), dir.join(f)));
-        crate::disk::copy(&src.join(f), &tmp)
+        crate::disk::copy_item(&src.join(f), &tmp)
             .map_err(io(format!("copying {f} from the checkpoint")))
     });
     if let Err(e) = cloned {
         for (tmp, _) in &staged {
-            let _ = std::fs::remove_file(tmp);
+            let _ = crate::disk::remove_item(tmp);
         }
         return Err(e);
     }
@@ -364,7 +350,7 @@ pub fn restore(dir: &Path, cp: &Checkpoint) -> Result<()> {
     for (tmp, dst) in &staged {
         if let Err(e) = std::fs::rename(tmp, dst) {
             for (tmp, _) in &staged {
-                let _ = std::fs::remove_file(tmp);
+                let _ = crate::disk::remove_item(tmp);
             }
             // The saved VM is gone, so whatever disks are in place boot.
             return Err(io(format!(
@@ -698,6 +684,31 @@ mod tests {
         restore(t.path(), &without).unwrap();
         assert!(!t.path().join(VM_STATE).exists());
         assert!(!t.path().join(VM_STATE_SPEC).exists());
+    }
+
+    #[test]
+    fn a_saved_vm_may_be_a_directory() {
+        // Cloud Hypervisor saves a directory of files, not one file.
+        let t = sandbox(false);
+        let state = t.path().join(VM_STATE);
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("memory-ranges"), b"memory v1").unwrap();
+        std::fs::write(state.join("state.json"), b"{}").unwrap();
+        std::fs::write(t.path().join(VM_STATE_SPEC), b"fp v1").unwrap();
+        let c = create(t.path(), "", secs(1)).unwrap();
+        assert!(c.vm_state);
+        assert!(c.size_bytes > 0);
+        let cstate = t.path().join(DIR).join(&c.id).join(VM_STATE);
+        assert_eq!(read(&cstate, "memory-ranges"), "memory v1");
+
+        // Restoring replaces whatever saved VM is there with the copy.
+        discard_saved(t.path());
+        assert!(!state.exists());
+        std::fs::write(&state, b"a file from another driver").unwrap();
+        restore(t.path(), &c).unwrap();
+        assert_eq!(read(&state, "memory-ranges"), "memory v1");
+        assert_eq!(read(&state, "state.json"), "{}");
+        assert_eq!(read(t.path(), VM_STATE_SPEC), "fp v1");
     }
 
     #[test]

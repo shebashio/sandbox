@@ -164,6 +164,30 @@ CI runs every target for 30 seconds on a pinned nightly.
 runners cannot run nested VMs, so CI runs it only on a self-hosted runner
 labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 
+### On Linux
+
+`scripts/vm-smoke.sh` also runs on a Linux host with `/dev/kvm` and the
+`kvm` driver: it expects a resume only where `sbx doctor` says resume is
+available, and otherwise checks the cold boot. Point it at the helpers with
+`SBX_CH` and `SBX_VIRTIOFSD` (or install them in `<prefix>/libexec/sbx`).
+
+From an Apple Silicon Mac (M3 or later, macOS 15 or later), the Linux hosts
+are Lima VMs with nested virtualization:
+
+```bash
+brew install lima
+make guest                                 # the guest the smoke test boots
+scripts/linux-testbed.sh up                # sbx-ubuntu-24.04, sbx-debian-12, sbx-fedora
+scripts/linux-testbed.sh test              # clippy, tests and the VM smoke in each
+scripts/linux-testbed.sh test fedora       # or just one
+scripts/linux-testbed.sh shell debian-12   # look around
+scripts/linux-testbed.sh down
+```
+
+Each VM sees the checkout read-only at the same path and builds into
+`~/target` inside the VM. `test` fetches the pinned helpers with
+`scripts/fetch-vmm.sh` unless `SBX_CH` and `SBX_VIRTIOFSD` are set in the VM.
+
 ## Releasing
 
 `make pkg` (needs `make guest`) builds everything a release ships into
