@@ -1,4 +1,5 @@
 mod docker;
+mod monitor;
 mod process;
 mod reaper;
 mod server;
@@ -32,9 +33,14 @@ pub fn main() {
             error!(error = %e, "system setup failed");
             system::fatal();
         }
+        // Before anything else is spawned, so every process is audited.
+        monitor::start();
     } else if let Err(e) = nix::sys::prctl::set_child_subreaper(true) {
         // Outside a VM (tests), become the reaper for our own subtree.
         error!(error = %e, "cannot become child subreaper");
+    }
+    if !pid1 {
+        monitor::unavailable("sbx-init is not the guest's init");
     }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()

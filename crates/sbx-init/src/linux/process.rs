@@ -34,6 +34,9 @@ pub struct Spec {
     pub tty: bool,
     pub rows: u16,
     pub cols: u16,
+    /// What the command monitor calls the session this starts ("agent",
+    /// "exec", "shell"; empty means "exec").
+    pub session: String,
 }
 
 /// Input from the client, already decoded.
@@ -222,6 +225,7 @@ pub fn spawn(spec: &Spec, out: &OutTx) -> std::io::Result<Process> {
         let child = cmd.spawn()?;
         let pid = i32::try_from(child.id()).map_err(std::io::Error::other)?;
         let exit = reg.register(pid);
+        super::monitor::register_root(child.id(), &spec.session);
         // Drop our copies of the slave so the master sees EOF on hangup.
         drop(cmd);
         let reader = File::from(pty.master.try_clone()?);
@@ -243,6 +247,7 @@ pub fn spawn(spec: &Spec, out: &OutTx) -> std::io::Result<Process> {
         let mut child = cmd.spawn()?;
         let pid = i32::try_from(child.id()).map_err(std::io::Error::other)?;
         let exit = reg.register(pid);
+        super::monitor::register_root(child.id(), &spec.session);
         let missing = || std::io::Error::other("child stdio not captured");
         let stdin = File::from(OwnedFd::from(child.stdin.take().ok_or_else(missing)?));
         let stdout = File::from(OwnedFd::from(child.stdout.take().ok_or_else(missing)?));

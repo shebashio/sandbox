@@ -21,7 +21,8 @@
 //! latest `sandbox.create` on (an id is derived from the workspace and
 //! template, so a sandbox made again in the same folder has the old one's
 //! id). Allowed connections and lookups are left out (`sbx policy log`
-//! lists them); refused ones are kept. The audit log is written only by
+//! lists them; refused ones are kept), and so is each program the guest
+//! runs (`sbx activity` lists those). The audit log is written only by
 //! sbxd, stamped by the host, kept across restarts and rotated by
 //! `sbx-audit`, which is why it is the source rather than sbxd's `tracing`
 //! output.
@@ -68,6 +69,9 @@ const READ_CHUNK: usize = 64 << 10;
 /// Event kinds left out when they were allowed: one per connection and
 /// lookup, which `sbx policy log` shows.
 const CONNECTION_KINDS: [&str; 2] = ["gateway.conn", "gateway.lookup"];
+/// Event kinds always left out: one per program the guest runs, which
+/// `sbx activity` shows.
+const PROCESS_KINDS: [&str; 2] = ["guest.exec", "guest.exit"];
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -356,7 +360,8 @@ fn read_lines(
 
 /// Whether an event is worth showing: not an allowed connection or lookup.
 fn shown(kind: &str, fields: &serde_json::Map<String, Value>) -> bool {
-    !(CONNECTION_KINDS.contains(&kind) && fields.get("allowed") == Some(&Value::Bool(true)))
+    let allowed = fields.get("allowed") == Some(&Value::Bool(true));
+    !PROCESS_KINDS.contains(&kind) && !(CONNECTION_KINDS.contains(&kind) && allowed)
 }
 
 fn field_text(v: &Value) -> String {
@@ -872,6 +877,8 @@ mod tests {
             &[("allowed", false.into()), ("host", "no.example".into())],
         ))
         .unwrap();
+        log.append(event("guest.exec", id, &[("program", "ls".into())]))
+            .unwrap();
         let mut stop = event(
             "gateway.stop",
             id,

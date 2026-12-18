@@ -47,6 +47,10 @@ enum Msg {
     LogSnapshot(Vec<LogEntry>),
     /// One live event.
     Log(LogEntry),
+    /// The activity stream was (re)joined; its events follow.
+    ActivityReset,
+    /// One command-monitor event.
+    Activity(Box<sbx_proto::v1::ProcessEvent>),
     /// A fresh inspection of the sandbox whose details are open.
     Details(String, Result<Box<(Sandbox, Policy)>, String>),
     Done {
@@ -73,6 +77,7 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
         details_rx,
     ));
     let follower = tokio::spawn(follow(client.clone(), tx.clone()));
+    let watcher = tokio::spawn(follow_activity(client.clone(), tx.clone()));
 
     // The create form's default workspace, only if it can be written down
     // exactly: a lossy conversion could name a different directory.
@@ -99,6 +104,7 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
     ratatui::try_restore().ok();
     poller.abort();
     follower.abort();
+    watcher.abort();
     result
 }
 
@@ -182,6 +188,8 @@ async fn event_loop(
                 Msg::Offline(why) => app.offline = Some(why),
                 Msg::LogSnapshot(entries) => app.replace_log(entries),
                 Msg::Log(e) => app.merge_log(e),
+                Msg::ActivityReset => app.reset_activity(),
+                Msg::Activity(e) => app.add_activity(&e),
                 Msg::Details(id, r) => app.set_details(id, r.map(|b| *b)),
                 Msg::Done { id, result } => {
                     if let Some(id) = id {
@@ -719,6 +727,33 @@ async fn policy_snapshot(
         }
     }
     Some(app::PolicySnapshot { whole, list, rules })
+}
+
+/// Posts what sandboxes ran (the most recent held), then each program as it
+/// starts or ends; rejoins if the daemon goes away.
+async fn follow_activity(client: Client, tx: mpsc::Sender<Msg>) {
+    let mut sandboxes = client.sandboxes;
+    loop {
+        let joined = sandboxes
+            .activity(sbx_proto::v1::SandboxActivityRequest {
+                sandbox: String::new(),
+                limit: u32::try_from(app::MAX_ACTIVITY).unwrap_or(u32::MAX),
+                follow: true,
+            })
+            .await;
+        if let Ok(live) = joined {
+            if tx.send(Msg::ActivityReset).await.is_err() {
+                return;
+            }
+            let mut live = live.into_inner();
+            while let Ok(Some(e)) = live.message().await {
+                if tx.send(Msg::Activity(Box::new(e))).await.is_err() {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(LOG_RETRY).await;
+    }
 }
 
 /// Posts the recent network log, then every update to it as it happens;

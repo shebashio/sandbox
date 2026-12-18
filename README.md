@@ -101,7 +101,8 @@ processes, `/tmp` and running containers intact.
 <td valign="top">
 
 **🧾 Tamper-evident audit log**<br>
-Every exec, secret, policy change and connection goes into a hash chain.
+Every command the agent runs, every secret, policy change and connection
+goes into a hash chain; `sbx activity -f` shows the commands live.
 `sbx audit verify` checks it, and you can ship a copy out over OpenTelemetry.
 
 </td>
@@ -155,6 +156,8 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | Allow a host | `sbx policy allow network --policy mine api.example.com` |
 | Start a sandbox on another policy | `sbx run claude . --policy deny-all` |
 | Watch the network | `sbx policy log -f` |
+| See every command the agent runs | `sbx activity myapp-claude -f` |
+| Give an older sandbox the command monitor | `sbx stop myapp-claude` · `sbx upgrade myapp-claude` |
 | Store a key | `sbx secret set github` (or `gh auth token \| sbx secret set github`) |
 | Store a key for any API | `sbx secret set-custom --host api.example.com --env API_KEY` |
 | Check the audit trail | `sbx audit verify` |

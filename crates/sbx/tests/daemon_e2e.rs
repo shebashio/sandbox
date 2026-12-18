@@ -2243,3 +2243,203 @@ async fn wait_ready_waits_for_a_daemon_that_binds_before_it_serves() {
     let _ = tx.send(());
     server.await.unwrap().unwrap();
 }
+
+/// Waits until sbxd reports `monitor` for a running sandbox.
+async fn monitor_becomes(
+    c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
+    id: &str,
+    want: &str,
+) {
+    for _ in 0..100 {
+        let s = c
+            .get(GetRequest {
+                sandbox: id.to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        if s.monitor == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("monitor of {id} never became {want:?}");
+}
+
+fn activity_req(sandbox: &str, follow: bool) -> sbx_proto::v1::SandboxActivityRequest {
+    sbx_proto::v1::SandboxActivityRequest {
+        sandbox: sandbox.to_owned(),
+        limit: 0,
+        follow,
+    }
+}
+
+#[tokio::test]
+async fn activity_records_what_runs_with_its_session() {
+    use sbx_proto::v1::process_event::Kind;
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    assert_eq!(s.monitor, "", "a stopped sandbox is not monitored");
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    monitor_becomes(c, &s.id, "on").await;
+
+    // Follow from before the command runs.
+    let mut live = c
+        .activity(activity_req(&s.name, true))
+        .await
+        .unwrap()
+        .into_inner();
+    // A client cannot choose the session label.
+    let (_, code) = exec_once(
+        c,
+        ExecStart {
+            sandbox: s.id.clone(),
+            argv: vec!["make".into(), "test".into()],
+            session: "agent".into(),
+            ..ExecStart::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+    let started = live.message().await.unwrap().unwrap();
+    assert_eq!(started.sandbox, s.id);
+    let Some(Kind::Exec(e)) = &started.kind else {
+        panic!("{started:?}")
+    };
+    assert_eq!(e.argv, ["make", "test"]);
+    assert_eq!(e.session, "exec");
+    let ended = live.message().await.unwrap().unwrap();
+    let Some(Kind::Exit(x)) = &ended.kind else {
+        panic!("{ended:?}")
+    };
+    assert_eq!((x.exec_seq, x.code), (started.seq, 0));
+
+    // A shell is its own kind of session; history comes back oldest first.
+    exec_once(
+        c,
+        ExecStart {
+            sandbox: s.id.clone(),
+            ..ExecStart::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut held = c
+        .activity(activity_req(&s.id, false))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut sessions = Vec::new();
+    while let Some(ev) = held.message().await.unwrap() {
+        if let Some(Kind::Exec(e)) = ev.kind {
+            sessions.push(e.session);
+        }
+    }
+    assert_eq!(sessions, ["exec", "shell"]);
+
+    // Stopping ends monitoring; removing forgets the sandbox's activity.
+    c.stop(StopRequest {
+        sandbox: s.id.clone(),
+        force: true,
+    })
+    .await
+    .unwrap();
+    let got = c
+        .get(GetRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(got.monitor, "");
+    c.remove(RemoveRequest {
+        sandbox: s.id.clone(),
+        force: false,
+    })
+    .await
+    .unwrap();
+    let mut after = c
+        .activity(activity_req("", false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(after.message().await.unwrap().is_none());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_guest_without_the_monitor_says_to_upgrade() {
+    let mut h = harness_with(FakeDriver::new().without_monitor()).await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    monitor_becomes(c, &s.id, "unsupported").await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn upgrade_replaces_only_the_root_disk_of_a_stopped_sandbox() {
+    let mut h = harness_with(FakeDriver::new().with_save_state()).await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    let dir = h.paths.sandbox_dir(&s.id);
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    let err = c
+        .upgrade(sbx_proto::v1::UpgradeRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("stop it first"), "{}", err.message());
+
+    // Stopped (and saved): the root disk is replaced, the rest kept.
+    c.stop(StopRequest {
+        sandbox: s.id.clone(),
+        force: false,
+    })
+    .await
+    .unwrap();
+    assert!(dir.join("vm.state").is_file());
+    std::fs::write(dir.join("root.img"), b"changed by the guest").unwrap();
+    std::fs::write(dir.join("state.img"), b"the user's /home").unwrap();
+    let up = c
+        .upgrade(sbx_proto::v1::UpgradeRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(up.id, s.id);
+    assert_eq!(std::fs::read(dir.join("root.img")).unwrap(), b"disk");
+    assert_eq!(
+        std::fs::read(dir.join("state.img")).unwrap(),
+        b"the user's /home"
+    );
+    assert!(!dir.join("vm.state").exists(), "saved VM must not resume");
+    assert!(!dir.join("root.img.upgrade").exists());
+    // It still starts.
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    h.shutdown().await;
+}
