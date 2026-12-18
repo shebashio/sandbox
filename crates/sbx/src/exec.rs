@@ -100,6 +100,8 @@ pub async fn run(
         size: if tty { window_size() } else { None },
         user,
         agent,
+        // sbxd names the session; it ignores what a client says.
+        session: String::new(),
     })))
     .await?;
 

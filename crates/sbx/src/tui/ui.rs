@@ -171,6 +171,10 @@ fn panel(f: &mut Frame, app: &App, body: Rect) {
             Some(e) => connection(f, body, e),
             None => network(f, app, body),
         },
+        (Panel::Activity, true) => match app.picked_activity() {
+            Some(i) => program(f, app, body, i),
+            None => activity(f, app, body),
+        },
         (Panel::Policy, true) => match app.picked_rule() {
             Some(r) => rule_item(f, body, r),
             None => policy_rules(f, app, body),
@@ -181,6 +185,7 @@ fn panel(f: &mut Frame, app: &App, body: Rect) {
         },
         (Panel::Sandboxes, _) => sandboxes(f, app, body),
         (Panel::Network, _) => network(f, app, body),
+        (Panel::Activity, _) => activity(f, app, body),
         (Panel::Policy, _) if app.policy_open.is_some() => policy_rules(f, app, body),
         (Panel::Policy, _) => policies(f, app, body),
         (Panel::Secrets, _) => secrets(f, app, body),
@@ -301,6 +306,8 @@ fn header(f: &mut Frame, app: &App, area: Rect, brief: bool) {
         Span::raw(" "),
         tab("Network", app.panel == Panel::Network),
         Span::raw(" "),
+        tab("Activity", app.panel == Panel::Activity),
+        Span::raw(" "),
         tab("Policy", app.panel == Panel::Policy),
         Span::raw(" "),
         tab("Secrets", app.panel == Panel::Secrets),
@@ -342,6 +349,10 @@ fn crumb(app: &App) -> Option<String> {
                 app.policy_open.as_deref().unwrap_or_default(),
                 r.id
             )
+        }),
+        (_, Panel::Activity, true) => app.picked_activity().map(|i| match i {
+            crate::activity::Item::Run(r) => r.exe.clone(),
+            crate::activity::Item::Lost { .. } => "events lost".to_owned(),
         }),
         (_, Panel::Policy, false) => app.policy_open.clone(),
         (_, Panel::Secrets, true) => app.picked_secret().map(|s| s.service.clone()),
@@ -666,6 +677,172 @@ fn network(f: &mut Frame, app: &App, area: Rect) {
     );
     let mut state = TableState::new().with_selected(app.log_selected());
     f.render_stateful_widget(list(table, app, shown, app.log_total()), area, &mut state);
+}
+
+/// The Activity tab: every program sandboxes started, the latest first.
+fn activity(f: &mut Frame, app: &App, area: Rect) {
+    use crate::activity::{Item, clock, duration, session_label, user};
+    let rows = app.activity_rows();
+    let shown = rows.len();
+    if app.activity_total() == 0 {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from("Nothing has run yet."),
+                Line::from(""),
+                Line::from(
+                    "Every program a running sandbox starts shows up here live: the agent's \
+                     commands, sbx exec, and the system's own.",
+                ),
+                Line::from(
+                    "A sandbox made before the command monitor needs `sbx upgrade` (stopped) first.",
+                ),
+            ])
+            .alignment(Alignment::Center)
+            .style(Style::new().fg(MUTED)),
+            area,
+        );
+        return;
+    }
+    let table_rows = rows.iter().map(|i| match i {
+        Item::Run(r) => {
+            let exit = match r.ended {
+                None => Span::styled("…", Style::new().fg(MUTED)),
+                Some(e) if e.failed() => Span::styled(
+                    e.status(),
+                    Style::new().fg(RED).add_modifier(Modifier::BOLD),
+                ),
+                Some(e) => Span::styled(e.status(), Style::new().fg(GREY)),
+            };
+            Row::new(vec![
+                Line::from(clock(r.unix_nanos)),
+                Line::from(app.sandbox_name(&r.sandbox).to_owned()),
+                Line::from(session_label(r)),
+                Line::from(user(r.uid, app.host_uid())),
+                Line::from(exit),
+                Line::from(
+                    r.ended
+                        .map_or_else(String::new, |e| duration(e.duration_ms)),
+                ),
+                Line::from(r.command()),
+            ])
+        }
+        Item::Lost {
+            sandbox,
+            unix_nanos,
+            count,
+            reason,
+        } => Row::new(vec![
+            Line::from(clock(*unix_nanos)),
+            Line::from(app.sandbox_name(sandbox).to_owned()),
+            Line::from(""),
+            Line::from(""),
+            Line::from(Span::styled("!", Style::new().fg(RED))),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("{count} events lost ({reason})"),
+                Style::new().fg(RED),
+            )),
+        ]),
+    });
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Length(9),
+            Constraint::Length(20),
+            Constraint::Length(12),
+            Constraint::Length(6),
+            Constraint::Length(7),
+            Constraint::Length(7),
+            Constraint::Min(30),
+        ],
+    )
+    .header(
+        Row::new([
+            "TIME", "SANDBOX", "SESSION", "USER", "EXIT", "TOOK", "COMMAND",
+        ])
+        .style(Style::new().fg(MUTED).add_modifier(Modifier::BOLD)),
+    );
+    let mut state = TableState::new().with_selected(app.activity_selected());
+    f.render_stateful_widget(
+        list(table, app, shown, app.activity_total()),
+        area,
+        &mut state,
+    );
+}
+
+/// One program from the Activity tab, every field.
+fn program(f: &mut Frame, app: &App, area: Rect, i: &crate::activity::Item) {
+    use crate::activity::{Item, clock, duration, session_label, user};
+    match i {
+        Item::Run(r) => {
+            let ended = match r.ended {
+                None => "still running".to_owned(),
+                Some(e) if e.replaced => {
+                    format!("exec'd the next program after {}", duration(e.duration_ms))
+                }
+                Some(e) if e.signal != 0 => {
+                    format!("killed by {} after {}", e.status(), duration(e.duration_ms))
+                }
+                Some(e) => format!("exit {} after {}", e.code, duration(e.duration_ms)),
+            };
+            let mut fields = vec![
+                ("Sandbox", app.sandbox_name(&r.sandbox).to_owned()),
+                ("Started", clock(r.unix_nanos)),
+                ("Ended", ended),
+                ("Session", session_label(r)),
+                ("User", user(r.uid, app.host_uid())),
+                ("Program", r.exe.clone()),
+                ("Directory", or_dash(&r.cwd)),
+                ("PID / parent", format!("{} / {}", r.pid, r.ppid)),
+                ("", String::new()),
+            ];
+            fields.extend(
+                r.argv
+                    .iter()
+                    .enumerate()
+                    .map(|(n, a)| (if n == 0 { "Arguments" } else { "" }, format!("[{n}] {a}"))),
+            );
+            if r.omitted_args > 0 {
+                fields.push(("", format!("… {} more left out", r.omitted_args)));
+            }
+            fields.push(("", String::new()));
+            fields.push((
+                "",
+                "Values that look like passwords or tokens are redacted in the guest.".to_owned(),
+            ));
+            item(f, area, &r.exe, fields);
+        }
+        Item::Lost {
+            sandbox,
+            unix_nanos,
+            count,
+            reason,
+        } => item(
+            f,
+            area,
+            "Events lost",
+            vec![
+                ("Sandbox", app.sandbox_name(sandbox).to_owned()),
+                ("When", clock(*unix_nanos)),
+                ("Lost", count.to_string()),
+                (
+                    "Why",
+                    if reason == "kernel" {
+                        "the guest kernel's audit backlog overflowed".to_owned()
+                    } else {
+                        "the guest's buffer filled before sbxd read it".to_owned()
+                    },
+                ),
+                ("", String::new()),
+                (
+                    "",
+                    "sbxd's log and the audit log record the loss as guest.activity_lost."
+                        .to_owned(),
+                ),
+            ],
+        ),
+    }
 }
 
 /// The Policy tab's first level: every policy, built-ins first.
@@ -1303,6 +1480,7 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
                 ("p", "publish"),
                 ("u", "unpublish"),
                 ("P", "policy"),
+                ("A", "activity"),
                 ("pgup/pgdn", "scroll"),
                 ("esc", "back"),
             ],
@@ -1369,7 +1547,16 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("a", "allow host"),
             ("b", "block host"),
             ("esc", "back"),
+            ("tab", "activity"),
+            ("q", "quit"),
+        ],
+        (_, Panel::Activity) if app.drilled => &[("esc", "back"), ("tab", "policy"), ("q", "quit")],
+        (_, Panel::Activity) => &[
+            ("↑↓", "select"),
+            ("enter", "open"),
+            ("/", "filter"),
             ("tab", "policy"),
+            ("?", "help"),
             ("q", "quit"),
         ],
         (_, Panel::Policy) => &[
@@ -1400,7 +1587,7 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             ("/", "filter"),
             ("a", "allow host"),
             ("b", "block host"),
-            ("tab", "policy"),
+            ("tab", "activity"),
             ("?", "help"),
             ("q", "quit"),
         ],
@@ -1459,18 +1646,24 @@ fn help(f: &mut Frame, area: Rect) {
             "  esc",
             "back: out of a row, off the filter, out of a policy",
         ),
-        ("  tab", "next: Sandboxes, Network, Policy, Secrets"),
+        (
+            "  tab",
+            "next: Sandboxes, Network, Activity, Policy, Secrets",
+        ),
         ("Sandboxes", ""),
         ("  a", "attach to its agent (starts it if needed)"),
         ("  x", "open a shell in it"),
         ("    p / u", "opened: publish or unpublish a port"),
         ("    P", "opened: swap its egress policy"),
+        ("    A", "opened: what it ran (the Activity tab)"),
         ("  s", "start or stop it"),
         ("  c", "create a sandbox and attach"),
         ("  r", "remove it"),
         ("Network", ""),
         ("  a / b", "allow or block its host: in the sandbox's"),
         ("  ", "  custom policy, else for that sandbox only"),
+        ("Activity", ""),
+        ("  /", "e.g. a sandbox, agent, failed, running, git"),
         ("Policy", ""),
         ("  enter", "a policy's rules; again for one rule"),
         ("  n", "new policy, a copy of the selected one"),
@@ -1759,6 +1952,119 @@ mod tests {
         assert!(out.contains("BLOCK"), "{out}");
         assert!(out.contains("evil.test:443"), "{out}");
         assert!(out.contains("no rule allows it"), "{out}");
+    }
+
+    fn proc(seq: u64, kind: sbx_proto::v1::process_event::Kind) -> sbx_proto::v1::ProcessEvent {
+        sbx_proto::v1::ProcessEvent {
+            seq,
+            boot_id: "b".into(),
+            unix_nanos: 1_765_900_000_000_000_000 + i64::try_from(seq).unwrap() * 1_000_000,
+            kind: Some(kind),
+            sandbox: "1".into(),
+        }
+    }
+
+    fn activity_app() -> App {
+        use sbx_proto::v1::process_event::Kind;
+        use sbx_proto::v1::{ActivityLost, ProcessExec, ProcessExit};
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![sandbox("1", "app-claude", State::Running)]);
+        let exec = |pid, argv: &[&str]| {
+            Kind::Exec(ProcessExec {
+                pid,
+                ppid: 40,
+                uid: 0,
+                session: "agent".into(),
+                session_pid: 40,
+                exe: format!("/usr/bin/{}", argv[0]),
+                argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+                cwd: "/src/app".into(),
+                omitted_args: 0,
+            })
+        };
+        for e in [
+            proc(1, exec(41, &["npm", "test"])),
+            proc(
+                2,
+                Kind::Exit(ProcessExit {
+                    pid: 41,
+                    exec_seq: 1,
+                    code: 1,
+                    signal: 0,
+                    duration_ms: 2_100,
+                }),
+            ),
+            proc(
+                3,
+                exec(
+                    42,
+                    &[
+                        "curl",
+                        "-H",
+                        "Authorization: Bearer [redacted]",
+                        "https://api.example.com",
+                    ],
+                ),
+            ),
+            proc(
+                4,
+                Kind::Lost(ActivityLost {
+                    count: 3,
+                    reason: "kernel".into(),
+                }),
+            ),
+        ] {
+            app.add_activity(&e);
+        }
+        app.panel = Panel::Activity;
+        app
+    }
+
+    #[test]
+    fn activity_panel_lists_programs_latest_first() {
+        let app = activity_app();
+        let out = render(&app, 140, 16);
+        assert!(out.contains("Activity"), "{out}");
+        for want in [
+            "SESSION",
+            "COMMAND",
+            "agent:40",
+            "root",
+            "npm test",
+            "2.1s",
+            "3 events lost (kernel)",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        let (curl, npm) = (out.find("curl -H").unwrap(), out.find("npm test").unwrap());
+        assert!(curl < npm, "latest first: {out}");
+    }
+
+    #[test]
+    fn an_opened_program_shows_every_argument() {
+        let mut app = activity_app();
+        app.on_key(
+            crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Down),
+            Instant::now(),
+        );
+        app.on_key(
+            crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Down),
+            Instant::now(),
+        );
+        app.on_key(
+            crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter),
+            Instant::now(),
+        );
+        let out = render(&app, 120, 24);
+        for want in [
+            "/usr/bin/curl",
+            "Authorization: Bearer [redacted]",
+            "https://api.example.com",
+            "/src/app",
+            "still running",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
     }
 
     #[test]

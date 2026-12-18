@@ -19,6 +19,9 @@ pub const TEMPLATES: [&str; 4] = ["claude", "codex", "gemini", "base"];
 /// Network log entries kept; the oldest go first.
 pub const MAX_LOG: usize = 500;
 
+/// Programs the Activity tab keeps; the oldest go first.
+pub const MAX_ACTIVITY: usize = 2000;
+
 /// Live CPU and memory rows the details view adds under Resources.
 pub const LIVE_ROWS: usize = 2;
 
@@ -29,14 +32,16 @@ const ERROR_FOR: Duration = Duration::from_secs(10);
 pub enum Panel {
     Sandboxes,
     Network,
+    Activity,
     Policy,
     Secrets,
 }
 
 impl Panel {
-    const ORDER: [Panel; 4] = [
+    const ORDER: [Panel; 5] = [
         Panel::Sandboxes,
         Panel::Network,
+        Panel::Activity,
         Panel::Policy,
         Panel::Secrets,
     ];
@@ -564,7 +569,13 @@ pub struct App {
     /// tab drills into [`Modal::Details`] instead.
     pub drilled: bool,
     /// Each tab's `/` filter, by [`Panel::index`]; empty shows every row.
-    filters: [String; 4],
+    filters: [String; 5],
+    /// Programs sandboxes ran (the command monitor), oldest first.
+    activity: crate::activity::Fold,
+    /// The selected program, by identity, for the same reason as `log_pick`.
+    activity_pick: Option<ActivityKey>,
+    /// The host user's uid: the agent user in every guest has it.
+    host_uid: u32,
     /// The `/` prompt is open: keys type into the current tab's filter.
     pub filtering: bool,
     /// Lines the details view shows at once, as last drawn.
@@ -606,6 +617,9 @@ impl App {
             offline: None,
             drilled: false,
             filters: Default::default(),
+            activity: crate::activity::Fold::default(),
+            activity_pick: None,
+            host_uid: nix::unistd::getuid().as_raw(),
             filtering: false,
             details_height: u16::MAX,
             secrets: Vec::new(),
@@ -708,6 +722,7 @@ impl App {
         match self.panel {
             Panel::Sandboxes => self.on_sandbox_key(code, now),
             Panel::Network => self.on_network_key(code, now),
+            Panel::Activity => self.on_activity_key(code),
             Panel::Policy => self.on_policy_key(code, now),
             Panel::Secrets => self.on_secrets_key(code, now),
         }
@@ -1139,6 +1154,99 @@ impl App {
         self.drop_lost_pick();
     }
 
+    /// The activity stream was (re)joined: what follows replaces what is
+    /// shown, so nothing appears twice.
+    pub fn reset_activity(&mut self) {
+        self.activity = crate::activity::Fold::default();
+    }
+
+    /// One event from the command monitor.
+    pub fn add_activity(&mut self, e: &sbx_proto::v1::ProcessEvent) {
+        self.activity.push(e);
+        self.activity.trim(MAX_ACTIVITY);
+        if let Some(pick) = &self.activity_pick
+            && !self
+                .activity
+                .items()
+                .iter()
+                .any(|i| &activity_key(i) == pick)
+        {
+            self.activity_pick = None;
+        }
+    }
+
+    /// Programs before the filter.
+    pub fn activity_total(&self) -> usize {
+        self.activity.items().len()
+    }
+
+    /// A sandbox's name, or its id when it is gone.
+    pub fn sandbox_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.sandboxes
+            .iter()
+            .find(|s| s.id == id)
+            .map_or(id, |s| s.name.as_str())
+    }
+
+    pub fn host_uid(&self) -> u32 {
+        self.host_uid
+    }
+
+    /// Programs the filter shows, the most recent first.
+    pub fn activity_rows(&self) -> Vec<&crate::activity::Item> {
+        use crate::activity::{Item, session_label, user};
+        self.activity
+            .items()
+            .iter()
+            .rev()
+            .filter(|i| match i {
+                Item::Run(r) => {
+                    let state = match r.ended {
+                        None => "running".to_owned(),
+                        Some(e) if e.failed() => format!("failed {}", e.status()),
+                        Some(e) => e.status(),
+                    };
+                    self.shows(
+                        Panel::Activity,
+                        &[
+                            self.sandbox_name(&r.sandbox),
+                            &session_label(r),
+                            &user(r.uid, self.host_uid),
+                            &r.command(),
+                            &r.cwd,
+                            &state,
+                        ],
+                    )
+                }
+                Item::Lost { sandbox, .. } => {
+                    self.shows(Panel::Activity, &[self.sandbox_name(sandbox), "lost"])
+                }
+            })
+            .collect()
+    }
+
+    /// Where the selected program is among the rows shown.
+    pub fn activity_selected(&self) -> Option<usize> {
+        let pick = self.activity_pick.as_ref()?;
+        self.activity_rows()
+            .iter()
+            .position(|i| &activity_key(i) == pick)
+    }
+
+    /// The program opened from the Activity tab.
+    pub fn picked_activity(&self) -> Option<&crate::activity::Item> {
+        self.activity_selected()
+            .and_then(|i| self.activity_rows().get(i).copied())
+    }
+
+    fn on_activity_key(&mut self, code: KeyCode) -> Action {
+        let rows = self.activity_rows();
+        if let Some(i) = step(code, self.activity_selected(), rows.len()) {
+            self.activity_pick = rows.get(i).map(|i| activity_key(i));
+        }
+        Action::None
+    }
+
     /// Where the selected log row is, if one is selected.
     pub fn log_selected(&self) -> Option<usize> {
         let pick = self.log_pick.as_ref()?;
@@ -1418,6 +1526,7 @@ impl App {
         match self.panel {
             Panel::Sandboxes => self.selected().is_some(),
             Panel::Network => self.log_selected().is_some(),
+            Panel::Activity => self.activity_selected().is_some(),
             Panel::Policy if self.policy_open.is_some() => self.rule_selected().is_some(),
             Panel::Policy => self.policy_selected().is_some(),
             Panel::Secrets => self.secret_selected().is_some(),
@@ -1536,6 +1645,14 @@ impl App {
                     return Action::None;
                 }
                 KeyCode::Char('p') => v.sub = DetailsSub::Publish(String::new()),
+                // What it ran: the Activity tab, filtered to it.
+                KeyCode::Char('A') => {
+                    self.panel = Panel::Activity;
+                    self.drilled = false;
+                    self.filters[Panel::Activity.index()].clone_from(&v.name);
+                    self.activity_pick = None;
+                    return Action::None;
+                }
                 KeyCode::Char('P') => {
                     let names: Vec<String> =
                         self.policies().iter().map(|p| p.name.clone()).collect();
@@ -2114,6 +2231,25 @@ pub fn unpublish_spec(ports: &[PublishedPort], p: &PublishedPort) -> (String, Ve
 
 /// ↑↓ / jk / Home / End over `n` rows from `at`: the row to select, or
 /// `None` when `code` is not a move. Nothing selected yet starts at the top.
+/// What identifies a row of the Activity tab across updates.
+type ActivityKey = (String, String, u64, bool);
+
+fn activity_key(i: &crate::activity::Item) -> ActivityKey {
+    match i {
+        crate::activity::Item::Run(r) => (r.sandbox.clone(), r.boot_id.clone(), r.seq, false),
+        crate::activity::Item::Lost {
+            sandbox,
+            unix_nanos,
+            ..
+        } => (
+            sandbox.clone(),
+            String::new(),
+            u64::try_from(*unix_nanos).unwrap_or_default(),
+            true,
+        ),
+    }
+}
+
 fn step(code: KeyCode, at: Option<usize>, n: usize) -> Option<usize> {
     if n == 0 {
         return None;
@@ -2648,11 +2784,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_four_panels() {
+    fn tab_cycles_five_panels() {
         let now = Instant::now();
         let mut a = app_with(vec![]);
         for want in [
             Panel::Network,
+            Panel::Activity,
             Panel::Policy,
             Panel::Secrets,
             Panel::Sandboxes,
@@ -2662,6 +2799,132 @@ mod tests {
         }
         a.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), now);
         assert_eq!(a.panel, Panel::Secrets);
+    }
+
+    fn proc_event(
+        sandbox: &str,
+        seq: u64,
+        kind: sbx_proto::v1::process_event::Kind,
+    ) -> sbx_proto::v1::ProcessEvent {
+        sbx_proto::v1::ProcessEvent {
+            seq,
+            boot_id: "b".into(),
+            unix_nanos: i64::try_from(seq).unwrap() * 1_000_000_000,
+            kind: Some(kind),
+            sandbox: sandbox.into(),
+        }
+    }
+
+    fn ran(sandbox: &str, seq: u64, argv: &[&str]) -> sbx_proto::v1::ProcessEvent {
+        proc_event(
+            sandbox,
+            seq,
+            sbx_proto::v1::process_event::Kind::Exec(sbx_proto::v1::ProcessExec {
+                pid: 100 + u32::try_from(seq).unwrap(),
+                session: "agent".into(),
+                session_pid: 7,
+                exe: format!("/usr/bin/{}", argv[0]),
+                argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn ended(sandbox: &str, seq: u64, exec_seq: u64, code: i32) -> sbx_proto::v1::ProcessEvent {
+        proc_event(
+            sandbox,
+            seq,
+            sbx_proto::v1::process_event::Kind::Exit(sbx_proto::v1::ProcessExit {
+                exec_seq,
+                code,
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn commands(a: &App) -> Vec<String> {
+        a.activity_rows()
+            .iter()
+            .map(|i| match i {
+                crate::activity::Item::Run(r) => r.command(),
+                crate::activity::Item::Lost { .. } => "!".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn activity_lists_the_latest_first_and_filters_on_what_ran() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            sb("i1", "web", State::Running),
+            sb("i2", "api", State::Running),
+        ]);
+        a.add_activity(&ran("i1", 1, &["git", "status"]));
+        a.add_activity(&ran("i2", 1, &["cargo", "test"]));
+        a.add_activity(&ended("i2", 2, 1, 101));
+        a.add_activity(&ran("i1", 2, &["ls"]));
+        a.panel = Panel::Activity;
+        assert_eq!(commands(&a), ["ls", "cargo test", "git status"]);
+
+        // Filter on the sandbox's name, or on how a program ended.
+        a.on_key(key(KeyCode::Char('/')), now);
+        for c in "api".chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(commands(&a), ["cargo test"]);
+        a.filters[Panel::Activity.index()] = "failed".into();
+        assert_eq!(commands(&a), ["cargo test"]);
+        a.filters[Panel::Activity.index()] = "running".into();
+        assert_eq!(commands(&a), ["ls", "git status"]);
+
+        // Enter opens the selected program; esc comes back.
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(a.drilled);
+        let Some(crate::activity::Item::Run(r)) = a.picked_activity() else {
+            panic!("nothing opened")
+        };
+        assert_eq!(r.command(), "ls");
+        a.on_key(key(KeyCode::Esc), now);
+        assert!(!a.drilled);
+
+        // A rejoin replaces what is shown.
+        a.reset_activity();
+        assert_eq!(a.activity_total(), 0);
+        assert_eq!(a.activity_selected(), None);
+    }
+
+    #[test]
+    fn activity_selection_follows_its_program_as_rows_arrive() {
+        let now = Instant::now();
+        let mut a = app_with(vec![sb("i1", "web", State::Running)]);
+        a.panel = Panel::Activity;
+        a.add_activity(&ran("i1", 1, &["make"]));
+        a.on_key(key(KeyCode::Down), now);
+        assert_eq!(a.activity_selected(), Some(0));
+        a.add_activity(&ran("i1", 2, &["cc"]));
+        // `make` is now the second row, and still the one selected.
+        assert_eq!(a.activity_selected(), Some(1));
+    }
+
+    #[test]
+    fn details_a_jumps_to_that_sandboxs_activity() {
+        let now = Instant::now();
+        let mut a = app_with(vec![
+            sb("i1", "web", State::Running),
+            sb("i2", "api", State::Running),
+        ]);
+        a.add_activity(&ran("i1", 1, &["git", "status"]));
+        a.add_activity(&ran("i2", 1, &["cargo", "test"]));
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert!(matches!(a.modal, Modal::Details(_)));
+        a.on_key(key(KeyCode::Char('A')), now);
+        assert!(matches!(a.modal, Modal::None));
+        assert_eq!(a.panel, Panel::Activity);
+        assert_eq!(a.filter(), "web");
+        assert_eq!(commands(&a), ["git status"]);
     }
 
     fn rule(id: &str, decision: Decision, resource: &str, sandbox: &str) -> PolicyRule {

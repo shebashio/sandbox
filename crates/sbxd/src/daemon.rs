@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tonic::transport::Channel;
 use tracing::{debug, info, warn};
 
+use crate::activity::ActivityLog;
 use crate::connlog::ConnLog;
 use crate::custom_secrets::{self, CustomSecret, CustomSecrets};
 use crate::paths::Paths;
@@ -146,12 +147,14 @@ struct Listener {
     state: Result<(SocketAddr, Task), String>,
 }
 
-/// What a running sandbox holds on the host: its gateway, and the
-/// listeners for its published ports. Dropping it stops them all.
+/// What a running sandbox holds on the host: its gateway, the listeners
+/// for its published ports, and the collector of its command monitor once
+/// the guest is up. Dropping it stops them all.
 #[derive(Debug)]
 struct Running {
     gateway: Gateway,
     listeners: Vec<Listener>,
+    activity: Option<Task>,
 }
 
 /// Request to create a sandbox, already decoded from the API.
@@ -183,6 +186,8 @@ pub struct Daemon {
     pub policy: Arc<PolicyStore>,
     /// What the gateways decided, for `sbx policy log`.
     pub connlog: Arc<ConnLog>,
+    /// What programs ran in sandboxes, for `sbx activity`.
+    pub activity: Arc<ActivityLog>,
     store: Store,
     /// The egress gateway and port listeners of each running sandbox.
     running: Mutex<HashMap<String, Running>>,
@@ -265,7 +270,10 @@ pub fn validate_workspace(raw: &str) -> Result<PathBuf> {
 /// builder VM boots read-only so several builds can share its disk.
 pub fn cmdline(id: &str, hostname: &str, rw: bool) -> String {
     format!(
-        "console=hvc0 root=/dev/vda {} rootfstype=ext4 init={} panic=-1 sbx.id={id} sbx.hostname={hostname}",
+        // audit=1: every process is audited from the first, for the
+        // command monitor (sbx-init reads the records); the backlog holds
+        // bursts until it does.
+        "console=hvc0 root=/dev/vda {} rootfstype=ext4 init={} panic=-1 audit=1 audit_backlog_limit=8192 sbx.id={id} sbx.hostname={hostname}",
         if rw { "rw" } else { "ro" },
         sbx_proto::GUEST_INIT,
     )
@@ -299,6 +307,7 @@ impl Daemon {
             templates,
             policy,
             connlog: Arc::new(ConnLog::default()),
+            activity: Arc::new(ActivityLog::default()),
             store,
             running: Mutex::new(HashMap::new()),
             upstream: Arc::new(HostNetwork),
@@ -423,15 +432,35 @@ impl Daemon {
             }
             listeners.push(l);
         }
-        self.live()
-            .insert(rec.id.clone(), Running { gateway, listeners });
+        self.live().insert(
+            rec.id.clone(),
+            Running {
+                gateway,
+                listeners,
+                activity: None,
+            },
+        );
         Ok(())
+    }
+
+    /// Starts recording what runs in a sandbox whose guest is up. It stops
+    /// with the rest of what the sandbox holds while it runs.
+    fn start_monitor(&self, id: &str) {
+        let task = Task(tokio::spawn(crate::activity::collect(
+            self.driver.clone(),
+            id.to_owned(),
+            self.activity.clone(),
+        )));
+        if let Some(running) = self.live().get_mut(id) {
+            running.activity = Some(task);
+        }
     }
 
     /// Stops a sandbox's gateway, every connection it relays, and its port
     /// listeners.
     fn detach_gateway(&self, id: &str) {
         self.live().remove(id);
+        self.activity.set_monitor(id, None);
     }
 
     /// Each of a sandbox's published ports, and whether it is forwarding.
@@ -836,6 +865,7 @@ impl Daemon {
                 console.display()
             )));
         }
+        self.start_monitor(&rec.id);
         info!(event = "sandbox.start", sandbox = %rec.id, mode, ms = started.elapsed().as_millis() as u64);
         Ok(self.view(rec).await)
     }
@@ -897,6 +927,58 @@ impl Daemon {
                 io_err("recording the saved VM")(e)
             })?;
         Ok(())
+    }
+
+    /// Rebuilds a stopped sandbox's root disk from the image it was made
+    /// from, with the current guest init (so it gets what that init brings,
+    /// such as the command monitor). The state disk (`/root`, `/home`,
+    /// `/var/lib/docker`), settings, ports, policy and secrets stay; changes
+    /// made elsewhere on the root disk, such as packages installed into
+    /// `/usr`, do not.
+    pub async fn upgrade(&self, query: &str) -> Result<View> {
+        let rec = self.store.resolve(query)?;
+        let lock = self.lock_for(&rec.id);
+        let _guard = lock.lock().await;
+        if !matches!(
+            self.driver.status(&rec.id).await?,
+            VmStatus::Stopped | VmStatus::Error(_)
+        ) {
+            return Err(Error::Precondition(format!(
+                "sandbox {} is running; stop it first (`sbx stop {}`)",
+                rec.name, rec.name
+            )));
+        }
+        if rec.image.is_empty() {
+            return Err(Error::Precondition(format!(
+                "sandbox {} was made before templates were images; recreate it",
+                rec.name
+            )));
+        }
+        let base = self
+            .templates
+            .disk_for_image(&rec.template, &rec.image)
+            .await
+            .map_err(|e| match e {
+                Error::Precondition(why) => {
+                    Error::Precondition(format!("cannot upgrade sandbox {}: {why}", rec.name))
+                }
+                other => other,
+            })?;
+        let dir = self.paths.sandbox_dir(&rec.id);
+        let root = dir.join(ROOT_DISK);
+        let staged = dir.join(format!("{ROOT_DISK}.upgrade"));
+        // On APFS, std::fs::copy clones the file: instant and copy-on-write.
+        let swapped = std::fs::copy(&base.path, &staged)
+            .and_then(|_| std::fs::rename(&staged, &root))
+            .map_err(io_err("replacing the root disk"));
+        if swapped.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        swapped?;
+        // A saved VM ran the old disk; it must not be resumed onto the new.
+        discard_saved(&dir);
+        info!(event = "sandbox.upgrade", sandbox = %rec.id, image = %base.image);
+        Ok(self.view(rec).await)
     }
 
     pub async fn stop(&self, query: &str, force: bool) -> Result<View> {
@@ -965,6 +1047,7 @@ impl Daemon {
         self.policy.remove_sandbox(&rec.id)?;
         self.remove_sandbox_secrets(&rec.id).await;
         self.connlog.remove_sandbox(&rec.id);
+        self.activity.remove_sandbox(&rec.id);
         info!(event = "sandbox.remove", sandbox = %rec.id);
         Ok(())
     }

@@ -440,9 +440,11 @@ file in the project (rules are managed through the CLI, as in Docker).
 events already name every security-relevant action (`event = "<kind>"`), so
 the audit log is a tracing layer with its own filter: INFO and above events
 whose kind is in `sbx_audit::AUDITED` (daemon start/stop and its risky
-flags, sandbox create/start/stop/remove/exec/agent, resume skips, secret
-set/remove, policy changes, template verification, published ports, and the
-gateway's connection, lookup, inbound, interception and secret events) are
+flags, sandbox create/start/stop/remove/exec/agent/upgrade, resume skips,
+secret set/remove, policy changes, template verification, published ports,
+the gateway's connection, lookup, inbound, interception and secret events,
+and the command monitor's `guest.exec`, `guest.exit` and
+`guest.activity_lost`) are
 appended to `$SBX_HOME/audit/audit.jsonl` (`0600`, directory `0700`)
 whatever `--log` says. Each line is a JSON object with members in a fixed
 order (`seq`, `ts`, `kind`, `level`, `target`, `fields`, `prev`, `hash`);
@@ -460,8 +462,52 @@ is not detectable locally: with `--otlp-endpoint URL` (or the standard
 `OTEL_EXPORTER_OTLP_*` variables) each record is also exported as an OTLP
 log record over HTTP/protobuf, with `audit.seq`, `audit.hash` and
 `audit.prev` attributes, so a collector holds a copy and can check the chain
-itself. Values of secrets are never in events; exec records the program, not
-its arguments.
+itself. Values of secrets are never in events; `sandbox.exec` records the
+program, not its arguments (the command monitor's `guest.exec` records the
+arguments, redacted in the guest).
+
+**Command monitor (LAB-19, as built)**: what runs inside the guest, not only
+what `sbx exec` starts. sbx-init (PID 1) is the collector, so there is no new
+daemon or eBPF toolchain in the guest:
+
+- *Exec*: Linux audit over `NETLINK_AUDIT`. The kernel cmdline carries
+  `audit=1 audit_backlog_limit=8192`; at boot sbx-init registers as the audit
+  daemon, sets failure to printk (an overloaded queue never panics the guest),
+  adds one rule (`always,exit arch=aarch64 -S execve,execveat`) and locks the
+  configuration (`enabled=2`) until reboot, so root in the guest cannot
+  remove the rule or turn audit off, and as PID 1 its registration cannot be
+  taken. The kernel captures argv, cwd, exe, uid and pids synchronously at
+  exec; sbx-init assembles SYSCALL/EXECVE/CWD/PATH/PROCTITLE records by
+  serial (EXECVE arguments may be hex-encoded or split) into one event.
+- *Fork and exit*: the proc connector (`NETLINK_CONNECTOR`, `CN_IDX_PROC`).
+  `process::spawn` labels each root it starts with a session (`agent`,
+  `exec`, `shell`, set by sbxd in `ExecStart.session` because only it knows
+  which is which); children inherit through fork events; anything else is
+  `system`. Exit events give the code or signal and the duration. Its exec
+  events are sent synchronously, while audit records go through the
+  kernel's queue: they tell the monitor when an exit must wait for an exec
+  still in that queue (the last command of `sh -c` runs in the shell's
+  process and can exit before its exec is delivered), and their timestamps
+  date each exec more finely than audit's coarse clock. Audit records are
+  read whole from each datagram: the kernel's `nlmsg_len` for them leaves out
+  the netlink header.
+- *Redaction* happens in the guest, so a secret never crosses vsock: values
+  of flags and `key=value` pairs named like password/token/secret/api-key,
+  `Bearer …`, and known token prefixes. The environment is never read. argv
+  is capped at 4 KiB with a count of what was cut.
+- *Transport*: a ring of 8192 events per boot (`seq`, `boot_id`), served by
+  `Guest.Activity(after_seq)` (server-streaming: replay, then follow), with
+  losses (kernel `lost` and ring overflow) reported as events of their own.
+- *Host*: sbxd runs one collector per running sandbox (started with the
+  gateway, stopped with it), resumes from its last seq and restarts at 0 on a
+  new `boot_id`, so stop/resume neither repeats nor skips. Each event becomes
+  an audited tracing event and a row in an in-memory `ActivityLog` (4096
+  rows, broadcast to followers), served by `Sandboxes.Activity` to `sbx
+  activity` and the dashboard's Activity tab. A guest that answers
+  `Unimplemented` predates the monitor: `Sandbox.monitor` says
+  `unsupported`, and `sbx upgrade` (a stopped sandbox only) clones the
+  template disk for the same image digest, built with the current sbx-init,
+  over `root.img` and discards the saved VM state; the state disk is kept.
 
 ## 8. Credentials
 
@@ -574,6 +620,7 @@ Sandbox identity = hash(workspace path, template) by default, so
 |---|---|
 | Agent escapes to host | Hardware VM boundary; only vsock ports we serve; NIC wired only to our gateway; `sbxd` unprivileged; minimal guest kernel; Rust everywhere on the host side. |
 | Agent exfiltrates code/secrets | Deny-by-default egress, NXDOMAIN for unknown names, raw IPs denied, connection log. |
+| Agent acts unseen | Command monitor: every exec in the guest recorded by kernel audit, locked against root in the guest, redacted in the guest, hash-chained on the host. |
 | Agent steals API keys | Keys only in host keychain; placeholder swap at gateway for named hosts. |
 | Agent attacks LAN / cloud metadata | Hard-coded non-overridable denies. |
 | Agent wrecks the project | `copy` mode + `sync pull` review; snapshots. |

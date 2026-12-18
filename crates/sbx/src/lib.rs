@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod audit;
 pub mod checkpoint;
 pub mod exec;
