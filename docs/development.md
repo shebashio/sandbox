@@ -184,6 +184,9 @@ labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
 `kvm` driver: it expects a resume only where `sbx doctor` says resume is
 available, and otherwise checks the cold boot. Point it at the helpers with
 `SBX_CH` and `SBX_VIRTIOFSD` (or install them in `<prefix>/libexec/sbx`).
+`SBX_SMOKE_REQUIRE_RESUME=1` makes it fail instead of falling back to the
+cold boot. CI's `vm-smoke-linux` job runs it that way on GitHub's x86_64
+`ubuntu-24.04` runner, which has `/dev/kvm`.
 
 From an Apple Silicon Mac (M3 or later, macOS 15 or later), the Linux hosts
 are Lima VMs with nested virtualization:

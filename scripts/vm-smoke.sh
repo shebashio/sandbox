@@ -327,6 +327,9 @@ echo "==> stop / start / rm"
 # driver always can; kvm only where virtiofsd can hand its state over.
 saves=1
 if [[ "$(uname -s)" != Darwin ]] && ! sbx doctor 2>/dev/null | grep -q 'resumes where it was'; then
+  # CI sets SBX_SMOKE_REQUIRE_RESUME=1 so that a host losing resume support
+  # fails instead of quietly checking the cold boot.
+  [[ "${SBX_SMOKE_REQUIRE_RESUME:-0}" != 1 ]] || fail "resume required, but sbx doctor says this host cannot resume: $(sbx doctor 2>&1)"
   saves=0
 fi
 sbx exec -T "${name}" -- sh -c 'echo resumed > /tmp/resume-marker' < /dev/null || fail "writing the tmpfs marker"
