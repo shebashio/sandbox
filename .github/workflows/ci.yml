@@ -35,7 +35,9 @@ jobs:
       - name: Cross-build the guest init
         run: |
           cargo clippy -p sbx-init --target aarch64-unknown-linux-musl --all-targets -- -D warnings
+          cargo clippy -p sbx-init --target x86_64-unknown-linux-musl --all-targets -- -D warnings
           cargo guest-init
+          cargo guest-init-x86_64
 
   # Linux hosts: the whole workspace (driver-vz compiles to nothing here).
   # The guest init's own tests need Linux too (PTYs, process groups,

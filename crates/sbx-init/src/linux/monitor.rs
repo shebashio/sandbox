@@ -2,7 +2,7 @@
 //! [`sbx_monitor::Core`], and the stream the host reads it from.
 //!
 //! - Audit (`NETLINK_AUDIT`): sbx-init registers as the audit daemon, adds
-//!   one rule (`always,exit arch=aarch64 -S execve,execveat`) and then locks
+//!   one rule (`always,exit arch=<guest> -S execve,execveat`) and then locks
 //!   the audit configuration until reboot, so root in the guest cannot take
 //!   the rule away or turn audit off. sbx-init is PID 1 and cannot be
 //!   killed, so its registration cannot be taken over either.

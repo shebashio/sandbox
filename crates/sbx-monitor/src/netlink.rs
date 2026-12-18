@@ -1,6 +1,8 @@
 //! Netlink framing, and the audit control messages sbx-init sends: pure
 //! byte layouts, so they are tested off Linux.
 
+use crate::audit::GUEST_AUDIT_ARCH;
+
 /// `struct nlmsghdr`: len, type, flags, seq, pid.
 pub const NLMSG_HDRLEN: usize = 16;
 pub const NLMSG_ERROR: u16 = 2;
@@ -31,7 +33,6 @@ const AUDIT_FILTER_EXIT: u32 = 0x04;
 const AUDIT_ALWAYS: u32 = 2;
 const AUDIT_ARCH: u32 = 11;
 const AUDIT_EQUAL: u32 = 0x4000_0000;
-pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 const AUDIT_BITMASK_SIZE: usize = 64;
 const AUDIT_MAX_FIELDS: usize = 64;
 
@@ -144,7 +145,8 @@ impl AuditStatus {
     }
 }
 
-/// `struct audit_rule_data` for `-a always,exit -F arch=aarch64 -S <syscalls>`.
+/// `struct audit_rule_data` for `-a always,exit -F arch=<guest> -S <syscalls>`
+/// ([`GUEST_AUDIT_ARCH`]).
 pub fn exit_rule(syscalls: &[u32]) -> Vec<u8> {
     let mut mask = [0u32; AUDIT_BITMASK_SIZE];
     for &n in syscalls {
@@ -156,7 +158,7 @@ pub fn exit_rule(syscalls: &[u32]) -> Vec<u8> {
     let mut values = [0u32; AUDIT_MAX_FIELDS];
     let mut fieldflags = [0u32; AUDIT_MAX_FIELDS];
     fields[0] = AUDIT_ARCH;
-    values[0] = AUDIT_ARCH_AARCH64;
+    values[0] = GUEST_AUDIT_ARCH;
     fieldflags[0] = AUDIT_EQUAL;
 
     let mut out = Vec::with_capacity(4 * (4 + AUDIT_BITMASK_SIZE + 3 * AUDIT_MAX_FIELDS));
@@ -238,7 +240,7 @@ mod tests {
         assert_eq!(word(3 + 8), 1 << 25);
         let fields = 3 + 64;
         assert_eq!(word(fields), 11);
-        assert_eq!(word(fields + 64), AUDIT_ARCH_AARCH64);
+        assert_eq!(word(fields + 64), GUEST_AUDIT_ARCH);
         assert_eq!(word(fields + 128), 0x4000_0000);
         assert_eq!(word(fields + 192), 0);
     }

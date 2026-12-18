@@ -4,5 +4,10 @@
 linker = "rust-lld"
 rustflags = ["-C", "target-feature=+crt-static"]
 
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [alias]
 guest-init = "build -p sbx-init --release --target aarch64-unknown-linux-musl"
+guest-init-x86_64 = "build -p sbx-init --release --target x86_64-unknown-linux-musl"
