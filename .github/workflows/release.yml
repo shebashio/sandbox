@@ -1,10 +1,10 @@
 name: release
 
-# Builds the macOS release (scripts/package.sh): the guest on a Linux arm64
-# runner (Docker), then sbx/sbxd, the .pkg, the Homebrew tarball and formula
-# on macOS. Attests provenance for every file with actions/attest, verifies
-# the attestations, and only then creates a *draft* GitHub release for a
-# person to review and publish.
+# Builds the macOS release (scripts/package.sh): the guest on Linux runners
+# (Docker; arm64 for the package, x86_64 alongside), then sbx/sbxd, the
+# .pkg, the Homebrew tarball and formula on macOS. Attests provenance for
+# every file with actions/attest, verifies the attestations, and only then
+# creates a *draft* GitHub release for a person to review and publish.
 #
 # A tag `v<version>` (matching the workspace version) makes a release. With
 # the signing secrets below it is Developer ID signed and notarized, .pkg
@@ -42,18 +42,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # One guest per architecture, each on a runner of that architecture, so
+  # build.sh writes it to target/guest. The macOS package takes arm64; the
+  # Linux packages take the guest for their own arch.
   guest:
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            kernel: Image
+          - arch: x86_64
+            runner: ubuntu-24.04
+            kernel: vmlinux
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: guest/build.sh
+        with:
+          key: guest-${{ matrix.arch }}
+      - run: guest/build.sh ${{ matrix.arch }}
       - uses: actions/upload-artifact@v7
         with:
-          name: guest
+          name: guest-${{ matrix.arch }}
           path: |
-            target/guest/Image
+            target/guest/${{ matrix.kernel }}
+            target/guest/kernel.config
             target/guest/builder.img
             target/guest/sbx-init
           if-no-files-found: error
@@ -75,7 +90,7 @@ jobs:
       - run: rustup show active-toolchain
       - uses: actions/download-artifact@v8
         with:
-          name: guest
+          name: guest-arm64
           path: target/guest
       - name: Tag matches the workspace version
         if: github.ref_type == 'tag'
