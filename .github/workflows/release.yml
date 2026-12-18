@@ -265,7 +265,7 @@ jobs:
           notes="Draft: review, then publish. Copy sbx.rb into the Homebrew tap after publishing. Linux: .deb, .rpm and tarball for x86_64 and aarch64 (docs/linux.md)."
           if (( ${#pkgs[@]} == 0 )); then
             flags+=(--prerelease)
-            notes="Ad hoc signed prerelease: install with brew install shebashio/tap/sbx (no .pkg until Developer ID signing). ${notes}"
+            notes="Ad hoc signed prerelease: install with brew tap shebashio/tap, brew trust --formula shebashio/tap/sbx, brew install shebashio/tap/sbx (no .pkg until Developer ID signing). ${notes}"
           fi
           gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
             --draft --verify-tag "${flags[@]}" --title "SHE BASH Sandbox ${GITHUB_REF_NAME}" \

@@ -6,8 +6,16 @@ Everything `sbx` does, by task. New here? The [README](../README.md) has the two
 
 From a release: the signed, notarized `sbx-<version>-darwin-arm64.pkg`
 installs `sbx`, `sbxd` and `git-remote-sbx` into `/usr/local/bin` and the guest into
-`/usr/local/share/sbx/guest`; or, from the Homebrew tap, `brew install
-shebashio/tap/sbx`. Then start the daemon at login and check the machine:
+`/usr/local/share/sbx/guest`; or install from the Homebrew tap. Homebrew loads
+a formula from a third-party tap only once you trust it:
+
+```bash
+brew tap shebashio/tap
+brew trust --formula shebashio/tap/sbx
+brew install shebashio/tap/sbx
+```
+
+Then start the daemon at login and check the machine:
 
 ```bash
 sbx daemon install    # launchd agent ~/Library/LaunchAgents/io.shebash.sbxd.plist; logs in ~/Library/Logs/sbx/

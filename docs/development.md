@@ -245,11 +245,14 @@ with:
 gh attestation verify sbx-0.1.0-darwin-arm64.pkg --repo shebashio/sandbox
 ```
 
-To publish to Homebrew: publish the draft release, then copy its `sbx.rb`
-to `Formula/sbx.rb` in
-[shebashio/homebrew-tap](https://github.com/shebashio/homebrew-tap). Users
-then run `brew install shebashio/tap/sbx`. Both repositories are public, so
-Homebrew downloads the release tarball anonymously.
+To publish to Homebrew: publish the draft release, then copy its `sbx.rb`,
+unchanged, to `Formula/sbx.rb` in
+[shebashio/homebrew-tap](https://github.com/shebashio/homebrew-tap) through
+a pull request. Users then run `brew tap shebashio/tap`,
+`brew trust --formula shebashio/tap/sbx` (Homebrew loads no formula from a
+tap it does not trust) and `brew install shebashio/tap/sbx`. Both
+repositories are public, so Homebrew downloads the release tarball
+anonymously.
 
 ## Recording the README demo
 
