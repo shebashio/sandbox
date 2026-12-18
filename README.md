@@ -40,7 +40,7 @@ installs Claude Code. After that, `sbx run` is back in seconds.
 `.rpm` or tarball, then `systemctl --user enable --now sbxd`. See
 [docs/linux.md](docs/linux.md).
 
-> **v0.1.0 is a prerelease:** signed ad hoc and shipped through Homebrew only.
+> **v0.2.0 is a prerelease:** on macOS it is signed ad hoc and shipped through Homebrew only.
 > A Developer ID signed, notarized `.pkg` follows. Or build from source:
 > [docs/development.md](docs/development.md#build-and-run-from-source-macos-apple-silicon).
 
