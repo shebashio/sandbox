@@ -74,7 +74,8 @@ on a terminal under 26 rows). Below it, `tab` moves between five tabs, and
 each tab starts as a list:
 
 - **Sandboxes**: name, state, agent, vCPUs, CPU and memory now, published
-  ports, workspace and age.
+  ports, network policy (`none` in red: no network), workspace and age. `/`
+  matches the policy too, so `/strict` lists the sandboxes on `strict`.
 - **Network**: the network log as it happens.
 - **Activity**: every program the sandboxes ran, the latest first, from the
   [command monitor](#command-monitor): time, sandbox, session, user, exit,

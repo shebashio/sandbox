@@ -6,7 +6,7 @@ use sbx_proto::v1::{
     GetPolicyRequest, GetRequest, ListSecretsRequest, Policy, PolicyRule, Sandbox, StoredSecret,
 };
 
-use crate::policy::{decision_name, kind_of};
+use crate::policy::decision_name;
 use crate::ports::{display as port_display, port_json};
 use crate::tui::ui::{age, bytes};
 use crate::{Client, state_name, status_error};
@@ -293,7 +293,7 @@ pub fn sections(i: &Inspection, now: i64) -> Vec<Section> {
         if i.policy.is_empty() {
             "none; no network until `sbx policy init`".into()
         } else {
-            format!("{} ({})", i.policy, kind_of(i.builtin, &i.from))
+            format!("{} ({})", i.policy, origin_of(i.builtin, &i.from))
         },
     )];
     if !i.policy.is_empty() {
@@ -359,6 +359,18 @@ pub fn sections(i: &Inspection, now: i64) -> Vec<Section> {
     };
 
     vec![identity, resources, workspace, ports, network, secrets]
+}
+
+/// Where a sandbox's policy comes from, said so that it reads the same
+/// whatever the policy is called (a custom policy may be named `custom`).
+fn origin_of(builtin: bool, from: &str) -> String {
+    if builtin {
+        "built-in".into()
+    } else if from.is_empty() {
+        "your policy".into()
+    } else {
+        format!("your policy, copied from {from}")
+    }
 }
 
 /// The `sbx inspect` text.
@@ -604,7 +616,7 @@ mod tests {
             "Image         —",
             "/data → /mnt/data (read-only)",
             "127.0.0.1:8080->3000/tcp4  active",
-            "Policy        mine (custom, from balanced)",
+            "Policy        mine (your policy, copied from balanced)",
             "2 (1 copied, 1 added)",
             "`sbx policy use NAME --sandbox app-claude`",
             "allow internal.test",
