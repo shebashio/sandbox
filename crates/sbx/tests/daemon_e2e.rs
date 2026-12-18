@@ -2236,7 +2236,7 @@ async fn wait_ready_waits_for_a_daemon_that_binds_before_it_serves() {
         })
         .await
     });
-    let info = sbx::launchd::wait_ready(&paths.socket, std::time::Duration::from_secs(20))
+    let info = sbx::service::wait_ready(&paths.socket, std::time::Duration::from_secs(20))
         .await
         .unwrap();
     assert!(!info.version.is_empty());
