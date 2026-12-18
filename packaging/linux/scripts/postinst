@@ -1,0 +1,76 @@
+#!/bin/sh
+# Runs after the shebash-sbx package is installed or upgraded: as the .deb's
+# postinst (`configure`) and as the .rpm's %post (`1` install, `2` upgrade).
+#
+# It never changes group memberships and never enables services: sbxd is a
+# per-user service that each user enables for themselves.
+set -e
+
+case "${1:-}" in
+  configure | 1 | 2) ;;
+  *) exit 0 ;;
+esac
+
+profile_src=/usr/share/sbx/apparmor/shebash-sbx-virtiofsd
+profile=/etc/apparmor.d/shebash-sbx-virtiofsd
+
+apparmor_enabled() {
+  [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ]
+}
+
+# AppArmor (the .deb only ships the profile). Ubuntu 23.10+ lets a program
+# create user namespaces only if a profile allows it, and virtiofsd sandboxes
+# itself in one. `userns` needs the AppArmor 4 ABI; an older parser (Ubuntu
+# 22.04, Debian 12) cannot read the profile, and an unreadable profile in
+# /etc/apparmor.d would fail apparmor.service at every boot. Those releases
+# do not restrict user namespaces, so the profile is installed only where the
+# AppArmor 4 ABI exists.
+if [ -f "${profile_src}" ] && [ -f /etc/apparmor.d/abi/4.0 ]; then
+  install -m 644 "${profile_src}" "${profile}"
+  if apparmor_enabled && command -v apparmor_parser >/dev/null 2>&1; then
+    apparmor_parser -r -T -W "${profile}" \
+      || echo "shebash-sbx: could not load the AppArmor profile ${profile}" >&2
+  fi
+fi
+
+# can_use_kvm USER: whether USER can open /dev/kvm read-write. runuser also
+# sees ACLs; without it (minimal images), the mode, owner and group decide.
+can_use_kvm() {
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$1" -- test -r /dev/kvm -a -w /dev/kvm 2>/dev/null
+    return
+  fi
+  mode="$(stat -c %a /dev/kvm)"
+  case "${mode}" in *[67]) return 0 ;; esac
+  case "${mode}" in *[67]?)
+    for g in $(id -nG "$1" 2>/dev/null); do
+      [ "${g}" = "$(stat -c %G /dev/kvm)" ] && return 0
+    done ;;
+  esac
+  case "${mode}" in *[67]??) [ "$(stat -c %U /dev/kvm)" = "$1" ] && return 0 ;; esac
+  return 1
+}
+
+# KVM access for the user who ran sudo. Only a hint: this script never
+# adds anyone to a group.
+if [ ! -e /dev/kvm ]; then
+  echo "shebash-sbx: /dev/kvm does not exist, so sandboxes cannot start on this host."
+  echo "  Enable virtualization in the firmware, or nested virtualization on a cloud VM."
+  echo "  See https://github.com/shebashio/sandbox/blob/main/docs/linux.md"
+elif [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != root ]; then
+  if ! can_use_kvm "${SUDO_USER}"; then
+    group="$(stat -c %G /dev/kvm 2>/dev/null || echo kvm)"
+    echo "shebash-sbx: ${SUDO_USER} cannot open /dev/kvm. Add them to the ${group} group:"
+    echo "  sudo usermod -aG ${group} ${SUDO_USER}"
+    echo "  then log out and back in."
+  fi
+fi
+
+# Next steps on a first install (no previous version: deb `configure` with no
+# old version, rpm `1`).
+if [ "$1:${2:-}" = "configure:" ] || [ "$1" = 1 ]; then
+  echo "shebash-sbx: each user starts their own sbxd:"
+  echo "  systemctl --user enable --now sbxd"
+  echo "  sbx doctor"
+fi
+exit 0
