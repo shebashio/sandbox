@@ -11,6 +11,10 @@
 //! tests take the other end with [`FakeDriver::take_guest_network`] and play
 //! the guest's network stack on it.
 //!
+//! Its command monitor (`Activity`) reports one exec and one exit for each
+//! `Exec`, numbered per boot; a restore keeps the boot. A driver made with
+//! [`FakeDriver::without_monitor`] has guests that predate the monitor.
+//!
 //! [`frame_socketpair`]: crate::frame_socketpair
 
 use std::collections::HashMap;
@@ -20,13 +24,14 @@ use std::sync::{Arc, Mutex};
 
 use futures::Stream;
 use sbx_proto::v1::{
-    ExecExited, ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse,
-    PrepareWorkspacesRequest, PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse,
-    SyncClockRequest, SyncClockResponse, SyncDisksRequest, SyncDisksResponse, exec_input,
-    exec_output,
+    ActivityRequest, ExecExited, ExecInput, ExecOutput, ExecStarted, GuestStats, HealthRequest,
+    HealthResponse, PrepareWorkspacesRequest, PrepareWorkspacesResponse, ProcessEvent, ProcessExec,
+    ProcessExit, ShutdownRequest, ShutdownResponse, StatsRequest, SyncClockRequest,
+    SyncClockResponse, SyncDisksRequest, SyncDisksResponse, exec_input, exec_output,
     guest_server::{Guest, GuestServer},
+    process_event,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -40,9 +45,48 @@ pub struct FakeDriver {
     nets: Mutex<HashMap<String, Net>>,
     /// Whether to offer save/restore ([`FakeDriver::with_save_state`]).
     save_state: bool,
+    monitors: Arc<Mutex<Monitors>>,
+    /// Guests answer `Activity` with UNIMPLEMENTED.
+    no_monitor: bool,
 }
 
 type Vms = HashMap<String, (VmSpec, VmStatus)>;
+type Monitors = HashMap<String, Monitor>;
+
+/// One VM's command monitor: what it saw this boot.
+#[derive(Debug)]
+struct Monitor {
+    boots: u64,
+    events: Vec<ProcessEvent>,
+    live: broadcast::Sender<ProcessEvent>,
+}
+
+impl Monitor {
+    fn boot_id(&self) -> String {
+        format!("fake-boot-{}", self.boots)
+    }
+
+    fn record(&mut self, kind: process_event::Kind) -> u64 {
+        let event = ProcessEvent {
+            seq: self.events.len() as u64 + 1,
+            boot_id: self.boot_id(),
+            unix_nanos: 1,
+            kind: Some(kind),
+            sandbox: String::new(),
+        };
+        let _ = self.live.send(event.clone());
+        self.events.push(event);
+        self.events.len() as u64
+    }
+}
+
+fn monitor<'a>(monitors: &'a mut Monitors, id: &str) -> &'a mut Monitor {
+    monitors.entry(id.to_owned()).or_insert_with(|| Monitor {
+        boots: 0,
+        events: Vec::new(),
+        live: broadcast::channel(256).0,
+    })
+}
 type Prepared = HashMap<String, PrepareWorkspacesRequest>;
 
 /// One boot's frame socket pair; each end is taken once.
@@ -63,6 +107,13 @@ impl FakeDriver {
     #[must_use]
     pub fn with_save_state(mut self) -> Self {
         self.save_state = true;
+        self
+    }
+
+    /// Guests from before the command monitor: `Activity` is UNIMPLEMENTED.
+    #[must_use]
+    pub fn without_monitor(mut self) -> Self {
+        self.no_monitor = true;
         self
     }
 
@@ -101,6 +152,45 @@ impl FakeDriver {
             .get_mut(id)
             .ok_or_else(|| DriverError::NotFound(id.to_owned()))?;
         f(status)
+    }
+}
+
+impl FakeDriver {
+    /// Starts a VM; `fresh` is a new boot (not a restore), which starts its
+    /// command monitor's numbering again.
+    fn boot(&self, id: &str, fresh: bool) -> Result<()> {
+        let network = self.spec(id).is_some_and(|s| s.network);
+        let booted = self.with_vm(id, |s| match s {
+            VmStatus::Stopped | VmStatus::Error(_) => {
+                *s = VmStatus::Running;
+                Ok(true)
+            }
+            VmStatus::Running => Ok(false),
+            other => Err(DriverError::InvalidState {
+                id: id.to_owned(),
+                state: state_name(other),
+                action: "start",
+                needed: "stopped",
+            }),
+        })?;
+        if booted && network {
+            let (host, guest) = crate::frame_socketpair()?;
+            let mut nets = self.nets.lock().unwrap_or_else(|p| p.into_inner());
+            nets.insert(
+                id.to_owned(),
+                Net {
+                    host: Some(host),
+                    guest: Some(guest),
+                },
+            );
+        }
+        if booted && fresh {
+            let mut m = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
+            let m = monitor(&mut m, id);
+            m.boots += 1;
+            m.events.clear();
+        }
+        Ok(())
     }
 }
 
@@ -145,32 +235,7 @@ impl Driver for FakeDriver {
     }
 
     async fn start(&self, id: &str) -> Result<()> {
-        let network = self.spec(id).is_some_and(|s| s.network);
-        let booted = self.with_vm(id, |s| match s {
-            VmStatus::Stopped | VmStatus::Error(_) => {
-                *s = VmStatus::Running;
-                Ok(true)
-            }
-            VmStatus::Running => Ok(false),
-            other => Err(DriverError::InvalidState {
-                id: id.to_owned(),
-                state: state_name(other),
-                action: "start",
-                needed: "stopped",
-            }),
-        })?;
-        if booted && network {
-            let (host, guest) = crate::frame_socketpair()?;
-            let mut nets = self.nets.lock().unwrap_or_else(|p| p.into_inner());
-            nets.insert(
-                id.to_owned(),
-                Net {
-                    host: Some(host),
-                    guest: Some(guest),
-                },
-            );
-        }
-        Ok(())
+        self.boot(id, true)
     }
 
     async fn stop(&self, id: &str, _mode: StopMode) -> Result<()> {
@@ -211,7 +276,7 @@ impl Driver for FakeDriver {
                 path.display()
             )));
         }
-        self.start(id).await
+        self.boot(id, false)
     }
 
     async fn status(&self, id: &str) -> Result<VmStatus> {
@@ -248,6 +313,8 @@ impl Driver for FakeDriver {
         let guest = FakeGuest {
             vms: self.vms.clone(),
             prepared: self.prepared.clone(),
+            monitors: self.monitors.clone(),
+            no_monitor: self.no_monitor,
             id: id.to_owned(),
         };
         tokio::spawn(async move {
@@ -281,8 +348,19 @@ impl Driver for FakeDriver {
 pub struct FakeGuest {
     vms: Arc<Mutex<Vms>>,
     prepared: Arc<Mutex<Prepared>>,
+    monitors: Arc<Mutex<Monitors>>,
+    no_monitor: bool,
     id: String,
 }
+
+impl FakeGuest {
+    fn record(&self, kind: process_event::Kind) -> u64 {
+        let mut m = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
+        monitor(&mut m, &self.id).record(kind)
+    }
+}
+
+type ActivityStream = Pin<Box<dyn Stream<Item = std::result::Result<ProcessEvent, Status>> + Send>>;
 
 type OutStream = Pin<Box<dyn Stream<Item = std::result::Result<ExecOutput, Status>> + Send>>;
 
@@ -303,6 +381,19 @@ impl Guest for FakeGuest {
         }))
     }
 
+    /// Fixed counters: 1 GiB of memory, half of it in use.
+    async fn stats(
+        &self,
+        _req: Request<StatsRequest>,
+    ) -> std::result::Result<Response<GuestStats>, Status> {
+        Ok(Response::new(GuestStats {
+            cpu_busy_ticks: 250,
+            cpu_total_ticks: 1000,
+            mem_total_bytes: 1 << 30,
+            mem_available_bytes: 1 << 29,
+        }))
+    }
+
     type ExecStream = OutStream;
 
     async fn exec(
@@ -317,6 +408,27 @@ impl Guest for FakeGuest {
         let Some(exec_input::Input::Start(start)) = first.input else {
             return Err(Status::invalid_argument("first exec message must be start"));
         };
+        let session = if start.session.is_empty() {
+            "exec".to_owned()
+        } else {
+            start.session.clone()
+        };
+        let exec_seq = self.record(process_event::Kind::Exec(ProcessExec {
+            pid: 1,
+            ppid: 1,
+            uid: if start.user == "root" { 0 } else { 1000 },
+            session,
+            session_pid: 1,
+            exe: start
+                .argv
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "/bin/sh".into()),
+            argv: start.argv.clone(),
+            cwd: start.cwd.clone(),
+            omitted_args: 0,
+        }));
+        let guest = self.clone();
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             let _ = tx
@@ -349,12 +461,59 @@ impl Guest for FakeGuest {
                     Some(_) => {}
                 }
             }
+            guest.record(process_event::Kind::Exit(ProcessExit {
+                pid: 1,
+                exec_seq,
+                code: 0,
+                signal: 0,
+                duration_ms: 0,
+            }));
             let _ = tx
                 .send(out(exec_output::Output::Exited(ExecExited {
                     code: 0,
                     signal: 0,
                 })))
                 .await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    type ActivityStream = ActivityStream;
+
+    /// Replays this boot's events after `after_seq` (all of them for
+    /// another boot), then follows.
+    async fn activity(
+        &self,
+        req: Request<ActivityRequest>,
+    ) -> std::result::Result<Response<Self::ActivityStream>, Status> {
+        if self.no_monitor {
+            return Err(Status::unimplemented("Activity"));
+        }
+        let req = req.into_inner();
+        let (held, mut live) = {
+            let mut m = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
+            let m = monitor(&mut m, &self.id);
+            let after = if req.boot_id == m.boot_id() {
+                req.after_seq
+            } else {
+                0
+            };
+            let held: Vec<ProcessEvent> =
+                m.events.iter().filter(|e| e.seq > after).cloned().collect();
+            (held, m.live.subscribe())
+        };
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            for e in held {
+                if tx.send(Ok(e)).await.is_err() {
+                    return;
+                }
+            }
+            while let Ok(e) = live.recv().await {
+                if tx.send(Ok(e)).await.is_err() {
+                    return;
+                }
+            }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }

@@ -1,10 +1,10 @@
 name: release
 
-# Builds the macOS release (scripts/package.sh): the guest on a Linux arm64
-# runner (Docker), then sbx/sbxd, the .pkg, the Homebrew tarball and formula
-# on macOS. Attests provenance for every file with actions/attest, verifies
-# the attestations, and only then creates a *draft* GitHub release for a
-# person to review and publish.
+# Builds the macOS release (scripts/package.sh): the guest on Linux runners
+# (Docker; arm64 for the package, x86_64 alongside), then sbx/sbxd, the
+# .pkg, the Homebrew tarball and formula on macOS. Attests provenance for
+# every file with actions/attest, verifies the attestations, and only then
+# creates a *draft* GitHub release for a person to review and publish.
 #
 # A tag `v<version>` (matching the workspace version) makes a release. With
 # the signing secrets below it is Developer ID signed and notarized, .pkg
@@ -42,18 +42,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # One guest per architecture, each on a runner of that architecture, so
+  # build.sh writes it to target/guest. The macOS package takes arm64; the
+  # Linux packages take the guest for their own arch.
   guest:
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            kernel: Image
+          - arch: x86_64
+            runner: ubuntu-24.04
+            kernel: vmlinux
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: guest/build.sh
+        with:
+          key: guest-${{ matrix.arch }}
+      - run: guest/build.sh ${{ matrix.arch }}
       - uses: actions/upload-artifact@v7
         with:
-          name: guest
+          name: guest-${{ matrix.arch }}
           path: |
-            target/guest/Image
+            target/guest/${{ matrix.kernel }}
+            target/guest/kernel.config
             target/guest/builder.img
             target/guest/sbx-init
           if-no-files-found: error
@@ -75,7 +90,7 @@ jobs:
       - run: rustup show active-toolchain
       - uses: actions/download-artifact@v8
         with:
-          name: guest
+          name: guest-arm64
           path: target/guest
       - name: Tag matches the workspace version
         if: github.ref_type == 'tag'
@@ -143,27 +158,94 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Linux (scripts/package-linux.sh): per arch, a tarball with install.sh, a
+  # .deb (cargo-deb) and an .rpm (cargo-generate-rpm), each bundling the
+  # pinned cloud-hypervisor and virtiofsd (scripts/fetch-vmm.sh). Built
+  # natively on Ubuntu 22.04 so the binaries need glibc 2.34 at most (the
+  # script checks). Takes the guest for its arch from the guest job's
+  # `guest-x86_64` / `guest-arm64` artifact: kernel (vmlinux or Image),
+  # kernel.config, builder.img and sbx-init.
+  linux-package:
+    needs: guest
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            guest: guest-x86_64
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            guest: guest-arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      # Vetted with Sonatype on 2026-12-17 (MIT, policy-compliant).
+      CARGO_DEB_VERSION: 3.8.0
+      CARGO_GENERATE_RPM_VERSION: 0.21.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build dependencies (virtiofsd)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends libseccomp-dev libcap-ng-dev
+      - name: Packaging tools
+        run: |
+          cargo install --locked cargo-deb --version "${CARGO_DEB_VERSION}"
+          cargo install --locked cargo-generate-rpm --version "${CARGO_GENERATE_RPM_VERSION}"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.guest }}
+          path: target/guest
+      - name: Tag matches the workspace version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "sbx"))')"
+          [[ "${GITHUB_REF_NAME}" == "v${version}" ]] || { echo "tag ${GITHUB_REF_NAME} is not v${version}" >&2; exit 1; }
+      - name: Package
+        run: scripts/package-linux.sh
+      - name: Attest provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: target/dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: target/dist/
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     if: github.ref_type == 'tag'
-    needs: package
+    needs: [package, linux-package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      # dist (macOS) and dist-linux-<arch>: no file names in common.
       - uses: actions/download-artifact@v8
         with:
-          name: dist
+          pattern: dist*
+          merge-multiple: true
           path: dist
       - name: Verify checksums and attestations
         working-directory: dist
         run: |
           shopt -s nullglob
-          shasum -a 256 -c SHA256SUMS
+          for sums in SHA256SUMS SHA256SUMS-linux-*; do
+            shasum -a 256 -c "${sums}"
+          done
           # gh prints nothing when stdout is not a terminal: keep the JSON
           # result, one line per file, as the release's verify.out.
-          for f in *.tar.gz *.pkg sbx.rb SHA256SUMS; do
+          for f in *.tar.gz *.pkg sbx.rb *.deb *.rpm SHA256SUMS SHA256SUMS-linux-*; do
             gh attestation verify "${f}" --repo "${GITHUB_REPOSITORY}" \
               --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
               --format json \
@@ -180,7 +262,7 @@ jobs:
           shopt -s nullglob
           pkgs=(dist/*.pkg)
           flags=()
-          notes="Draft: review, then publish. Copy sbx.rb into the Homebrew tap after publishing."
+          notes="Draft: review, then publish. Copy sbx.rb into the Homebrew tap after publishing. Linux: .deb, .rpm and tarball for x86_64 and aarch64 (docs/linux.md)."
           if (( ${#pkgs[@]} == 0 )); then
             flags+=(--prerelease)
             notes="Ad hoc signed prerelease: install with brew install shebashio/tap/sbx (no .pkg until Developer ID signing). ${notes}"
@@ -188,4 +270,5 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
             --draft --verify-tag "${flags[@]}" --title "SHE BASH Sandbox ${GITHUB_REF_NAME}" \
             --notes "${notes}" \
-            dist/*.tar.gz "${pkgs[@]}" dist/sbx.rb dist/SHA256SUMS verify.out
+            dist/*.tar.gz "${pkgs[@]}" dist/sbx.rb dist/SHA256SUMS \
+            dist/*.deb dist/*.rpm dist/SHA256SUMS-linux-* verify.out

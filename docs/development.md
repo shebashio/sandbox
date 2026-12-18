@@ -54,7 +54,37 @@ make guest-install  # copy them into ~/Library/Application Support/sbx/guest
 make build          # build sbx and sbxd; sign sbxd with the virtualization entitlement
 ```
 
-Run the daemon in one terminal:
+`make guest` builds for the build host's architecture unless given
+`ARCH=arm64|x86_64` (`guest/build.sh [arch]` is the same). The host's own
+architecture goes to `target/guest`, which `guest-install`, `make pkg` and
+the smoke scripts read; the other one to `target/guest-<arch>`. The kernel is
+`Image` on arm64 (Virtualization.framework) and `vmlinux` on x86_64 (an ELF
+with a PVH entry, for Cloud Hypervisor on Linux hosts). Neither needs
+emulation: on an arm64 Mac the x86_64 kernel is cross-compiled with
+clang/lld and the builder disk is assembled with `apk --root --arch`.
+`make guest-install ARCH=…` installs that architecture's files.
+
+```bash
+make guest ARCH=x86_64   # target/guest-x86_64/{vmlinux,kernel.config,builder.img,sbx-init}
+```
+
+To use your build day to day, install it at a stable path and run sbxd from
+there under launchd:
+
+```bash
+make install-daemon   # make install, then `sbx daemon install` from ~/.local/bin
+make install          # only copy sbx, sbxd and git-remote-sbx into ~/.local/bin
+make install PREFIX=/opt/sbx PROFILE=release
+```
+
+The LaunchAgent then runs `~/.local/bin/sbxd`, a copy, so building or
+switching branches in a checkout no longer changes the daemon you use; run
+`make install-daemon` again to update it. Each binary is copied to a new name
+and renamed into place, so a running sbxd is never overwritten, and a
+symlink from an older setup is replaced rather than followed. Restarting sbxd
+saves running sandboxes; the next start resumes them.
+
+Or run the daemon in one terminal:
 
 ```bash
 target/debug/sbxd --log-pretty
@@ -147,6 +177,45 @@ CI runs every target for 30 seconds on a pinned nightly.
 `ghcr.io` (it pulls `base` into a throwaway `SBX_HOME`). GitHub-hosted macOS
 runners cannot run nested VMs, so CI runs it only on a self-hosted runner
 labelled `sbx-vm` (set the repo variable `SBX_VM_RUNNER=true`).
+
+### On Linux
+
+`scripts/vm-smoke.sh` also runs on a Linux host with `/dev/kvm` and the
+`kvm` driver: it expects a resume only where `sbx doctor` says resume is
+available, and otherwise checks the cold boot. Point it at the helpers with
+`SBX_CH` and `SBX_VIRTIOFSD` (or install them in `<prefix>/libexec/sbx`).
+`SBX_SMOKE_REQUIRE_RESUME=1` makes it fail instead of falling back to the
+cold boot. CI's `vm-smoke-linux` job runs it that way on GitHub's x86_64
+`ubuntu-24.04` runner, which has `/dev/kvm`.
+
+From an Apple Silicon Mac (M3 or later, macOS 15 or later), the Linux hosts
+are Lima VMs with nested virtualization:
+
+```bash
+brew install lima
+make guest                                 # the guest the smoke test boots
+scripts/linux-testbed.sh up                # sbx-ubuntu-24.04, sbx-debian-12, sbx-fedora
+scripts/linux-testbed.sh test              # clippy, tests and the VM smoke in each
+scripts/linux-testbed.sh test fedora       # or just one
+scripts/linux-testbed.sh shell debian-12   # look around
+scripts/linux-testbed.sh down
+```
+
+Each VM sees the checkout read-only at the same path and builds into
+`~/target` inside the VM. `test` fetches the pinned helpers with
+`scripts/fetch-vmm.sh` unless `SBX_CH` and `SBX_VIRTIOFSD` are set in the VM
+(on Fedora, which has no static libcap-ng, it links that VM's virtiofsd
+dynamically). `up` provisions again a VM whose provisioning did not finish.
+
+Known limits of the testbed, not of sbx:
+
+- **Debian 12** needs its bookworm-backports kernel (Cloud Hypervisor needs
+  Linux 6.8): `sudo apt install -t bookworm-backports linux-image-cloud-arm64`
+  in the VM, then restart it. On the stock 6.1 `sbx doctor` says so.
+- **Fedora 45** (Linux 7.2): restoring a saved VM makes macOS stop the whole
+  Lima VM (no guest panic; the nested hypervisor ends it). Everything else
+  passes, including the cold-boot path. Ubuntu 24.04 (6.8) and Debian 12
+  (6.12) resume fine on the same Mac.
 
 ## Releasing
 

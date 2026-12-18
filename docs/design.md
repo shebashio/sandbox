@@ -15,7 +15,7 @@ One CLI, one API, three places to run:
 | Backend | Where | VMM | Phase |
 |---|---|---|---|
 | `vz` | macOS (Apple Silicon) | Apple Virtualization.framework | **v1** |
-| `kvm` | Linux host / bare metal / nested-virt VM | Firecracker or Cloud Hypervisor (both Rust) | v2 |
+| `kvm` | Linux host / bare metal / nested-virt VM | Cloud Hypervisor (Rust) | **built** (LAB-28, §4.3) |
 | `cloud` | SHE BASH hosted (EKS commercial, GovCloud) | Kata Containers + Firecracker, RuntimeClass | v2 |
 | `hyperv` | Windows | Hyper-V / WHP | later |
 
@@ -94,7 +94,7 @@ flowchart TD
 | `sbx-proto` | lib | Protobuf API (`prost` + `tonic`): one definition for the local socket, the hosted API and the guest channel. |
 | `sbx-driver` | lib | The `Driver` trait and shared VM types. |
 | `driver-vz` | lib, macOS | Virtualization.framework via `objc2-virtualization`. |
-| `driver-kvm` | lib, Linux | Firecracker / Cloud Hypervisor via their HTTP APIs (v2). |
+| `driver-kvm` | lib, Linux | Cloud Hypervisor as a child process (its REST API on a unix socket), virtiofsd per share, an in-process vhost-user-net backend (§4.3). |
 | `sbx-image` | lib | OCI pull, verify (cosign), convert to disk, CoW clone. |
 | `sbx-gateway` | lib + bin | Userspace network stack (`smoltcp`), DNS, policy, TLS credential swap (`rustls`), connection log. Library inside `sbxd`; standalone bin for hosted. |
 | `sbx-policy` | lib | Policy file parse/merge/evaluate. No I/O, fuzzed. |
@@ -142,10 +142,89 @@ unlocked, so a start while the screen is locked boots instead. The gateway
 starts fresh on resume: fake-IP DNS answers are reissued, open TCP
 connections through the gateway are reset.
 
+### 4.3 The Linux driver (`kvm`, as built: LAB-28)
+
+Cloud Hypervisor, not Firecracker: Firecracker has no virtio-fs, and the
+workspace is a virtio-fs share (§6). Each VM is its own processes, started
+by sbxd as the user (never root) in their own process group, with every
+socket in a private run directory (`$XDG_RUNTIME_DIR/sbx-<hash>/<id>`, short
+because unix socket paths are limited to 107 bytes):
+
+| `VmSpec` | Cloud Hypervisor |
+|---|---|
+| kernel | `--kernel` (arm64 `Image`, x86_64 `vmlinux`) |
+| disks | `--disk path=…,image_type=raw[,readonly=on]`, in order (`/dev/vda…`) |
+| console log | `--console socket=`; sbxd copies it to the log with `O_APPEND`, so truncating the log stays safe. `--serial off` |
+| vsock | hybrid vsock (`--vsock cid=3,socket=`): dial the socket, send `CONNECT <port>\n`, read `OK …\n`, hand back the stream |
+| shares | one `virtiofsd` per share, `--fs tag=,socket=`; `--memory shared=on` so vhost-user devices can map guest memory |
+| network | `--net vhost_user=true` on a **vhost-user-net backend inside sbxd** (`driver_kvm::net`, rust-vmm crates) that moves each frame between the virtqueues and the VM end of `frame_socketpair()`. No tap, bridge, `CAP_NET_ADMIN` or user namespace: the gateway contract is the same raw frame pipe as on macOS |
+| save / restore | pause, `vm.snapshot`, shut down / `--restore source_url=` (below) |
+
+**Confinement.** Cloud Hypervisor runs with its default seccomp filter and
+`--landlock`: it may open only its run directory, the kernel, its disks, its
+save directory and `/dev/urandom`. Cloud Hypervisor treats every filesystem
+access up to Landlock ABI 3 (`Truncate`, Linux 6.2) as a hard requirement, so
+on a kernel without it sbxd leaves `--landlock` off and the VMM runs under
+seccomp alone; `sbx doctor` says which. The host needs Linux 6.8 or later all
+the same: Cloud Hypervisor (v55) requires `KVM_CAP_USER_MEMORY2`, and sbxd
+asks KVM for it (doctor, and before each boot) rather than trusting the
+version, since distribution kernels backport. virtiofsd runs `--sandbox=namespace` where
+unprivileged user namespaces work; where they do not (Ubuntu 24.04 restricts
+them through AppArmor unless a profile allows it), sbxd re-executes itself as
+a Landlock launcher (`sbxd __sbx-landlock`) that limits virtiofsd to the
+share (read-only for `:ro` shares) and its socket, then runs it with
+`--sandbox=none`. Namespaces and Landlock cannot be combined (pivot_root and
+mount are refused under Landlock). virtiofsd always runs with
+`--inode-file-handles=never`: handles need `CAP_DAC_READ_SEARCH`, and looking
+them up opens the filesystem's mount point, outside the Landlock rules.
+
+**Lifecycle.** A boot waits until `vm.info` says `Running`, failing at once if
+Cloud Hypervisor or a virtiofsd exits. `stop` asks the guest to power off (an
+ACPI power button with `StopMode::Request`), then `vmm.shutdown`, and kills
+after 10 s. When the guest powers itself off, the next `status` reaps
+virtiofsd and removes the run directory. A new sbxd kills helpers an old one
+left (found by their command lines naming its run directory) and clears it.
+The REST client reads each answer to its `Content-Length`: Cloud Hypervisor
+keeps the connection open whatever `Connection: close` says.
+
+**Fast resume.** `Caps.save_state` is on only when the virtiofsd found can
+hand its state over (`--migration-mode`; the packaged 1.15 can, distro 1.10
+cannot): without that a restored guest's open files and cached lookups in the
+workspace are dead (`EBADF`). `save` pauses the VM, has it write a snapshot
+into `<SBX_HOME>/vmm-saves/<id>/snapshot` (the one place Landlock lets it
+write, fixed when it started), shuts it down and renames the directory to
+`sandboxes/<id>/vm.state`; so a saved VM is a file (vz) or a directory (kvm),
+and sbxd and checkpoints handle both. `restore` renames it back into the save
+directory (the restored VMM takes its Landlock rules from the snapshot, and
+they do not cover the sandbox's directory) and starts Cloud Hypervisor with
+`--restore`. virtiofsd runs `--migration-mode=find-paths
+--migration-on-error=guest-error`: open files are found again by path, and a
+file deleted on the host meanwhile fails for the guest alone. On restore
+Cloud Hypervisor sets each queue's base to the guest's *available* index; the
+network backend completes every buffer as soon as it takes one, so it puts
+each queue back on the guest's used index (`net::resync`), or the receive
+queue would see no buffers ever. A saved VM that the current driver cannot
+restore is deleted before the boot, which changes the disks under it. Measured
+on nested KVM (arm64): save 0.2–0.4 s, resume about 120 ms, 2 GiB guest
+written sparse (about 80 MB).
+
+**Doctor.** `sbx doctor` checks `/dev/kvm` (with the `usermod -aG kvm` fix),
+both helpers and their versions, whether resume is available, Landlock and
+the architecture.
+
 ## 5. Guest image and templates
 
 - **Kernel**: upstream LTS, minimal virtio-only config (arm64 first, x86_64 for
   Linux hosts). We publish the config and a source offer (GPL-2.0).
+  *As built (LAB-27):* `guest/kernel/sbx.config` holds the common options and
+  `sbx-arm64.config` / `sbx-x86_64.config` the per-arch ones, applied
+  together on `allnoconfig`. arm64 is gcc-built `Image` for
+  Virtualization.framework; x86_64 is the uncompressed ELF `vmlinux` that
+  Cloud Hypervisor boots through its PVH entry note (PVH, KVM guest, ACPI,
+  PCI MMCONFIG, 8250 serial for early debugging), cross-compiled with
+  clang/lld so an arm64 Mac builds it natively. The builder disk is the
+  guest-arch wolfi-base with e2fsprogs installed by `apk --root --arch` from
+  the build host, so neither arch needs emulation.
 - **`sbx-init`** is injected into every root disk at `/.sbx/sbx-init` and booted
   with `init=/.sbx/sbx-init`: a directory of its own, so no image layout
   (merged `/usr`, a symlinked `/sbin`) can redirect it. No systemd in the guest.
@@ -285,20 +364,36 @@ Modelled on Docker Sandboxes' network policy (sbx 0.56). Plan and slices:
   and DNS server, and opens every upstream connection itself, so every flow
   passes the policy check.
 
-**Policy (as built, slice 1).** `sbx-policy` is pure Rust (no I/O); sbxd keeps
-one policy in `$SBX_HOME/policy.json` (0600, written atomically before a change
-takes effect) and serves it over the `Policies` API.
+**Policy (as built, slice 1; named policies, LAB-17).** `sbx-policy` is pure
+Rust (no I/O); sbxd keeps everything in `$SBX_HOME/policy.json` (0600,
+`version` 1, written atomically before a change takes effect) and serves it
+over the `Policies` API.
 
-- **Presets**: `allow-all` (`**`), `balanced` (the list in
+- **Named policies**: built-ins `allow-all` (`**`), `balanced` (the list in
   `crates/sbx-policy/src/presets.rs`: AI APIs, code hosts, language and OS
-  package repositories, container registries, certificate status), `deny-all`.
-  No preset means **no network**; `sbx run` asks for one on a terminal and
-  refuses otherwise.
-- **Rules**: `sbx policy allow|deny network [--sandbox S] RES[,RES]`.
-  Resources: `host`, `*.one-level`, `**.any-depth` (wildcards never cover the
-  apex), `host:port`, IPv4/IPv6 CIDR (`[v6]:port`), `**`. Case-insensitive; a
-  bare `*` is refused. Global unless `--sandbox`; a sandbox's rules are
-  removed with it.
+  package repositories, container registries, certificate status) and
+  `deny-all` are generated from the code, never stored, read-only, with rule
+  ids `balanced:N`. Custom policies (`create NAME --from P`) are snapshots:
+  every rule of P at that moment, stored under `custom` with their own `rN`
+  rules; `from` is kept only for display.
+- **Assignment**: `default` names the policy new sandboxes get and that
+  sandboxes never given one use; `assigned` maps a sandbox id to its policy
+  (set at create with `--policy`, swapped with `use`, dropped when the
+  sandbox is removed). No policy for a sandbox means **no network**;
+  `sbx run` without `--policy` asks for a default on a terminal and refuses
+  otherwise. A custom policy cannot be deleted while it is the default or
+  assigned.
+- **Rules**: `sbx policy allow|deny network [--policy P | --sandbox S]
+  RES[,RES]`. Resources: `host`, `*.one-level`, `**.any-depth` (wildcards
+  never cover the apex), `host:port`, IPv4/IPv6 CIDR (`[v6]:port`), `**`.
+  Case-insensitive; a bare `*` is refused. With neither flag the rule goes
+  into the default policy, refused when that is a built-in. A sandbox's own
+  rules sit on top of its policy and are removed with it.
+- **Migration**: a version-0 file (`preset` plus global and sandbox rules) is
+  converted on load and written back. An untouched preset becomes the
+  built-in default; otherwise the global rules become custom policy `custom`
+  (from the preset), the default. Sandbox rules are unchanged, so every
+  verdict is the same before and after.
 - **Evaluation**: deny beats allow from any scope; otherwise the first allow
   that matches; otherwise "no matching allow rule (default deny)". The same
   resource cannot be allowed and denied in one scope.
@@ -424,9 +519,11 @@ file in the project (rules are managed through the CLI, as in Docker).
 events already name every security-relevant action (`event = "<kind>"`), so
 the audit log is a tracing layer with its own filter: INFO and above events
 whose kind is in `sbx_audit::AUDITED` (daemon start/stop and its risky
-flags, sandbox create/start/stop/remove/exec/agent, resume skips, secret
-set/remove, policy changes, template verification, published ports, and the
-gateway's connection, lookup, inbound, interception and secret events) are
+flags, sandbox create/start/stop/remove/exec/agent/upgrade, resume skips,
+secret set/remove, policy changes, template verification, published ports,
+the gateway's connection, lookup, inbound, interception and secret events,
+and the command monitor's `guest.exec`, `guest.exit` and
+`guest.activity_lost`) are
 appended to `$SBX_HOME/audit/audit.jsonl` (`0600`, directory `0700`)
 whatever `--log` says. Each line is a JSON object with members in a fixed
 order (`seq`, `ts`, `kind`, `level`, `target`, `fields`, `prev`, `hash`);
@@ -444,8 +541,52 @@ is not detectable locally: with `--otlp-endpoint URL` (or the standard
 `OTEL_EXPORTER_OTLP_*` variables) each record is also exported as an OTLP
 log record over HTTP/protobuf, with `audit.seq`, `audit.hash` and
 `audit.prev` attributes, so a collector holds a copy and can check the chain
-itself. Values of secrets are never in events; exec records the program, not
-its arguments.
+itself. Values of secrets are never in events; `sandbox.exec` records the
+program, not its arguments (the command monitor's `guest.exec` records the
+arguments, redacted in the guest).
+
+**Command monitor (LAB-19, as built)**: what runs inside the guest, not only
+what `sbx exec` starts. sbx-init (PID 1) is the collector, so there is no new
+daemon or eBPF toolchain in the guest:
+
+- *Exec*: Linux audit over `NETLINK_AUDIT`. The kernel cmdline carries
+  `audit=1 audit_backlog_limit=8192`; at boot sbx-init registers as the audit
+  daemon, sets failure to printk (an overloaded queue never panics the guest),
+  adds one rule (`always,exit arch=<guest> -S execve,execveat`) and locks the
+  configuration (`enabled=2`) until reboot, so root in the guest cannot
+  remove the rule or turn audit off, and as PID 1 its registration cannot be
+  taken. The kernel captures argv, cwd, exe, uid and pids synchronously at
+  exec; sbx-init assembles SYSCALL/EXECVE/CWD/PATH/PROCTITLE records by
+  serial (EXECVE arguments may be hex-encoded or split) into one event.
+- *Fork and exit*: the proc connector (`NETLINK_CONNECTOR`, `CN_IDX_PROC`).
+  `process::spawn` labels each root it starts with a session (`agent`,
+  `exec`, `shell`, set by sbxd in `ExecStart.session` because only it knows
+  which is which); children inherit through fork events; anything else is
+  `system`. Exit events give the code or signal and the duration. Its exec
+  events are sent synchronously, while audit records go through the
+  kernel's queue: they tell the monitor when an exit must wait for an exec
+  still in that queue (the last command of `sh -c` runs in the shell's
+  process and can exit before its exec is delivered), and their timestamps
+  date each exec more finely than audit's coarse clock. Audit records are
+  read whole from each datagram: the kernel's `nlmsg_len` for them leaves out
+  the netlink header.
+- *Redaction* happens in the guest, so a secret never crosses vsock: values
+  of flags and `key=value` pairs named like password/token/secret/api-key,
+  `Bearer …`, and known token prefixes. The environment is never read. argv
+  is capped at 4 KiB with a count of what was cut.
+- *Transport*: a ring of 8192 events per boot (`seq`, `boot_id`), served by
+  `Guest.Activity(after_seq)` (server-streaming: replay, then follow), with
+  losses (kernel `lost` and ring overflow) reported as events of their own.
+- *Host*: sbxd runs one collector per running sandbox (started with the
+  gateway, stopped with it), resumes from its last seq and restarts at 0 on a
+  new `boot_id`, so stop/resume neither repeats nor skips. Each event becomes
+  an audited tracing event and a row in an in-memory `ActivityLog` (4096
+  rows, broadcast to followers), served by `Sandboxes.Activity` to `sbx
+  activity` and the dashboard's Activity tab. A guest that answers
+  `Unimplemented` predates the monitor: `Sandbox.monitor` says
+  `unsupported`, and `sbx upgrade` (a stopped sandbox only) clones the
+  template disk for the same image digest, built with the current sbx-init,
+  over `root.img` and discards the saved VM state; the state disk is kept.
 
 ## 8. Credentials
 
@@ -460,7 +601,14 @@ Secrets **never enter the VM**. As built (M5):
 2. The service table (`crates/sbxd/src/secrets.rs`) fixes, per service, its
    hosts, env vars and auth headers, as Docker Sandboxes does for its built-in
    providers (anthropic, github, google, groq, mistral, openai, openrouter,
-   xai, …). Custom services are not supported yet.
+   xai, …). Custom secrets (`sbx secret set-custom`,
+   `crates/sbxd/src/custom_secrets.rs`) let the user name them instead: host
+   patterns parsed by `sbx_policy` (never `**`, a top-level domain or an
+   address), one env var (not a service's or a CA variable), and headers
+   (default: Docker's `secret.custom.defaultHeaders`; `Host` and other
+   framing headers refused, also by the gateway itself). The value is stored
+   like a service's under `custom:<ENV>`; the record, with a random
+   `sbx-cs-…` placeholder, is in `$SBX_HOME/custom-secrets.json`.
 3. Each sandbox gets its own CA (`rcgen`, ECDSA P-256, `CN=sbx sandbox <id> CA`,
    path length 0). sbx-init installs the certificate at `/etc/sbx/ca.pem` and
    appends it to the system bundle; exec sets `SSL_CERT_FILE`,
@@ -468,7 +616,8 @@ Secrets **never enter the VM**. As built (M5):
    `GIT_SSL_CAINFO`, and the service's env vars to a **placeholder** (shaped
    like a real key where tools check the prefix, e.g. `sk-ant-…`, `gho_…`).
 4. The gateway intercepts a connection only when it is to a host name on port
-   443 and that name belongs to a service with a stored secret; this is
+   443 and that name belongs to a service or matches a custom secret with a
+   stored value; this is
    decided per connection, so `set`/`rm` act on running sandboxes. It
    terminates TLS (`rustls`, ALPN `http/1.1`) with a leaf issued for that name,
    and proxies HTTP/1.1 (`hyper`, upgrades passed through) over a fresh TLS
@@ -518,9 +667,9 @@ sbx exec [-u U] [-w D] <sbx> -- <cmd>  run a command (as agent; -u root)
 sbx shell [-u U] [-w D] <sbx>   interactive shell
 sbx stop|start|rm <sbx>         lifecycle (stop saves state for fast resume)
 sbx logs <sbx> [-f]             agent + system logs
-sbx policy init|reset|allow|deny|rm|ls|check|log  egress policy
+sbx policy init|reset|create|delete|use|show|allow|deny|rm|ls|check|log  egress policies
 sbx port publish|unpublish|ls <sbx> [spec...]   host ports into a sandbox (-p on run)
-sbx secret set|ls|rm <name>     credentials (values never printed)
+sbx secret set|set-custom|ls|rm credentials (values never printed)
 sbx sync pull|push <sbx>        copy/git workspace modes
 sbx template ls|pull|build      templates
 sbx context ls|use|login        local daemon vs hosted endpoints
@@ -550,6 +699,7 @@ Sandbox identity = hash(workspace path, template) by default, so
 |---|---|
 | Agent escapes to host | Hardware VM boundary; only vsock ports we serve; NIC wired only to our gateway; `sbxd` unprivileged; minimal guest kernel; Rust everywhere on the host side. |
 | Agent exfiltrates code/secrets | Deny-by-default egress, NXDOMAIN for unknown names, raw IPs denied, connection log. |
+| Agent acts unseen | Command monitor: every exec in the guest recorded by kernel audit, locked against root in the guest, redacted in the guest, hash-chained on the host. |
 | Agent steals API keys | Keys only in host keychain; placeholder swap at gateway for named hosts. |
 | Agent attacks LAN / cloud metadata | Hard-coded non-overridable denies. |
 | Agent wrecks the project | `copy` mode + `sync pull` review; snapshots. |
@@ -574,13 +724,22 @@ SC-7, SC-13, SC-39, SI-7, CM-7.
 | `security-framework` | macOS Keychain | MIT / Apache-2.0 |
 | `clap`, `serde`, `tracing`, `opentelemetry` | CLI, config, logs | MIT / Apache-2.0 |
 | Moby (dockerd) | private engine in guest | Apache-2.0 |
-| Firecracker / Cloud Hypervisor | Linux VMM (v2) | Apache-2.0 (CH: Apache-2.0 / BSD-3) |
+| Cloud Hypervisor (static release binary) | Linux VMM, a separate process per sandbox; bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
+| virtiofsd (built from source) | Linux workspace sharing, a separate process per share; bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
+| `vhost`, `vhost-user-backend`, `virtio-queue`, `vm-memory`, `vmm-sys-util` | vhost-user-net backend in sbxd | Apache-2.0 / BSD-3-Clause |
+| `virtio-bindings` | virtio constants for it | Apache-2.0 / BSD-3-Clause (generated from Linux UAPI headers, which carry the syscall-note exception; Sonatype labels it BSD-3-Clause-GPL-2.0) |
+| `landlock` | confining virtiofsd | MIT / Apache-2.0 |
 | Kata Containers | hosted RuntimeClass (v2) | Apache-2.0 |
 | apko / melange / Wolfi | guest + template images | Apache-2.0 (packages vary) |
 | Linux kernel, e2fsprogs | guest only | GPL-2.0 — shipped as guest binaries with source offer |
 
 Every crate is checked with Sonatype before it is added; `cargo-deny` enforces
 the licence allowlist (no GPL/AGPL/SSPL in host binaries).
+
+The bundled Linux helpers are pinned with their sha256s (and virtiofsd's tag
+commit) in `packaging/linux/versions.env`; `scripts/fetch-vmm.sh` fails
+closed on any mismatch. Their licence texts ship in
+`share/doc/sbx/third-party/`. See [linux.md](linux.md).
 
 ## 14. Packaging and release (macOS v1)
 
@@ -601,6 +760,13 @@ the licence allowlist (no GPL/AGPL/SSPL in host binaries).
   `actions/attest` over every file, `gh attestation verify` pinned to the
   workflow, then a draft release. SLSA Build Level 2 (no isolated reusable
   build workflow).
+- **Linux (LAB-25)**: `sbx daemon install|uninstall|status` writes a systemd
+  user unit (`~/.config/systemd/user/sbxd.service`, `Restart=on-failure`,
+  `KillMode=mixed`, `TimeoutStopSec=300` so sbxd can stop its VMs) and
+  drives it with `systemctl --user`. Disk images are copied with
+  `sbxd::disk::copy`: a clone on APFS, a reflink on btrfs/XFS, and elsewhere
+  a copy of the data extents only (`SEEK_DATA`/`SEEK_HOLE`), so a sparse
+  20 GiB state disk stays sparse on ext4.
 - **CI caveat**: GitHub-hosted macOS runners cannot run nested VMs, so VM
   integration tests run on a self-hosted Apple Silicon runner; unit tests,
   `clippy`, `cargo-deny` and fuzz smoke runs everywhere.

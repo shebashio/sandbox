@@ -15,7 +15,9 @@ use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::Subscriber
 
 #[cfg(target_os = "macos")]
 const DEFAULT_DRIVER: &str = "vz";
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+const DEFAULT_DRIVER: &str = "kvm";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const DEFAULT_DRIVER: &str = "fake";
 
 #[derive(Debug, Parser)]
@@ -28,7 +30,8 @@ struct Args {
     /// (`builder.img`) and guest init (`sbx-init`).
     #[arg(long, env = "SBX_GUEST_DIR")]
     guest_dir: Option<PathBuf>,
-    /// VM backend: `vz` (macOS) or `fake` (no hypervisor, development only).
+    /// VM backend: `vz` (macOS), `kvm` (Linux) or `fake` (no hypervisor,
+    /// development only).
     #[arg(long, default_value = DEFAULT_DRIVER)]
     driver: String,
     /// Log filter, e.g. `info` or `sbxd=debug`.
@@ -57,6 +60,10 @@ struct Args {
     /// `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is set.
     #[arg(long, env = "SBX_OTLP_ENDPOINT", value_name = "URL")]
     otlp_endpoint: Option<String>,
+    /// Save and stop running sandboxes after this long idle (`30m`, `2h`),
+    /// unless a sandbox has its own setting (`sbx idle`). Default: off.
+    #[arg(long, env = "SBX_IDLE_STOP", value_name = "PERIOD", value_parser = sbxd::idle::parse_period)]
+    idle_stop: Option<std::time::Duration>,
 }
 
 /// Opens the audit log, with an OTLP exporter when one is configured.
@@ -79,11 +86,17 @@ async fn open_audit(paths: &paths::Paths, endpoint: Option<String>) -> Result<Ar
     Ok(Arc::new(log.with_sink(Box::new(sink))))
 }
 
-fn make_driver(name: &str) -> Result<Arc<dyn Driver>> {
+fn make_driver(name: &str, paths: &paths::Paths) -> Result<Arc<dyn Driver>> {
+    let _ = paths;
     match name {
         "fake" => Ok(Arc::new(sbx_driver::fake::FakeDriver::new())),
         #[cfg(target_os = "macos")]
         "vz" => Ok(Arc::new(driver_vz::VzDriver::new()?)),
+        #[cfg(target_os = "linux")]
+        "kvm" => {
+            let cfg = driver_kvm::Config::discover(paths.run_dir(), paths.vmm_saves())?;
+            Ok(Arc::new(driver_kvm::KvmDriver::new(cfg)?))
+        }
         other => bail!("unknown driver {other:?} on this platform"),
     }
 }
@@ -102,8 +115,22 @@ async fn shutdown_signal() {
     }
 }
 
+fn main() -> Result<()> {
+    // sbxd re-runs itself to start a helper under Landlock (driver-kvm).
+    #[cfg(target_os = "linux")]
+    {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if argv.get(1).is_some_and(|a| a == driver_kvm::confine::ENTRY) {
+            let err = driver_kvm::confine::run(&argv[2..]);
+            eprintln!("sbxd: cannot start a confined helper: {err}");
+            std::process::exit(126);
+        }
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let args = Args::parse();
     let filter = tracing_subscriber::EnvFilter::try_new(&args.log)?;
     let home = match args.home {
@@ -127,7 +154,7 @@ async fn main() -> Result<()> {
         .with(sbx_audit::layer(audit.clone()))
         .init();
 
-    let driver = make_driver(&args.driver)?;
+    let driver = make_driver(&args.driver, &paths)?;
     let policy = sbx_image::Policy::load(&paths.trust_file)?;
     if args.allow_unverified_templates {
         tracing::warn!(
@@ -148,13 +175,20 @@ async fn main() -> Result<()> {
         .with_aliases(args.templates.into_iter().collect())
         .with_insecure_registries(args.insecure_registries),
     );
-    let daemon = Arc::new(Daemon::new(paths.clone(), driver, templates)?);
+    let daemon = Arc::new(
+        Daemon::new(paths.clone(), driver, templates)?.with_idle_stop_default(args.idle_stop),
+    );
     daemon.restore().await?;
+    let idle = sbxd::idle::spawn(daemon.clone());
+    if let Some(period) = args.idle_stop {
+        info!(event = "daemon.idle_stop", period = %sbxd::idle::format_period(period), "sandboxes that follow the default stop when idle");
+    }
 
     info!(event = "daemon.start", socket = %paths.socket.display(), driver = %args.driver, version = env!("CARGO_PKG_VERSION"));
 
     let result = sbxd::serve(daemon.clone(), listener, shutdown_signal()).await;
     info!(event = "daemon.stopping");
+    idle.shutdown().await;
     daemon.stop_all().await;
     let _ = std::fs::remove_file(&paths.socket);
     let _ = tokio::task::spawn_blocking(move || audit.shutdown()).await;

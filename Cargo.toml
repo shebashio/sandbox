@@ -6,7 +6,9 @@ members = [
   "crates/sbx-proto",
   "crates/sbx-driver",
   "crates/driver-vz",
+  "crates/driver-kvm",
   "crates/sbx-init",
+  "crates/sbx-monitor",
   "crates/sbx-image",
   "crates/sbx-policy",
   "crates/sbx-gateway",
@@ -30,7 +32,7 @@ oci-client = { version = "0.18.0", default-features = false, features = ["rustls
 async-trait = "0.1.92"
 block2 = "0.6.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-crossterm = "0.29.0"
+crossterm = { version = "0.29.0", features = ["event-stream"] }
 dispatch2 = "0.3.1"
 futures = "0.3.34"
 hex = "0.4.3"
@@ -49,11 +51,13 @@ rustls-platform-verifier = "0.7.1"
 security-framework = "3.7.0"
 tokio-rustls = "0.26.6"
 libc = "0.2.191"
-nix = { version = "0.32.0", features = ["fs", "ioctl", "mount", "process", "reboot", "signal", "socket", "term", "hostname", "time", "user"] }
+nix = { version = "0.32.0", features = ["fs", "ioctl", "mount", "process", "reboot", "signal", "socket", "term", "hostname", "time", "user", "zerocopy"] }
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-virtualization = "0.3.2"
 prost = "0.14.6"
+# Vetted with Sonatype on 2026-12-16: MIT, policy-compliant. Uses crossterm 0.29.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 protox = "0.10.0"
 tar = { version = "0.4.47", default-features = false }
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-tcp-pause-synack", "socket-udp"] }
@@ -83,9 +87,28 @@ sbx-proto = { path = "crates/sbx-proto" }
 sbx-driver = { path = "crates/sbx-driver" }
 sbx-image = { path = "crates/sbx-image" }
 sbx-policy = { path = "crates/sbx-policy" }
+sbx-monitor = { path = "crates/sbx-monitor" }
 sbx-gateway = { path = "crates/sbx-gateway" }
 sbx-audit = { path = "crates/sbx-audit" }
 driver-vz = { path = "crates/driver-vz" }
+driver-kvm = { path = "crates/driver-kvm" }
+
+# Linux hosts (driver-kvm). Vetted with Sonatype on 2026-12-18: rust-vmm
+# crates (Apache-2.0 / BSD-3-Clause) and landlock (MIT / Apache-2.0).
+# virtio-bindings 0.2.7 is the version vhost-user-backend 0.24 requires;
+# Sonatype lists "BSD-3-Clause-GPL-2.0" for it because the bindings are
+# generated from Linux UAPI headers (GPL-2.0 WITH Linux-syscall-note, which
+# allows this use); the crate itself is Apache-2.0 OR BSD-3-Clause.
+# kvm-ioctls (Apache-2.0 OR MIT, with kvm-bindings, Apache-2.0) only asks
+# KVM whether it has what Cloud Hypervisor needs; vetted 2026-12-18.
+kvm-ioctls = "0.24.0"
+landlock = "0.4.7"
+vhost = { version = "0.18.1", features = ["vhost-user-backend"] }
+vhost-user-backend = "0.24.1"
+virtio-bindings = "0.2.7"
+virtio-queue = "0.18.0"
+vm-memory = { version = "0.17.1", features = ["backend-mmap", "backend-atomic"] }
+vmm-sys-util = "0.15.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

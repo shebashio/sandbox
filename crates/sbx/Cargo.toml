@@ -12,8 +12,10 @@ anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 crossterm.workspace = true
+futures.workspace = true
 hyper-util.workspace = true
 nix.workspace = true
+ratatui.workspace = true
 sbx-audit.workspace = true
 sbx-policy.workspace = true
 sbx-proto.workspace = true
@@ -35,3 +37,70 @@ tokio-stream.workspace = true
 
 [lints]
 workspace = true
+
+# Linux packages, built by scripts/package-linux.sh (`make linux-packages`),
+# which stages the install tree in <target dir>/release/linux-pkg/root and
+# runs `cargo deb --no-build` and `cargo generate-rpm` on it (both tools read
+# `target/release/` as the real target directory). The package is shebash-sbx: Docker's sandbox CLI
+# is also `sbx` (docs/design.md §16), and a distro package of that name would
+# clash. The commands are still sbx, sbxd and git-remote-sbx.
+# Only glibc is required: the binaries are built on Ubuntu 22.04 and checked
+# for glibc <= 2.34 (RHEL 9); cloud-hypervisor is static, and virtiofsd links
+# libseccomp and libcap-ng statically.
+[package.metadata.deb]
+name = "shebash-sbx"
+maintainer = "SHE BASH <https://github.com/shebashio/sandbox/issues>"
+copyright = "SHE BASH"
+extended-description = """\
+Runs coding agents in KVM microVM sandboxes with egress policy, credential \
+injection and an audit log. Includes the sbx CLI, the sbxd per-user daemon \
+(systemd user unit), git-remote-sbx, the guest kernel and disk, and bundled \
+cloud-hypervisor and virtiofsd."""
+section = "utils"
+priority = "optional"
+depends = "libc6 (>= 2.34)"
+recommends = ""
+maintainer-scripts = "../../packaging/linux/scripts/"
+assets = [
+  ["target/release/linux-pkg/root/usr/bin/sbx", "usr/bin/", "755"],
+  ["target/release/linux-pkg/root/usr/bin/sbxd", "usr/bin/", "755"],
+  ["target/release/linux-pkg/root/usr/bin/git-remote-sbx", "usr/bin/", "755"],
+  ["target/release/linux-pkg/root/usr/libexec/sbx/cloud-hypervisor", "usr/libexec/sbx/", "755"],
+  ["target/release/linux-pkg/root/usr/libexec/sbx/virtiofsd", "usr/libexec/sbx/", "755"],
+  # The kernel (Image or vmlinux by arch), kernel.config and builder.img:
+  # everything in the guest directory except sbx-init.
+  ["target/release/linux-pkg/root/usr/share/sbx/guest/[!s]*", "usr/share/sbx/guest/", "644"],
+  ["target/release/linux-pkg/root/usr/share/sbx/guest/sbx-init", "usr/share/sbx/guest/", "755"],
+  # Installed into /etc/apparmor.d by postinst where AppArmor 4 can parse it.
+  ["target/release/linux-pkg/root/usr/share/sbx/apparmor/shebash-sbx-virtiofsd", "usr/share/sbx/apparmor/", "644"],
+  ["target/release/linux-pkg/root/usr/lib/systemd/user/sbxd.service", "usr/lib/systemd/user/", "644"],
+  ["target/release/linux-pkg/root/usr/share/doc/sbx/third-party/cloud-hypervisor/*", "usr/share/doc/sbx/third-party/cloud-hypervisor/", "644"],
+  ["target/release/linux-pkg/root/usr/share/doc/sbx/third-party/virtiofsd/*", "usr/share/doc/sbx/third-party/virtiofsd/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "shebash-sbx"
+summary = "SHE BASH Sandbox: coding agents in KVM microVM sandboxes"
+url = "https://github.com/shebashio/sandbox"
+vendor = "SHE BASH"
+license = "LicenseRef-SHEBASH-Proprietary"
+# Dependencies are declared, not scanned: glibc only (see above).
+auto-req = "disabled"
+post_install_script = "../../packaging/linux/scripts/postinst"
+pre_uninstall_script = "../../packaging/linux/scripts/prerm"
+post_uninstall_script = "../../packaging/linux/scripts/postrm"
+assets = [
+  { source = "target/release/linux-pkg/root/usr/bin/sbx", dest = "/usr/bin/sbx", mode = "755" },
+  { source = "target/release/linux-pkg/root/usr/bin/sbxd", dest = "/usr/bin/sbxd", mode = "755" },
+  { source = "target/release/linux-pkg/root/usr/bin/git-remote-sbx", dest = "/usr/bin/git-remote-sbx", mode = "755" },
+  { source = "target/release/linux-pkg/root/usr/libexec/sbx/cloud-hypervisor", dest = "/usr/libexec/sbx/cloud-hypervisor", mode = "755" },
+  { source = "target/release/linux-pkg/root/usr/libexec/sbx/virtiofsd", dest = "/usr/libexec/sbx/virtiofsd", mode = "755" },
+  { source = "target/release/linux-pkg/root/usr/share/sbx/guest/[!s]*", dest = "/usr/share/sbx/guest/", mode = "644" },
+  { source = "target/release/linux-pkg/root/usr/share/sbx/guest/sbx-init", dest = "/usr/share/sbx/guest/sbx-init", mode = "755" },
+  { source = "target/release/linux-pkg/root/usr/lib/systemd/user/sbxd.service", dest = "/usr/lib/systemd/user/sbxd.service", mode = "644" },
+  { source = "target/release/linux-pkg/root/usr/share/doc/sbx/third-party/cloud-hypervisor/*", dest = "/usr/share/doc/sbx/third-party/cloud-hypervisor/", mode = "644", doc = true },
+  { source = "target/release/linux-pkg/root/usr/share/doc/sbx/third-party/virtiofsd/*", dest = "/usr/share/doc/sbx/third-party/virtiofsd/", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+glibc = ">= 2.34"

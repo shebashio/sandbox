@@ -1,0 +1,17 @@
+#!/bin/sh
+# Runs after the shebash-sbx package is removed. The .rpm (%postun `0`,
+# erase) lists files only, so its directories are removed here once empty;
+# dpkg removes the .deb's own directories, so this does nothing for it.
+set -e
+
+case "${1:-}" in
+  0) ;;
+  *) exit 0 ;;
+esac
+
+for d in /usr/libexec/sbx /usr/share/sbx/guest /usr/share/sbx \
+  /usr/share/doc/sbx/third-party/cloud-hypervisor /usr/share/doc/sbx/third-party/virtiofsd \
+  /usr/share/doc/sbx/third-party /usr/share/doc/sbx; do
+  rmdir "${d}" 2>/dev/null || true
+done
+exit 0

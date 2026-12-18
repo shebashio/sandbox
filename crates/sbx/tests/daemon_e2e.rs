@@ -10,7 +10,8 @@ use sbx_driver::fake::FakeDriver;
 
 use sbx_proto::v1::{
     CreateRequest, ExecInput, ExecStart, GetRequest, InfoRequest, ListRequest, Mount,
-    RemoveRequest, StartRequest, State, StopRequest, exec_input::Input, exec_output::Output,
+    RemoveRequest, SandboxStatsRequest, StartRequest, State, StopRequest, exec_input::Input,
+    exec_output::Output,
 };
 use tokio::sync::oneshot;
 use tonic::Code;
@@ -61,6 +62,7 @@ fn daemon_with(paths: &sbxd::paths::Paths, driver: Arc<FakeDriver>) -> sbxd::dae
 
 struct Harness {
     client: sbx::Client,
+    daemon: Arc<sbxd::daemon::Daemon>,
     driver: Arc<FakeDriver>,
     paths: sbxd::paths::Paths,
     workspace: tempfile::TempDir,
@@ -73,26 +75,33 @@ async fn harness() -> Harness {
     harness_with(FakeDriver::new()).await
 }
 
-async fn harness_with(driver: FakeDriver) -> Harness {
-    let home = tempfile::tempdir().unwrap();
-    let paths = sbxd::paths::Paths::new(home.path().join("h"), Some(home.path().join("guest")));
+/// A daemon home in `dir`, with stand-in guest assets.
+fn paths_in(dir: &std::path::Path) -> sbxd::paths::Paths {
+    let paths = sbxd::paths::Paths::new(dir.join("h"), Some(dir.join("guest")));
     paths.ensure().unwrap();
     std::fs::create_dir_all(&paths.guest).unwrap();
     for asset in [paths.kernel(), paths.builder_disk(), paths.guest_init()] {
         std::fs::write(asset, b"asset").unwrap();
     }
+    paths
+}
+
+async fn harness_with(driver: FakeDriver) -> Harness {
+    let home = tempfile::tempdir().unwrap();
+    let paths = paths_in(home.path());
 
     let driver = Arc::new(driver);
     let daemon = Arc::new(daemon_with(&paths, driver.clone()));
     daemon.restore().await.unwrap();
     let listener = sbxd::bind_socket(&paths.socket).await.unwrap();
     let (tx, rx) = oneshot::channel::<()>();
-    let server = tokio::spawn(sbxd::serve(daemon, listener, async {
+    let server = tokio::spawn(sbxd::serve(daemon.clone(), listener, async {
         let _ = rx.await;
     }));
     let client = sbx::connect(&paths.socket).await.unwrap();
     Harness {
         client,
+        daemon,
         driver,
         paths,
         workspace: tempfile::tempdir().unwrap(),
@@ -223,6 +232,105 @@ async fn lifecycle_and_exec() {
 }
 
 /// Runs `start` to completion; returns its stdout and exit code.
+#[tokio::test]
+async fn stats_come_only_from_running_guests() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+
+    let stopped = c.stats(SandboxStatsRequest {}).await.unwrap().into_inner();
+    assert!(stopped.sandboxes.is_empty(), "{stopped:?}");
+
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    let running = c.stats(SandboxStatsRequest {}).await.unwrap().into_inner();
+    assert_eq!(running.sandboxes.len(), 1);
+    assert_eq!(running.sandboxes[0].sandbox_id, s.id);
+    let g = running.sandboxes[0].stats.unwrap();
+    assert_eq!(g.mem_total_bytes, 1 << 30);
+    assert_eq!(g.cpu_total_ticks, 1000);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn inspect_shows_how_a_sandbox_was_made_and_what_applies_to_it() {
+    use sbx_proto::v1::{
+        AddRulesRequest, Decision, GetRequest, InitPolicyRequest, SetSecretRequest,
+    };
+    let mut h = harness().await;
+    let req = h.create_req();
+    let s = h.client.sandboxes.create(req).await.unwrap().into_inner();
+    let got = h
+        .client
+        .sandboxes
+        .get(GetRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        got.image, "sha256:test",
+        "the record's image reaches the client"
+    );
+
+    h.client
+        .policies
+        .init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+    h.client
+        .policies
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["internal.example".into()],
+            sandbox: s.id.clone(),
+            policy: String::new(),
+        })
+        .await
+        .unwrap();
+    for sandbox in ["", s.id.as_str()] {
+        h.client
+            .secrets
+            .set(SetSecretRequest {
+                service: "github".into(),
+                sandbox: sandbox.into(),
+                value: "gho_never_shown_0001".into(),
+                force: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    assert_eq!(i.sandbox.id, s.id);
+    assert_eq!((i.policy.as_str(), i.builtin), ("balanced", true));
+    assert_eq!(i.own_rules.len(), 1);
+    assert_eq!(i.own_rules[0].resource, "internal.example");
+    assert!(!i.policy_rules.is_empty());
+    assert!(
+        i.policy_rules
+            .iter()
+            .all(|r| r.sandbox_id.is_empty() && r.policy == "balanced")
+    );
+    let scopes: Vec<&str> = i.secrets.iter().map(|x| x.scope()).collect();
+    assert_eq!(scopes, ["this sandbox", "global (overridden)"]);
+
+    let text = sbx::inspect::table(&i, sbx::unix_now());
+    let json = sbx::inspect::json(&i).to_string();
+    for out in [&text, &json] {
+        assert!(!out.contains("gho_never_shown"), "{out}");
+    }
+    assert!(text.contains("internal.example"), "{text}");
+    h.shutdown().await;
+}
+
 async fn exec_once(
     c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
     start: ExecStart,
@@ -410,8 +518,9 @@ async fn clone_shares_the_repository_read_only() {
 #[tokio::test]
 async fn egress_policy_lifecycle() {
     use sbx_proto::v1::{
-        AddRulesRequest, CheckPolicyRequest, Decision, GetPolicyRequest, InitPolicyRequest,
-        RemoveRulesRequest, ResetPolicyRequest, remove_rules_request::By,
+        AddRulesRequest, CheckPolicyRequest, CreatePolicyRequest, Decision, GetPolicyRequest,
+        InitPolicyRequest, RemoveRulesRequest, ResetPolicyRequest, UsePolicyRequest,
+        remove_rules_request::By, use_policy_request::Target,
     };
     let mut h = harness().await;
     let req = h.create_req();
@@ -424,7 +533,7 @@ async fn egress_policy_lifecycle() {
         .await
         .unwrap()
         .into_inner();
-    assert!(pol.preset.is_empty());
+    assert!(pol.name.is_empty());
     let check = |target: &str, sandbox: &str| CheckPolicyRequest {
         target: target.into(),
         sandbox: sandbox.into(),
@@ -440,6 +549,7 @@ async fn egress_policy_lifecycle() {
         decision: d.into(),
         resources: res.iter().map(|r| (*r).to_owned()).collect(),
         sandbox: sandbox.into(),
+        policy: String::new(),
     };
     let err = p
         .add_rules(add(Decision::Allow, &["a.com"], ""))
@@ -462,8 +572,16 @@ async fn egress_policy_lifecycle() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(pol.preset, "balanced");
+    assert_eq!((pol.name.as_str(), pol.builtin), ("balanced", true));
+    assert_eq!(pol.default, "balanced");
     assert!(pol.rules.iter().all(|r| r.origin == "default"));
+    // A built-in default is read-only: copy it to edit.
+    let err = p
+        .add_rules(add(Decision::Allow, &["a.com"], ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("built-in"), "{}", err.message());
     let err = p
         .init(InitPolicyRequest {
             preset: "deny-all".into(),
@@ -518,11 +636,34 @@ async fn egress_policy_lifecycle() {
     let scoped = p
         .get(GetPolicyRequest {
             sandbox: s.name.clone(),
+            policy: String::new(),
         })
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(scoped.name, "balanced");
     assert_eq!(scoped.rules.len(), pol.rules.len() + 2);
+
+    // An editable copy, made the default: plain `allow` edits it.
+    let mine = p
+        .create_policy(CreatePolicyRequest {
+            name: "mine".into(),
+            from: "balanced".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(mine.rule_count as usize, pol.rules.len());
+    let was = p
+        .use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Default(true)),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .previous;
+    assert_eq!(was, "balanced");
 
     // Deny beats allow; a contradiction in one scope is refused.
     p.add_rules(add(Decision::Deny, &["github.com:22"], ""))
@@ -556,6 +697,7 @@ async fn egress_policy_lifecycle() {
         .remove_rules(RemoveRulesRequest {
             by: Some(By::Resource("github.com:22".into())),
             sandbox: String::new(),
+            policy: String::new(),
         })
         .await
         .unwrap()
@@ -565,6 +707,7 @@ async fn egress_policy_lifecycle() {
         .remove_rules(RemoveRulesRequest {
             by: Some(By::Id(added.rules[1].id.clone())),
             sandbox: String::new(),
+            policy: String::new(),
         })
         .await
         .unwrap()
@@ -602,6 +745,190 @@ async fn egress_policy_lifecycle() {
             .allowed
     );
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_policies_per_sandbox() {
+    use sbx_proto::v1::{
+        AddRulesRequest, CheckPolicyRequest, CreatePolicyRequest, Decision, DeletePolicyRequest,
+        GetPolicyRequest, InitPolicyRequest, ListPoliciesRequest, UsePolicyRequest,
+        use_policy_request::Target,
+    };
+    let mut h = harness().await;
+    h.client
+        .policies
+        .init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+
+    // An unknown policy is refused before anything is made.
+    let err = h
+        .client
+        .sandboxes
+        .create(CreateRequest {
+            policy: "nope".into(),
+            ..h.create_req()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("nope"), "{}", err.message());
+    let none = h.client.sandboxes.list(ListRequest {}).await.unwrap();
+    assert!(none.into_inner().sandboxes.is_empty());
+
+    // Given a policy at create; the list shows it.
+    let s = h
+        .client
+        .sandboxes
+        .create(CreateRequest {
+            policy: "deny-all".into(),
+            ..h.create_req()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(s.policy, "deny-all");
+    let listed = h.client.sandboxes.list(ListRequest {}).await.unwrap();
+    assert_eq!(listed.into_inner().sandboxes[0].policy, "deny-all");
+
+    let p = &mut h.client.policies;
+    let check = |target: &str, sandbox: &str| CheckPolicyRequest {
+        target: target.into(),
+        sandbox: sandbox.into(),
+    };
+    assert!(
+        !p.check(check("github.com", &s.name))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    // The default still allows it, by a built-in rule with a stable id.
+    let v = p.check(check("github.com", "")).await.unwrap().into_inner();
+    assert!(v.allowed, "{}", v.reason);
+    let builtin_id = v.rule.unwrap().id;
+    assert!(builtin_id.starts_with("balanced:"), "{builtin_id}");
+
+    // A copy, swapped in live, with a rule of its own.
+    p.create_policy(CreatePolicyRequest {
+        name: "mine".into(),
+        from: "balanced".into(),
+    })
+    .await
+    .unwrap();
+    let was = p
+        .use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Sandbox(s.name.clone())),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .previous;
+    assert_eq!(was, "deny-all");
+    assert!(
+        p.check(check("github.com", &s.name))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    let added = p
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["example.org".into()],
+            sandbox: String::new(),
+            policy: "mine".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(added.rules[0].policy, "mine");
+    let v = p
+        .check(check("example.org", &s.name))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(v.allowed, "{}", v.reason);
+    assert_eq!(v.rule.unwrap().id, added.rules[0].id);
+    assert!(
+        !p.check(check("example.org", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed,
+        "only for sandboxes using mine"
+    );
+    let rules = p
+        .get(GetPolicyRequest {
+            sandbox: String::new(),
+            policy: "mine".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (rules.name.as_str(), rules.from.as_str()),
+        ("mine", "balanced")
+    );
+    assert!(rules.rules.iter().any(|r| r.resource == "example.org"));
+
+    // Built-ins cannot be written to by name either.
+    let err = p
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["x.org".into()],
+            sandbox: String::new(),
+            policy: "balanced".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Listed with its user; not deleted while used.
+    let list = p
+        .list_policies(ListPoliciesRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .policies;
+    let names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["allow-all", "balanced", "deny-all", "mine"]);
+    let mine = &list[3];
+    assert_eq!(mine.sandboxes, std::slice::from_ref(&s.name));
+    assert!(!mine.builtin && !mine.default);
+    assert!(list[1].default);
+    let err = p
+        .delete_policy(DeletePolicyRequest {
+            name: "mine".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains(&s.name), "{}", err.message());
+
+    // Inspect names it.
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    assert_eq!((i.policy.as_str(), i.from.as_str()), ("mine", "balanced"));
+
+    // Removing the sandbox frees the policy.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let p = &mut h.client.policies;
+    p.delete_policy(DeletePolicyRequest {
+        name: "mine".into(),
+    })
+    .await
+    .unwrap();
     h.shutdown().await;
 }
 
@@ -1350,6 +1677,432 @@ async fn secrets_stay_on_the_host() {
     h.shutdown().await;
 }
 
+/// Every file under `dir`, read as bytes.
+fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push((p.clone(), std::fs::read(&p).unwrap()));
+        }
+    }
+    out
+}
+
+/// What the gateway would send upstream for one request from `sandbox` to
+/// `host`, with the daemon's own credentials: the headers after the swap,
+/// or why the request was refused.
+fn through_gateway(
+    d: &sbxd::daemon::Daemon,
+    sandbox: &str,
+    host: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> Result<Vec<(String, String)>, String> {
+    use tonic::codegen::http;
+    let bindings = d.credentials().bindings(sandbox, host);
+    let mut b = http::Request::builder().uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let mut parts = b.body(()).unwrap().into_parts().0;
+    sbx_gateway::swap(&mut parts, &bindings)?;
+    Ok(parts
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+        .collect())
+}
+
+#[tokio::test]
+async fn custom_secrets_go_only_to_their_hosts_and_headers() {
+    use sbx_proto::v1::{
+        ListSecretsRequest, RemoveSecretRequest, SetCustomSecretRequest, SetSecretRequest,
+    };
+    const VALUE: &str = "real-custom-value-0001";
+    const MINE: &str = "real-sandbox-value-0002";
+    let mut h = harness().await;
+    let custom = |hosts: &[&str], env: &str, headers: &[&str], sandbox: &str, value: &str| {
+        SetCustomSecretRequest {
+            hosts: hosts.iter().map(|s| (*s).to_owned()).collect(),
+            env: env.into(),
+            headers: headers.iter().map(|s| (*s).to_owned()).collect(),
+            sandbox: sandbox.into(),
+            value: value.into(),
+            force: false,
+        }
+    };
+    let sec = &mut h.client.secrets;
+
+    // Bad requests are refused before anything is stored.
+    for (req, want) in [
+        (custom(&["**"], "API_KEY", &[], "", VALUE), "every host"),
+        (custom(&["**.com"], "API_KEY", &[], "", VALUE), "top-level"),
+        (
+            custom(&["10.0.0.0/8"], "API_KEY", &[], "", VALUE),
+            "address",
+        ),
+        (
+            custom(&["api.example.com:80"], "API_KEY", &[], "", VALUE),
+            "HTTPS",
+        ),
+        (custom(&[], "API_KEY", &[], "", VALUE), "--host"),
+        (
+            custom(&["api.example.com"], "GH_TOKEN", &[], "", VALUE),
+            "github",
+        ),
+        (
+            custom(&["api.example.com"], "NODE_EXTRA_CA_CERTS", &[], "", VALUE),
+            "CA",
+        ),
+        (
+            custom(&["api.example.com"], "1BAD", &[], "", VALUE),
+            "variable name",
+        ),
+        (
+            custom(&["api.example.com"], "API_KEY", &["Host"], "", VALUE),
+            "controls",
+        ),
+        (
+            custom(&["api.example.com"], "API_KEY", &[], "", "short"),
+            "at least 8",
+        ),
+    ] {
+        let err = sec.set_custom(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+        assert!(err.message().contains(want), "{want}: {}", err.message());
+    }
+    let err = sec
+        .set(SetSecretRequest {
+            service: "custom:API_KEY".into(),
+            value: VALUE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("set-custom"), "{}", err.message());
+    assert!(
+        sec.list(ListSecretsRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
+
+    // Stored once; replaced only with force, keeping the placeholder.
+    let r = sec
+        .set_custom(custom(
+            &["API.example.com", "**.svc.example.org"],
+            "EXAMPLE_KEY",
+            &["X-Api-Key"],
+            "",
+            VALUE,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!r.replaced);
+    assert_eq!(r.name, "custom:EXAMPLE_KEY");
+    assert_eq!(r.hosts, ["api.example.com", "**.svc.example.org"]);
+    // No policy yet: a secret never opens a host, so both are reported.
+    assert_eq!(r.blocked, ["api.example.com", "**.svc.example.org"]);
+    assert_eq!(r.headers, ["x-api-key"]);
+    let placeholder = r.placeholder.clone();
+    assert!(placeholder.starts_with("sbx-cs-"), "{placeholder}");
+    let again = custom(
+        &["api.example.com", "**.svc.example.org"],
+        "EXAMPLE_KEY",
+        &["X-Api-Key"],
+        "",
+        VALUE,
+    );
+    let err = sec.set_custom(again.clone()).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("--force"), "{}", err.message());
+    let r = sec
+        .set_custom(SetCustomSecretRequest {
+            force: true,
+            ..again.clone()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r.replaced);
+    assert_eq!(r.placeholder, placeholder);
+
+    // Allowing one host takes it off the blocked list; the wildcard is
+    // still blocked under `balanced`.
+    {
+        use sbx_proto::v1::{
+            AddRulesRequest, CreatePolicyRequest, Decision, InitPolicyRequest, UsePolicyRequest,
+            use_policy_request::Target,
+        };
+        let p = &mut h.client.policies;
+        p.init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+        p.create_policy(CreatePolicyRequest {
+            name: "mine".into(),
+            from: "balanced".into(),
+        })
+        .await
+        .unwrap();
+        p.use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Default(true)),
+        })
+        .await
+        .unwrap();
+        p.add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["api.example.com".into()],
+            sandbox: String::new(),
+            policy: String::new(),
+        })
+        .await
+        .unwrap();
+    }
+    let sec = &mut h.client.secrets;
+    let r = sec
+        .set_custom(SetCustomSecretRequest {
+            force: true,
+            ..again.clone()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(r.blocked, ["**.svc.example.org"]);
+
+    // The sandbox sees the placeholder in the variable, never the value.
+    let s = h
+        .client
+        .sandboxes
+        .create(h.create_req())
+        .await
+        .unwrap()
+        .into_inner();
+    h.client
+        .sandboxes
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap();
+    let (out, code) = exec_once(
+        &mut h.client.sandboxes,
+        ExecStart {
+            sandbox: s.name.clone(),
+            argv: vec!["env".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+    assert!(
+        out.contains(&format!("EXAMPLE_KEY={placeholder}\n")),
+        "{out}"
+    );
+    assert!(!out.contains(VALUE), "{out}");
+    let prepared = h.driver.prepared(&s.id).unwrap();
+    assert!(!format!("{prepared:?}").contains(VALUE));
+    for (path, bytes) in files_under(&h.paths.sandbox_dir(&s.id)) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(VALUE),
+            "{}",
+            path.display()
+        );
+    }
+    // The record file holds no value; the host's store does.
+    let records = std::fs::read_to_string(&h.paths.custom_secrets_file).unwrap();
+    assert!(records.contains(&placeholder) && !records.contains(VALUE));
+    assert!(
+        std::fs::read_to_string(&h.paths.secrets_file)
+            .unwrap()
+            .contains(VALUE)
+    );
+
+    // The gateway sends it to the bound hosts, in the bound header only.
+    let d = h.daemon.clone();
+    for host in ["api.example.com", "a.b.svc.example.org"] {
+        let sent = through_gateway(
+            &d,
+            &s.id,
+            host,
+            "/v1/things",
+            &[("x-api-key", &placeholder), ("user-agent", "test")],
+        )
+        .unwrap();
+        assert!(
+            sent.contains(&("x-api-key".to_owned(), VALUE.to_owned())),
+            "{host}: {sent:?}"
+        );
+        assert!(sent.contains(&("user-agent".to_owned(), "test".to_owned())));
+    }
+    for host in ["example.com", "svc.example.org", "api.example.com.evil.net"] {
+        let sent = through_gateway(&d, &s.id, host, "/", &[("x-api-key", &placeholder)]).unwrap();
+        assert!(
+            sent.contains(&("x-api-key".to_owned(), placeholder.clone())),
+            "{host}: {sent:?}"
+        );
+        assert!(d.credentials().bindings(&s.id, host).is_empty(), "{host}");
+    }
+    let bearer = format!("Bearer {placeholder}");
+    let err = through_gateway(
+        &d,
+        &s.id,
+        "api.example.com",
+        "/",
+        &[("authorization", &bearer)],
+    )
+    .unwrap_err();
+    assert!(err.contains("custom:EXAMPLE_KEY"), "{err}");
+    assert!(err.contains("authorization header"), "{err}");
+    let err = through_gateway(
+        &d,
+        &s.id,
+        "api.example.com",
+        &format!("/?key={placeholder}"),
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.contains("URL"), "{err}");
+
+    // One for this sandbox alone, with the default headers.
+    let sec = &mut h.client.secrets;
+    sec.set_custom(custom(
+        &["other.example.net"],
+        "OTHER_TOKEN",
+        &[],
+        &s.name,
+        MINE,
+    ))
+    .await
+    .unwrap();
+    let mine = sec
+        .list(ListSecretsRequest {
+            sandbox: s.name.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].service, "custom:OTHER_TOKEN");
+    assert_eq!(mine[0].sandbox_name, s.name);
+    assert!(mine[0].custom && mine[0].default_headers);
+    assert!(mine[0].headers.contains(&"authorization".to_owned()));
+    let other = mine[0].placeholder.clone();
+    let sent = through_gateway(
+        &d,
+        &s.id,
+        "other.example.net",
+        "/",
+        &[("authorization", &format!("Bearer {other}"))],
+    )
+    .unwrap();
+    assert!(
+        sent.contains(&("authorization".to_owned(), format!("Bearer {MINE}"))),
+        "{sent:?}"
+    );
+
+    // ls shows both, never a value; --host and --env-name filter.
+    let list = |host: &str, env_name: &str| ListSecretsRequest {
+        host: host.into(),
+        env_name: env_name.into(),
+        ..Default::default()
+    };
+    let all = sec.list(list("", "")).await.unwrap().into_inner().secrets;
+    let names: Vec<(&str, &str)> = all
+        .iter()
+        .map(|x| (x.sandbox_name.as_str(), x.service.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("", "custom:EXAMPLE_KEY"),
+            (s.name.as_str(), "custom:OTHER_TOKEN")
+        ]
+    );
+    assert!(!format!("{all:?}").contains(VALUE) && !format!("{all:?}").contains(MINE));
+    assert_eq!(all[0].hosts, ["api.example.com", "**.svc.example.org"]);
+    assert_eq!(all[0].headers, ["x-api-key"]);
+    assert_eq!(all[0].placeholder, placeholder);
+    let by_host = sec
+        .list(list("deep.svc.example.org", ""))
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(by_host.len(), 1);
+    assert_eq!(by_host[0].service, "custom:EXAMPLE_KEY");
+    let by_env = sec
+        .list(list("", "OTHER_TOKEN"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(by_env.len(), 1);
+    assert_eq!(by_env[0].service, "custom:OTHER_TOKEN");
+    assert!(
+        sec.list(list("api.github.com", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
+
+    // Removing the sandbox removes its own, not the global one.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let stored = std::fs::read_to_string(&h.paths.secrets_file).unwrap();
+    assert!(!stored.contains(MINE) && stored.contains(VALUE), "{stored}");
+    let records = std::fs::read_to_string(&h.paths.custom_secrets_file).unwrap();
+    assert!(!records.contains("OTHER_TOKEN") && records.contains("EXAMPLE_KEY"));
+
+    // Removed by the name ls shows.
+    let sec = &mut h.client.secrets;
+    let rm = || RemoveSecretRequest {
+        service: "custom:EXAMPLE_KEY".into(),
+        sandbox: String::new(),
+    };
+    sec.remove(rm()).await.unwrap();
+    let err = sec.remove(rm()).await.unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(
+        err.message(),
+        "no custom:EXAMPLE_KEY secret is stored globally"
+    );
+    assert!(
+        !std::fs::read_to_string(&h.paths.secrets_file)
+            .unwrap()
+            .contains(VALUE)
+    );
+    assert!(
+        sec.list(ListSecretsRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
+
+    h.shutdown().await;
+}
+
 #[tokio::test]
 async fn run_starts_the_agent_of_an_agent_template_only() {
     let mut h = harness().await;
@@ -1464,4 +2217,683 @@ async fn stop_saves_the_vm_and_start_resumes_it_once() {
     c.stop(stop(&s.id, true)).await.unwrap();
     assert!(!state.exists());
     h.shutdown().await;
+}
+
+/// `sbx daemon install` returns only once sbxd answers: the socket is bound
+/// before the daemon serves, and a client must wait through that gap.
+#[tokio::test]
+async fn wait_ready_waits_for_a_daemon_that_binds_before_it_serves() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = paths_in(home.path());
+    let daemon = Arc::new(daemon(&paths));
+    let listener = sbxd::bind_socket(&paths.socket).await.unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        // As sbxd does while it registers its sandboxes.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        sbxd::serve(daemon, listener, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    let info = sbx::service::wait_ready(&paths.socket, std::time::Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert!(!info.version.is_empty());
+    let _ = tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// Waits until sbxd reports `monitor` for a running sandbox.
+async fn monitor_becomes(
+    c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
+    id: &str,
+    want: &str,
+) {
+    for _ in 0..100 {
+        let s = c
+            .get(GetRequest {
+                sandbox: id.to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        if s.monitor == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("monitor of {id} never became {want:?}");
+}
+
+fn activity_req(sandbox: &str, follow: bool) -> sbx_proto::v1::SandboxActivityRequest {
+    sbx_proto::v1::SandboxActivityRequest {
+        sandbox: sandbox.to_owned(),
+        limit: 0,
+        follow,
+    }
+}
+
+#[tokio::test]
+async fn activity_records_what_runs_with_its_session() {
+    use sbx_proto::v1::process_event::Kind;
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    assert_eq!(s.monitor, "", "a stopped sandbox is not monitored");
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    monitor_becomes(c, &s.id, "on").await;
+
+    // Follow from before the command runs.
+    let mut live = c
+        .activity(activity_req(&s.name, true))
+        .await
+        .unwrap()
+        .into_inner();
+    // A client cannot choose the session label.
+    let (_, code) = exec_once(
+        c,
+        ExecStart {
+            sandbox: s.id.clone(),
+            argv: vec!["make".into(), "test".into()],
+            session: "agent".into(),
+            ..ExecStart::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+    let started = live.message().await.unwrap().unwrap();
+    assert_eq!(started.sandbox, s.id);
+    let Some(Kind::Exec(e)) = &started.kind else {
+        panic!("{started:?}")
+    };
+    assert_eq!(e.argv, ["make", "test"]);
+    assert_eq!(e.session, "exec");
+    let ended = live.message().await.unwrap().unwrap();
+    let Some(Kind::Exit(x)) = &ended.kind else {
+        panic!("{ended:?}")
+    };
+    assert_eq!((x.exec_seq, x.code), (started.seq, 0));
+
+    // A shell is its own kind of session; history comes back oldest first.
+    exec_once(
+        c,
+        ExecStart {
+            sandbox: s.id.clone(),
+            ..ExecStart::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut held = c
+        .activity(activity_req(&s.id, false))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut sessions = Vec::new();
+    while let Some(ev) = held.message().await.unwrap() {
+        if let Some(Kind::Exec(e)) = ev.kind {
+            sessions.push(e.session);
+        }
+    }
+    assert_eq!(sessions, ["exec", "shell"]);
+
+    // Stopping ends monitoring; removing forgets the sandbox's activity.
+    c.stop(StopRequest {
+        sandbox: s.id.clone(),
+        force: true,
+    })
+    .await
+    .unwrap();
+    let got = c
+        .get(GetRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(got.monitor, "");
+    c.remove(RemoveRequest {
+        sandbox: s.id.clone(),
+        force: false,
+    })
+    .await
+    .unwrap();
+    let mut after = c
+        .activity(activity_req("", false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(after.message().await.unwrap().is_none());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_guest_without_the_monitor_says_to_upgrade() {
+    let mut h = harness_with(FakeDriver::new().without_monitor()).await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    monitor_becomes(c, &s.id, "unsupported").await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn upgrade_replaces_only_the_root_disk_of_a_stopped_sandbox() {
+    let mut h = harness_with(FakeDriver::new().with_save_state()).await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    let dir = h.paths.sandbox_dir(&s.id);
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    let err = c
+        .upgrade(sbx_proto::v1::UpgradeRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("stop it first"), "{}", err.message());
+
+    // Stopped (and saved): the root disk is replaced, the rest kept.
+    c.stop(StopRequest {
+        sandbox: s.id.clone(),
+        force: false,
+    })
+    .await
+    .unwrap();
+    assert!(dir.join("vm.state").is_file());
+    std::fs::write(dir.join("root.img"), b"changed by the guest").unwrap();
+    std::fs::write(dir.join("state.img"), b"the user's /home").unwrap();
+    let up = c
+        .upgrade(sbx_proto::v1::UpgradeRequest {
+            sandbox: s.name.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(up.id, s.id);
+    assert_eq!(std::fs::read(dir.join("root.img")).unwrap(), b"disk");
+    assert_eq!(
+        std::fs::read(dir.join("state.img")).unwrap(),
+        b"the user's /home"
+    );
+    assert!(!dir.join("vm.state").exists(), "saved VM must not resume");
+    assert!(!dir.join("root.img.upgrade").exists());
+    // It still starts.
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_saved_vm_is_dropped_when_the_driver_cannot_restore_it() {
+    // Saved by an earlier daemon whose driver could restore it (here as Cloud
+    // Hypervisor saves one: a directory). This driver cannot, and the boot
+    // that follows changes the disks, so the memory must never be resumed
+    // after it, even by a daemon that could.
+    let mut h = harness_with(FakeDriver::new()).await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    let dir = h.paths.sandbox_dir(&s.id);
+    std::fs::create_dir(dir.join("vm.state")).unwrap();
+    std::fs::write(dir.join("vm.state").join("memory-ranges"), b"old memory").unwrap();
+    std::fs::write(dir.join("vm.state.spec"), b"fp").unwrap();
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(!dir.join("vm.state").exists(), "stale saved VM kept");
+    assert!(!dir.join("vm.state.spec").exists());
+    h.shutdown().await;
+}
+
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+const YEAR: std::time::Duration = std::time::Duration::from_secs(365 * 86_400);
+
+#[tokio::test]
+async fn an_idle_sandbox_is_saved_and_stopped_and_resumes() {
+    use std::time::Instant;
+    let mut h = harness_with(FakeDriver::new().with_save_state()).await;
+    let mut req = h.create_req();
+    req.idle_stop = "30m".into();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    assert_eq!(
+        (s.idle_stop.as_str(), s.idle_stop_secs, s.idle_stop_at_unix),
+        ("30m", 1800, 0),
+        "no countdown while stopped"
+    );
+    let started = Instant::now();
+    let v = c
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let left = v.idle_stop_at_unix - sbx::unix_now();
+    assert!((1790..=1800).contains(&left), "{left}");
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    let text = sbx::inspect::table(&i, sbx::unix_now());
+    assert!(
+        text.lines()
+            .any(|l| l.trim_start().starts_with("Idle stop") && l.contains("after 30m; stops in ")),
+        "{text}"
+    );
+    assert_eq!(sbx::inspect::json(&i)["idle_stop"]["period_secs"], 1800);
+
+    // Idle, but not for the whole period yet.
+    assert!(h.daemon.check_idle(started + 29 * MINUTE).await.is_empty());
+    let c = &mut h.client.sandboxes;
+    let get = |id: &str| GetRequest {
+        sandbox: id.to_owned(),
+    };
+    let v = c.get(get(&s.id)).await.unwrap().into_inner();
+    assert_eq!(v.state, i32::from(State::Running));
+
+    // Idle for the whole period: saved and stopped, as `sbx stop` would.
+    assert_eq!(
+        h.daemon.check_idle(Instant::now() + 31 * MINUTE).await,
+        std::slice::from_ref(&s.id)
+    );
+    let v = c.get(get(&s.id)).await.unwrap().into_inner();
+    assert_eq!(v.state, i32::from(State::Stopped));
+    assert!(h.paths.sandbox_dir(&s.id).join("vm.state").is_file());
+    assert!(
+        h.daemon.check_idle(Instant::now() + YEAR).await.is_empty(),
+        "a stopped sandbox is left alone"
+    );
+
+    // The next start resumes it.
+    h.driver.forget_prepared(&s.id);
+    let v = c
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(v.state, i32::from(State::Running));
+    assert!(h.driver.prepared(&s.id).is_none(), "booted, not resumed");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_sandbox_in_use_is_not_stopped() {
+    use sbx_proto::v1::SetIdleStopRequest;
+    use std::time::Instant;
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    assert_eq!((s.idle_stop.as_str(), s.idle_stop_secs), ("", 0));
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        h.daemon.check_idle(Instant::now() + YEAR).await.is_empty(),
+        "off unless asked for"
+    );
+
+    let v = c
+        .set_idle_stop(SetIdleStopRequest {
+            sandbox: s.name.clone(),
+            idle_stop: "30m".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((v.idle_stop.as_str(), v.idle_stop_secs), ("30m", 1800));
+    let err = c
+        .set_idle_stop(SetIdleStopRequest {
+            sandbox: s.name.clone(),
+            idle_stop: "soon".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // An attached session: the exec stream stays open until its input ends.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(ExecInput {
+        input: Some(Input::Start(ExecStart {
+            sandbox: s.id.clone(),
+            argv: vec!["sleep".into(), "infinity".into()],
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut out = c
+        .exec(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        out.message().await.unwrap().unwrap().output,
+        Some(Output::Started(_))
+    ));
+    let later = Instant::now() + 120 * MINUTE;
+    assert!(
+        h.daemon.check_idle(later).await.is_empty(),
+        "stopped with a session open"
+    );
+    let v = c
+        .get(GetRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(v.state, i32::from(State::Running));
+    assert_eq!(v.idle_stop_at_unix, 0);
+    assert!(
+        sbx::idle::describe(&v, sbx::unix_now()).ends_with("in use (a session is open)"),
+        "{v:?}"
+    );
+
+    // The session ends. It was in use at the last check, so the period
+    // counts from there.
+    tx.send(ExecInput {
+        input: Some(Input::StdinEof(true)),
+    })
+    .await
+    .unwrap();
+    while out.message().await.unwrap().is_some() {}
+    drop((out, tx));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while h.daemon.idle.activity.in_session(&s.id) {
+        assert!(Instant::now() < deadline, "the session never ended");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(h.daemon.check_idle(later + 29 * MINUTE).await.is_empty());
+    assert_eq!(
+        h.daemon.check_idle(later + 31 * MINUTE).await,
+        std::slice::from_ref(&s.id)
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn off_never_stops_and_overrides_the_daemon_default() {
+    use sbxd::daemon::CreateSpec;
+    use std::time::Instant;
+    let home = tempfile::tempdir().unwrap();
+    let paths = sbxd::paths::Paths::new(home.path().join("h"), Some(home.path().join("guest")));
+    paths.ensure().unwrap();
+    std::fs::create_dir_all(&paths.guest).unwrap();
+    std::fs::write(paths.kernel(), b"k").unwrap();
+    let d = daemon(&paths).with_idle_stop_default(Some(10 * MINUTE));
+    let (ws_default, ws_off) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let spec = |ws: &tempfile::TempDir, idle_stop: &str| CreateSpec {
+        workspace: ws.path().to_string_lossy().into_owned(),
+        idle_stop: idle_stop.into(),
+        ..Default::default()
+    };
+    let bad = d.create(spec(&ws_default, "5s")).await.unwrap_err();
+    assert!(matches!(bad, sbxd::daemon::Error::Invalid(_)), "{bad}");
+    let follows = d.create(spec(&ws_default, "")).await.unwrap().record.id;
+    let off = d.create(spec(&ws_off, "off")).await.unwrap().record.id;
+    for id in [&follows, &off] {
+        d.start(id).await.unwrap();
+    }
+
+    let stopped = d.check_idle(Instant::now() + 11 * MINUTE).await;
+    assert_eq!(
+        stopped,
+        std::slice::from_ref(&follows),
+        "the default applies"
+    );
+    assert_eq!(
+        d.get(&off).await.unwrap().status,
+        sbx_driver::VmStatus::Running
+    );
+    assert!(
+        d.check_idle(Instant::now() + YEAR).await.is_empty(),
+        "off never stops"
+    );
+
+    // Turned off later, the other is not stopped either, and the setting
+    // is kept in its record.
+    d.start(&follows).await.unwrap();
+    d.set_idle_stop(&follows, "off").await.unwrap();
+    assert!(d.check_idle(Instant::now() + YEAR).await.is_empty());
+    let json = std::fs::read_to_string(&paths.state_file).unwrap();
+    assert_eq!(json.matches("\"idle_stop\": \"off\"").count(), 2, "{json}");
+    assert!(d.set_idle_stop(&follows, "").await.is_err());
+    d.stop_all().await;
+}
+
+fn logs_req(sandbox: &str, follow: bool) -> sbx_proto::v1::SandboxLogsRequest {
+    sbx_proto::v1::SandboxLogsRequest {
+        sandbox: sandbox.to_owned(),
+        follow,
+        ..Default::default()
+    }
+}
+
+/// An audit event about `sandbox`, as sbxd's audit layer would write it.
+fn audit_event(kind: &str, level: &str, sandbox: &str, extra: &[(&str, &str)]) -> sbx_audit::Event {
+    let mut fields = serde_json::Map::new();
+    fields.insert("sandbox".into(), sandbox.into());
+    for (k, v) in extra {
+        fields.insert((*k).into(), (*v).into());
+    }
+    sbx_audit::Event {
+        kind: kind.into(),
+        level: level.into(),
+        target: "sbxd::daemon".into(),
+        fields,
+    }
+}
+
+/// A sandbox's logs so far, as `sbx logs` prints them.
+async fn log_lines(
+    c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
+    req: sbx_proto::v1::SandboxLogsRequest,
+) -> Vec<String> {
+    let mut stream = c.logs(req).await.unwrap().into_inner();
+    let mut lines = Vec::new();
+    while let Some(e) = stream.message().await.unwrap() {
+        lines.push(sbx::logs::entry_line(&e));
+    }
+    lines
+}
+
+/// Waits until the logs have a line containing `want` (the console pump
+/// runs every 200 ms).
+async fn logs_show(
+    c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
+    sandbox: &str,
+    want: &str,
+) -> Vec<String> {
+    for _ in 0..250 {
+        let lines = log_lines(c, logs_req(sandbox, false)).await;
+        if lines.iter().any(|l| l.contains(want)) {
+            return lines;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the logs of {sandbox} never showed {want:?}");
+}
+
+/// Reads a follower until a line containing `want` arrives.
+async fn follow_until(live: &mut tonic::Streaming<sbx_proto::v1::SandboxLogEntry>, want: &str) {
+    let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(e) = live.message().await.unwrap() {
+            if sbx::logs::entry_line(&e).contains(want) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(found, "the follower never got {want:?}");
+}
+
+fn append_console(path: &std::path::Path, text: &str) {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn logs_merge_the_console_with_sbxds_events_and_follow_them() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let audit = sbx_audit::AuditLog::open(&h.paths.audit).unwrap();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    audit
+        .append(audit_event("sandbox.create", "INFO", &s.id, &[]))
+        .unwrap();
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    // Play the guest: it writes to its console.
+    let console = h.driver.spec(&s.id).unwrap().console_log;
+    append_console(
+        &console,
+        "[    0.000000] Booting Linux\n\x1b[31msbx-init ready\x1b[0m\r\n",
+    );
+    let lines = logs_show(c, &s.name, "sbx-init ready").await;
+    audit
+        .append(audit_event(
+            "sandbox.start",
+            "INFO",
+            &s.id,
+            &[("mode", "boot")],
+        ))
+        .unwrap();
+    audit
+        .append(audit_event("sandbox.start", "INFO", "ffffffffffff", &[]))
+        .unwrap();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].ends_with(" sbxd    sandbox.create"), "{lines:?}");
+    assert!(lines[1].ends_with(" console [    0.000000] Booting Linux"));
+    assert!(
+        lines[2].ends_with(" console sbx-init ready"),
+        "escapes dropped"
+    );
+
+    let lines = log_lines(c, logs_req(&s.id, false)).await;
+    assert_eq!(
+        lines.len(),
+        4,
+        "another sandbox's events stay out: {lines:?}"
+    );
+    assert!(lines[3].ends_with(" sbxd    sandbox.start mode=boot"));
+    let mut last = logs_req(&s.id, false);
+    last.tail = 1;
+    assert_eq!(log_lines(c, last).await, lines[3..]);
+    let mut later = logs_req(&s.id, false);
+    later.since_unix_ms = i64::MAX;
+    assert!(log_lines(c, later).await.is_empty());
+
+    // The CLI prints the same, and JSON lines with --json.
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_sbx"))
+        .arg("--home")
+        .arg(&h.paths.home)
+        .args(["logs", &s.name, "-n", "2", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(json.len(), 2);
+    assert_eq!(json[0]["source"], "console");
+    assert_eq!(json[1]["kind"], "sandbox.start");
+    assert_eq!(json[1]["fields"]["mode"], "boot");
+
+    // Following: what is logged next arrives as it is logged.
+    let mut live = c.logs(logs_req(&s.name, true)).await.unwrap().into_inner();
+    follow_until(&mut live, "sandbox.start mode=boot").await;
+    append_console(&console, "hello from the guest\n");
+    follow_until(&mut live, "console hello from the guest").await;
+    audit
+        .append(audit_event(
+            "gateway.stop",
+            "WARN",
+            &s.id,
+            &[("message", "gateway failed")],
+        ))
+        .unwrap();
+    follow_until(&mut live, "sbxd    gateway.stop WARN gateway failed").await;
+
+    // A last line the guest never finished is kept when it stops.
+    append_console(&console, "powering off");
+    c.stop(StopRequest {
+        sandbox: s.id.clone(),
+        force: false,
+    })
+    .await
+    .unwrap();
+    let lines = log_lines(c, logs_req(&s.id, false)).await;
+    assert!(
+        lines.last().unwrap().ends_with(" console powering off"),
+        "{lines:?}"
+    );
+
+    // Removing the sandbox ends its followers.
+    c.remove(RemoveRequest {
+        sandbox: s.id.clone(),
+        force: false,
+    })
+    .await
+    .unwrap();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while live.message().await.unwrap().is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the follower outlived its sandbox");
+    let err = c.logs(logs_req(&s.name, false)).await.unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn stopping_sbxd_ends_log_followers() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    let mut live = c.logs(logs_req(&s.id, true)).await.unwrap().into_inner();
+    tokio::time::timeout(std::time::Duration::from_secs(10), h.shutdown())
+        .await
+        .expect("sbxd waited on a log follower");
+    assert!(matches!(live.message().await, Ok(None) | Err(_)));
 }

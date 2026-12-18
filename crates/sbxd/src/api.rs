@@ -6,28 +6,38 @@ use std::sync::Arc;
 
 use futures::{Stream, StreamExt, future, stream};
 use sbx_driver::VmStatus;
+use sbx_proto::v1::SetIdleStopRequest;
 use sbx_proto::v1::{
     Check, CreateRequest, ExecInput, ExecOutput, GetRequest, InfoRequest, InfoResponse,
-    ListRequest, ListResponse, PortsRequest, PortsResponse, PublishedPort, RemoveRequest,
-    RemoveResponse, Sandbox, StartRequest, State, StopRequest, exec_input,
-    sandboxes_server::Sandboxes, system_server::System,
+    ListRequest, ListResponse, PortsRequest, PortsResponse, ProcessEvent, PublishedPort,
+    RemoveRequest, RemoveResponse, Sandbox, SandboxActivityRequest, SandboxStats,
+    SandboxStatsRequest, SandboxStatsResponse, StartRequest, State, StopRequest, UpgradeRequest,
+    exec_input, sandboxes_server::Sandboxes, system_server::System,
 };
 use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::info;
 
 use sbx_proto::v1::{
-    AddRulesRequest, AddRulesResponse, CheckPolicyRequest, CheckPolicyResponse, GetPolicyRequest,
-    InitPolicyRequest, LogEntry, LogRequest, LogResponse, Policy as PolicyMsg, PolicyRule,
-    RemoveRulesRequest, RemoveRulesResponse, ResetPolicyRequest, policies_server::Policies,
-    remove_rules_request,
+    AddRulesRequest, AddRulesResponse, CheckPolicyRequest, CheckPolicyResponse,
+    CreatePolicyRequest, DeletePolicyRequest, DeletePolicyResponse, GetPolicyRequest,
+    InitPolicyRequest, ListPoliciesRequest, ListPoliciesResponse, LogEntry, LogRequest,
+    LogResponse, NamedPolicy, Policy as PolicyMsg, PolicyRule, RemoveRulesRequest,
+    RemoveRulesResponse, ResetPolicyRequest, UsePolicyRequest, UsePolicyResponse,
+    policies_server::Policies, remove_rules_request, use_policy_request,
+};
+use sbx_proto::v1::{
+    Checkpoint as CheckpointMsg, CheckpointRequest, CreateCheckpointRequest,
+    ListCheckpointsResponse,
 };
 use sbx_proto::v1::{
     ListSecretsRequest, ListSecretsResponse, RemoveSecretRequest, RemoveSecretResponse,
-    ServiceInfo, SetSecretRequest, SetSecretResponse, StoredSecret, secrets_server::Secrets,
+    ServiceInfo, SetCustomSecretRequest, SetCustomSecretResponse, SetSecretRequest,
+    SetSecretResponse, StoredSecret, secrets_server::Secrets,
 };
 use tokio::sync::broadcast;
 
+use crate::checkpoints;
 use crate::connlog::Entry;
 use crate::daemon::{CreateSpec, Daemon, Error, PortState, PortView, View};
 
@@ -90,6 +100,7 @@ fn to_proto(v: View) -> Sandbox {
         name: r.name,
         workspace: r.workspace.to_string_lossy().into_owned(),
         template: r.template,
+        image: r.image,
         state: state.into(),
         cpus: r.cpus,
         memory_mib: r.memory_mib,
@@ -107,6 +118,12 @@ fn to_proto(v: View) -> Sandbox {
             .collect(),
         git_clone: r.git_clone,
         ports: v.ports.into_iter().map(port_proto).collect(),
+        policy: String::new(),
+        monitor: String::new(),
+        // Filled in by `Api::sandbox`, which knows the daemon's default.
+        idle_stop: String::new(),
+        idle_stop_secs: 0,
+        idle_stop_at_unix: 0,
     }
 }
 
@@ -138,13 +155,25 @@ impl Api {
     }
 
     fn sandbox(&self, v: View) -> Sandbox {
+        let idle = self.d.idle_view(&v);
         let mut s = to_proto(v);
         s.driver = self.d.driver.name().to_owned();
+        s.policy = self.d.policy.policy_of(Some(&s.id)).unwrap_or_default();
+        if s.state == i32::from(State::Running) {
+            s.monitor = self
+                .d
+                .activity
+                .monitor(&s.id)
+                .map(|m| m.as_str().to_owned())
+                .unwrap_or_default();
+        }
+        idle.apply(&mut s);
         s
     }
 }
 
 type ExecStream = Pin<Box<dyn Stream<Item = Result<ExecOutput, Status>> + Send>>;
+type ActivityStream = Pin<Box<dyn Stream<Item = Result<ProcessEvent, Status>> + Send>>;
 
 #[tonic::async_trait]
 impl Sandboxes for Api {
@@ -161,6 +190,8 @@ impl Sandboxes for Api {
                 mounts: r.mounts,
                 git_clone: r.git_clone,
                 publish: r.publish,
+                policy: r.policy,
+                idle_stop: r.idle_stop,
             })
             .await?;
         Ok(Response::new(self.sandbox(v)))
@@ -189,6 +220,41 @@ impl Sandboxes for Api {
         req: Request<GetRequest>,
     ) -> Result<Response<PortsResponse>, Status> {
         Ok(ports_response(self.d.ports(&req.into_inner().sandbox)?))
+    }
+
+    type ActivityStream = ActivityStream;
+
+    async fn activity(
+        &self,
+        req: Request<SandboxActivityRequest>,
+    ) -> Result<Response<Self::ActivityStream>, Status> {
+        let req = req.into_inner();
+        let scope = self.scope(&req.sandbox)?;
+        let limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
+        let events = self.d.activity.events(scope, limit, req.follow).map(Ok);
+        Ok(Response::new(Box::pin(events)))
+    }
+
+    async fn upgrade(&self, req: Request<UpgradeRequest>) -> Result<Response<Sandbox>, Status> {
+        let v = self.d.upgrade(&req.into_inner().sandbox).await?;
+        Ok(Response::new(self.sandbox(v)))
+    }
+
+    async fn stats(
+        &self,
+        _req: Request<SandboxStatsRequest>,
+    ) -> Result<Response<SandboxStatsResponse>, Status> {
+        let sandboxes = self
+            .d
+            .stats()
+            .await
+            .into_iter()
+            .map(|(sandbox_id, stats)| SandboxStats {
+                sandbox_id,
+                stats: Some(stats),
+            })
+            .collect();
+        Ok(Response::new(SandboxStatsResponse { sandboxes }))
     }
 
     async fn get(&self, req: Request<GetRequest>) -> Result<Response<Sandbox>, Status> {
@@ -244,6 +310,8 @@ impl Sandboxes for Api {
             return Err(Status::invalid_argument("first exec message must be start"));
         };
         let rec = self.d.running(&start.sandbox).await?;
+        // The sandbox is in use until the stream ends.
+        let session = self.d.idle.activity.session(&rec.id);
         // Agent commands run as the agent user in the primary workspace
         // unless the caller asks otherwise.
         match start.user.as_str() {
@@ -258,12 +326,20 @@ impl Sandboxes for Api {
         if start.cwd.is_empty() {
             start.cwd = rec.workspace.to_string_lossy().into_owned();
         }
+        // What the command monitor calls this session; never the client's.
+        start.session = if start.argv.is_empty() {
+            "shell"
+        } else {
+            "exec"
+        }
+        .to_owned();
         // `sbx run` on an agent template starts the agent; argv are its
         // arguments. The guest never sees the flag.
         if std::mem::take(&mut start.agent)
             && let Some(agent) = crate::agents::find(&rec.template)
         {
             start.argv = crate::agents::argv(agent, &start.argv);
+            start.session = "agent".to_owned();
             info!(event = "sandbox.agent", sandbox = %rec.id, agent = agent.name);
         }
         // The sandbox CA and secret placeholders, unless the caller set
@@ -289,7 +365,67 @@ impl Sandboxes for Api {
             .filter_map(|r| future::ready(r.ok()));
         let outbound = stream::once(future::ready(head)).chain(rest);
         let resp = guest.exec(outbound).await?;
-        Ok(Response::new(Box::pin(resp.into_inner())))
+        Ok(Response::new(session.hold(resp.into_inner())))
+    }
+
+    async fn set_idle_stop(
+        &self,
+        req: Request<SetIdleStopRequest>,
+    ) -> Result<Response<Sandbox>, Status> {
+        let r = req.into_inner();
+        let v = self.d.set_idle_stop(&r.sandbox, &r.idle_stop).await?;
+        Ok(Response::new(self.sandbox(v)))
+    }
+
+    async fn create_checkpoint(
+        &self,
+        req: Request<CreateCheckpointRequest>,
+    ) -> Result<Response<CheckpointMsg>, Status> {
+        let r = req.into_inner();
+        let (rec, cp) = self.d.checkpoint(&r.sandbox, &r.label).await?;
+        Ok(Response::new(checkpoints::to_proto(&rec, cp)))
+    }
+
+    async fn list_checkpoints(
+        &self,
+        req: Request<GetRequest>,
+    ) -> Result<Response<ListCheckpointsResponse>, Status> {
+        let (rec, all) = self.d.checkpoints(&req.into_inner().sandbox).await?;
+        let checkpoints = all
+            .into_iter()
+            .map(|cp| checkpoints::to_proto(&rec, cp))
+            .collect();
+        Ok(Response::new(ListCheckpointsResponse { checkpoints }))
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        req: Request<CheckpointRequest>,
+    ) -> Result<Response<CheckpointMsg>, Status> {
+        let r = req.into_inner();
+        let (rec, cp) = self.d.restore_checkpoint(&r.sandbox, &r.checkpoint).await?;
+        Ok(Response::new(checkpoints::to_proto(&rec, cp)))
+    }
+
+    async fn remove_checkpoint(
+        &self,
+        req: Request<CheckpointRequest>,
+    ) -> Result<Response<CheckpointMsg>, Status> {
+        let r = req.into_inner();
+        let (rec, cp) = self.d.remove_checkpoint(&r.sandbox, &r.checkpoint).await?;
+        Ok(Response::new(checkpoints::to_proto(&rec, cp)))
+    }
+
+    type LogsStream = crate::logs::EntryStream;
+
+    async fn logs(
+        &self,
+        req: Request<sbx_proto::v1::SandboxLogsRequest>,
+    ) -> Result<Response<Self::LogsStream>, Status> {
+        let r = req.into_inner();
+        let rec = self.d.record(&r.sandbox)?;
+        let q = crate::logs::Query::from(&r);
+        Ok(Response::new(self.d.logs.stream(&self.d.paths, &rec.id, q)))
     }
 }
 
@@ -346,17 +482,49 @@ impl Api {
             sandbox_name: self.d.name_of(&id).unwrap_or_default(),
             sandbox_id: id,
             origin: r.origin.to_string(),
+            policy: r.policy.clone().unwrap_or_default(),
         }
     }
 
+    /// `name`'s view of `p`, with `rules`.
     fn policy_msg<'a>(
         &self,
-        preset: Option<sbx_policy::Preset>,
+        p: &sbx_policy::Policy,
+        name: Option<&str>,
         rules: impl Iterator<Item = &'a sbx_policy::Rule>,
     ) -> PolicyMsg {
+        let name = name.unwrap_or_default();
         PolicyMsg {
-            preset: preset.map(|p| p.to_string()).unwrap_or_default(),
+            name: name.to_owned(),
             rules: rules.map(|r| self.rule(r)).collect(),
+            builtin: sbx_policy::is_builtin(name),
+            from: p
+                .custom
+                .get(name)
+                .map(|c| c.from.clone())
+                .unwrap_or_default(),
+            default: p.default.clone().unwrap_or_default(),
+        }
+    }
+
+    /// The default policy and every rule: its rules, then every sandbox's
+    /// own.
+    fn whole_policy(&self, p: &sbx_policy::Policy) -> PolicyMsg {
+        let name = p.default.as_deref();
+        let own = p.rules.iter().filter(|r| r.policy.is_none());
+        self.policy_msg(p, name, p.rules_of(name.unwrap_or_default()).chain(own))
+    }
+
+    /// Where a rule request adds or removes: a sandbox's own, a named
+    /// policy, or the default.
+    fn rule_scope(&self, sandbox: &str, policy: &str) -> Result<sbx_policy::Scope, Status> {
+        match (sandbox.is_empty(), policy.is_empty()) {
+            (false, false) => Err(Status::invalid_argument(
+                "name a sandbox or a policy, not both",
+            )),
+            (false, true) => Ok(sbx_policy::Scope::Sandbox(self.d.record(sandbox)?.id)),
+            (true, false) => Ok(sbx_policy::Scope::Policy(policy.to_owned())),
+            (true, true) => Ok(sbx_policy::Scope::Default),
         }
     }
 
@@ -446,13 +614,111 @@ impl Policies for Api {
     }
 
     async fn get(&self, req: Request<GetPolicyRequest>) -> Result<Response<PolicyMsg>, Status> {
-        let scope = self.scope(&req.into_inner().sandbox)?;
+        let req = req.into_inner();
+        let scope = self.scope(&req.sandbox)?;
         let p = self.d.policy.get();
-        let msg = match scope.as_deref() {
-            Some(id) => self.policy_msg(p.preset, p.rules_for(Some(id))),
-            None => self.policy_msg(p.preset, p.rules.iter()),
+        let msg = match (scope.as_deref(), req.policy.as_str()) {
+            (Some(_), name) if !name.is_empty() => {
+                return Err(Status::invalid_argument(
+                    "name a sandbox or a policy, not both",
+                ));
+            }
+            (Some(id), _) => self.policy_msg(&p, p.policy_of(Some(id)), p.rules_for(Some(id))),
+            (None, "") => self.whole_policy(&p),
+            (None, name) if p.exists(name) => self.policy_msg(&p, Some(name), p.rules_of(name)),
+            (None, name) => {
+                return Err(Status::not_found(format!("no policy called {name}")));
+            }
         };
         Ok(Response::new(msg))
+    }
+
+    async fn list_policies(
+        &self,
+        _: Request<ListPoliciesRequest>,
+    ) -> Result<Response<ListPoliciesResponse>, Status> {
+        let p = self.d.policy.get();
+        let policies = p
+            .names()
+            .into_iter()
+            .map(|name| {
+                let mut sandboxes: Vec<String> = p
+                    .users(&name)
+                    .map(|id| self.d.name_of(id).unwrap_or_else(|| id.to_owned()))
+                    .collect();
+                sandboxes.sort();
+                NamedPolicy {
+                    builtin: sbx_policy::is_builtin(&name),
+                    from: p
+                        .custom
+                        .get(&name)
+                        .map(|c| c.from.clone())
+                        .unwrap_or_default(),
+                    rule_count: u32::try_from(p.rules_of(&name).count()).unwrap_or(u32::MAX),
+                    default: p.default.as_deref() == Some(name.as_str()),
+                    sandboxes,
+                    name,
+                }
+            })
+            .collect();
+        Ok(Response::new(ListPoliciesResponse { policies }))
+    }
+
+    async fn create_policy(
+        &self,
+        req: Request<CreatePolicyRequest>,
+    ) -> Result<Response<NamedPolicy>, Status> {
+        let req = req.into_inner();
+        self.d.policy.create(&req.name, &req.from)?;
+        let p = self.d.policy.get();
+        Ok(Response::new(NamedPolicy {
+            rule_count: u32::try_from(p.rules_of(&req.name).count()).unwrap_or(u32::MAX),
+            name: req.name,
+            builtin: false,
+            from: req.from,
+            sandboxes: Vec::new(),
+            default: false,
+        }))
+    }
+
+    async fn delete_policy(
+        &self,
+        req: Request<DeletePolicyRequest>,
+    ) -> Result<Response<DeletePolicyResponse>, Status> {
+        let name = req.into_inner().name;
+        let d = self.d.clone();
+        self.d
+            .policy
+            .delete(&name, |id| d.name_of(id).unwrap_or_else(|| id.to_owned()))?;
+        Ok(Response::new(DeletePolicyResponse {}))
+    }
+
+    async fn use_policy(
+        &self,
+        req: Request<UsePolicyRequest>,
+    ) -> Result<Response<UsePolicyResponse>, Status> {
+        let req = req.into_inner();
+        let previous = match req.target {
+            Some(use_policy_request::Target::Sandbox(s)) => {
+                let id = self.d.record(&s)?.id;
+                let before = self.d.policy.policy_of(Some(&id));
+                self.d.policy.assign(&id, &req.name)?;
+                before
+            }
+            Some(use_policy_request::Target::Default(true)) => {
+                let before = self.d.policy.policy_of(None);
+                self.d.policy.set_default(&req.name)?;
+                before
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "say which sandbox uses it, or make it the default",
+                ));
+            }
+        };
+        Ok(Response::new(UsePolicyResponse {
+            previous: previous.unwrap_or_default(),
+        }))
     }
 
     async fn init(&self, req: Request<InitPolicyRequest>) -> Result<Response<PolicyMsg>, Status> {
@@ -462,12 +728,12 @@ impl Policies for Api {
             .parse()
             .map_err(|e: sbx_policy::PolicyError| Status::invalid_argument(e.to_string()))?;
         let p = self.d.policy.init(preset)?;
-        Ok(Response::new(self.policy_msg(p.preset, p.rules.iter())))
+        Ok(Response::new(self.whole_policy(&p)))
     }
 
     async fn reset(&self, _: Request<ResetPolicyRequest>) -> Result<Response<PolicyMsg>, Status> {
         let p = self.d.policy.reset()?;
-        Ok(Response::new(self.policy_msg(p.preset, p.rules.iter())))
+        Ok(Response::new(self.whole_policy(&p)))
     }
 
     async fn add_rules(
@@ -488,8 +754,8 @@ impl Policies for Api {
             .filter(|r| !r.is_empty())
             .map(parse_resource)
             .collect::<Result<Vec<_>, _>>()?;
-        let scope = self.scope(&req.sandbox)?;
-        let rules = self.d.policy.add(decision, &resources, scope)?;
+        let scope = self.rule_scope(&req.sandbox, &req.policy)?;
+        let rules = self.d.policy.add(decision, &resources, &scope)?;
         Ok(Response::new(AddRulesResponse {
             rules: rules.iter().map(|r| self.rule(r)).collect(),
         }))
@@ -503,10 +769,10 @@ impl Policies for Api {
         let removed = match req.by {
             Some(remove_rules_request::By::Id(id)) => self.d.policy.remove_id(&id)?,
             Some(remove_rules_request::By::Resource(r)) => {
-                let scope = self.scope(&req.sandbox)?;
+                let scope = self.rule_scope(&req.sandbox, &req.policy)?;
                 self.d
                     .policy
-                    .remove_resource(&parse_resource(&r)?, scope.as_deref())?
+                    .remove_resource(&parse_resource(&r)?, &scope)?
             }
             None => return Err(Status::invalid_argument("give a rule id or a resource")),
         };
@@ -548,38 +814,92 @@ impl Secrets for Api {
         Ok(Response::new(SetSecretResponse { replaced }))
     }
 
+    async fn set_custom(
+        &self,
+        req: Request<SetCustomSecretRequest>,
+    ) -> Result<Response<SetCustomSecretResponse>, Status> {
+        let r = req.into_inner();
+        let (record, replaced) = self
+            .d
+            .set_custom_secret(&r.hosts, &r.env, &r.headers, &r.sandbox, r.value, r.force)
+            .await?;
+        Ok(Response::new(SetCustomSecretResponse {
+            blocked: self.d.blocked_hosts(&record),
+            replaced,
+            name: record.name(),
+            hosts: record.hosts.iter().map(ToString::to_string).collect(),
+            headers: strings(&record.effective_headers()),
+            placeholder: record.placeholder,
+        }))
+    }
+
     async fn list(
         &self,
         req: Request<ListSecretsRequest>,
     ) -> Result<Response<ListSecretsResponse>, Status> {
         let r = req.into_inner();
-        let info = |name: &str| crate::secrets::service(name);
-        let secrets = self
+        let host = r.host.trim_end_matches('.').to_ascii_lowercase();
+        let mut secrets: Vec<StoredSecret> = self
             .d
             .list_secrets(&r.sandbox)
             .await?
             .into_iter()
-            .map(|(rec, service)| {
-                let svc = info(&service);
-                StoredSecret {
+            .filter_map(|(rec, service)| {
+                let svc = crate::secrets::service(&service);
+                if !host.is_empty() && !svc.is_some_and(|s| s.hosts.contains(&host.as_str())) {
+                    return None;
+                }
+                Some(StoredSecret {
                     sandbox_id: rec.as_ref().map(|r| r.id.clone()).unwrap_or_default(),
                     sandbox_name: rec.map(|r| r.name).unwrap_or_default(),
-                    hosts: svc
-                        .map(|s| s.hosts.iter().map(|h| (*h).to_owned()).collect())
-                        .unwrap_or_default(),
-                    env: svc
-                        .map(|s| s.env.iter().map(|h| (*h).to_owned()).collect())
-                        .unwrap_or_default(),
+                    hosts: svc.map(|s| strings(s.hosts)).unwrap_or_default(),
+                    env: svc.map(|s| strings(s.env)).unwrap_or_default(),
+                    headers: svc.map(|s| strings(s.headers)).unwrap_or_default(),
                     service,
-                }
+                    ..Default::default()
+                })
             })
             .collect();
+        for (rec, c) in self.d.list_custom_secrets(&r.sandbox)? {
+            if !host.is_empty() && !c.sends_to(&host) {
+                continue;
+            }
+            secrets.push(StoredSecret {
+                sandbox_id: rec.as_ref().map(|r| r.id.clone()).unwrap_or_default(),
+                sandbox_name: rec.map(|r| r.name).unwrap_or_default(),
+                service: c.name(),
+                hosts: c.hosts.iter().map(ToString::to_string).collect(),
+                headers: strings(&c.effective_headers()),
+                custom: true,
+                default_headers: c.headers.is_empty(),
+                env: vec![c.env],
+                placeholder: c.placeholder,
+            });
+        }
+        if !r.env_name.is_empty() {
+            secrets.retain(|s| s.env.contains(&r.env_name));
+        }
+        // Global first, then by sandbox; built-ins before custom secrets.
+        secrets.sort_by(|a, b| {
+            (
+                !a.sandbox_id.is_empty(),
+                &a.sandbox_name,
+                a.custom,
+                &a.service,
+            )
+                .cmp(&(
+                    !b.sandbox_id.is_empty(),
+                    &b.sandbox_name,
+                    b.custom,
+                    &b.service,
+                ))
+        });
         let services = crate::secrets::SERVICES
             .iter()
             .map(|s| ServiceInfo {
                 name: s.name.to_owned(),
-                hosts: s.hosts.iter().map(|h| (*h).to_owned()).collect(),
-                env: s.env.iter().map(|h| (*h).to_owned()).collect(),
+                hosts: strings(s.hosts),
+                env: strings(s.env),
             })
             .collect();
         Ok(Response::new(ListSecretsResponse { secrets, services }))
@@ -593,4 +913,8 @@ impl Secrets for Api {
         self.d.remove_secret(&r.service, &r.sandbox).await?;
         Ok(Response::new(RemoveSecretResponse {}))
     }
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
 }

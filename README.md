@@ -36,6 +36,10 @@ cd ~/code/myapp && sbx run claude .   # Claude Code, approval prompts off, safel
 That's it. The first run pulls and verifies the template, builds its disk and
 installs Claude Code. After that, `sbx run` is back in seconds.
 
+**Linux** (KVM, Linux 6.8 or later; Ubuntu, Debian, Fedora, RHEL; x86_64 and arm64): `.deb`,
+`.rpm` or tarball, then `systemctl --user enable --now sbxd`. See
+[docs/linux.md](docs/linux.md).
+
 > **v0.1.0 is a prerelease:** signed ad hoc and shipped through Homebrew only.
 > A Developer ID signed, notarized `.pkg` follows. Or build from source:
 > [docs/development.md](docs/development.md#build-and-run-from-source-macos-apple-silicon).
@@ -101,7 +105,8 @@ processes, `/tmp` and running containers intact.
 <td valign="top">
 
 **🧾 Tamper-evident audit log**<br>
-Every exec, secret, policy change and connection goes into a hash chain.
+Every command the agent runs, every secret, policy change and connection
+goes into a hash chain; `sbx activity -f` shows the commands live.
 `sbx audit verify` checks it, and you can ship a copy out over OpenTelemetry.
 
 </td>
@@ -142,15 +147,26 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | Do this | With |
 |---|---|
 | Start or reattach | `sbx run claude .` |
+| Dashboard: every sandbox, live CPU/memory, network log | `sbx` |
+| Reattach to an agent by name | `sbx attach myapp-claude` |
 | See what's running | `sbx ls` |
+| See how a sandbox was made | `sbx inspect myapp-claude` |
 | Run a command inside | `sbx exec myapp-claude -- npm test` |
 | Open a shell | `sbx shell myapp-claude` |
 | Pause and resume | `sbx stop myapp-claude` · `sbx start myapp-claude` |
+| Stop it when idle (saved; resumes on next start) | `sbx idle myapp-claude 30m` |
+| Snapshot it, roll it back | `sbx checkpoint myapp-claude before-refactor` · `sbx restore myapp-claude before-refactor` |
 | Throw it away | `sbx rm --force myapp-claude` |
 | Open a dev server port | `sbx port publish myapp-claude 3000` |
-| Allow a host | `sbx policy allow network api.example.com` |
+| Copy a policy to edit, make it the default | `sbx policy create mine --from balanced` · `sbx policy use mine --default` |
+| Allow a host | `sbx policy allow network --policy mine api.example.com` |
+| Start a sandbox on another policy | `sbx run claude . --policy deny-all` |
 | Watch the network | `sbx policy log -f` |
+| See every command the agent runs | `sbx activity myapp-claude -f` |
+| Read what a sandbox logged (boot, sbxd's events) | `sbx logs myapp-claude -f` |
+| Give an older sandbox the command monitor | `sbx stop myapp-claude` · `sbx upgrade myapp-claude` |
 | Store a key | `sbx secret set github` (or `gh auth token \| sbx secret set github`) |
+| Store a key for any API | `sbx secret set-custom --host api.example.com --env API_KEY` |
 | Check the audit trail | `sbx audit verify` |
 | Check the machine | `sbx doctor` |
 

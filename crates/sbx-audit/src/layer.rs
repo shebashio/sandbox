@@ -35,6 +35,7 @@ pub const AUDITED: &[&str] = &[
     "sandbox.agent",
     "sandbox.save_failed",
     "sandbox.resume_skipped",
+    "sandbox.upgrade",
     "secret.set",
     "secret.remove",
     "secret.remove_failed",
@@ -43,6 +44,11 @@ pub const AUDITED: &[&str] = &[
     "policy.reset",
     "policy.rule.add",
     "policy.rule.remove",
+    "policy.create",
+    "policy.delete",
+    "policy.default",
+    "policy.use",
+    "policy.migrate",
     "image.verified",
     "template.unverified",
     "port.publish",
@@ -52,6 +58,19 @@ pub const AUDITED: &[&str] = &[
     "gateway.inbound",
     "gateway.intercept",
     "gateway.secret",
+    "guest.exec",
+    "guest.exit",
+    "guest.activity_lost",
+    "guest.activity_unavailable",
+    // A sandbox lost its network, or a published port could not be had:
+    // shown by `sbx logs` next to the sandbox's lifecycle.
+    "gateway.stop",
+    "port.unavailable",
+    "sandbox.idle_stop",
+    "sandbox.idle_setting",
+    "sandbox.checkpoint",
+    "sandbox.restore",
+    "sandbox.checkpoint_remove",
 ];
 
 fn candidate(meta: &Metadata<'_>) -> bool {

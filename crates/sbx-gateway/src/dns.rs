@@ -275,7 +275,7 @@ impl FakeDns {
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use sbx_policy::{Decision, Preset};
+    use sbx_policy::{Decision, Preset, Scope};
 
     /// A query for `name` of type `qtype`, id 0x1234, RD set.
     pub(crate) fn query(name: &str, qtype: u16) -> Vec<u8> {
@@ -303,12 +303,26 @@ pub(crate) mod tests {
 
     fn policy() -> Policy {
         let mut p = Policy::init(Preset::DenyAll);
-        p.add(Decision::Allow, "github.com".parse().unwrap(), None)
-            .unwrap();
-        p.add(Decision::Allow, "*.example.com:443".parse().unwrap(), None)
-            .unwrap();
-        p.add(Decision::Deny, "bad.example.com".parse().unwrap(), None)
-            .unwrap();
+        p.create("test", "deny-all").unwrap();
+        p.set_default("test").unwrap();
+        p.add(
+            Decision::Allow,
+            "github.com".parse().unwrap(),
+            &Scope::Default,
+        )
+        .unwrap();
+        p.add(
+            Decision::Allow,
+            "*.example.com:443".parse().unwrap(),
+            &Scope::Default,
+        )
+        .unwrap();
+        p.add(
+            Decision::Deny,
+            "bad.example.com".parse().unwrap(),
+            &Scope::Default,
+        )
+        .unwrap();
         p
     }
 

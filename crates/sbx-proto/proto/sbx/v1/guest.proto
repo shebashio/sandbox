@@ -20,6 +20,13 @@ service Guest {
   // Write every dirty page to disk and return. sbxd calls it before saving
   // the VM, so the disks are whole even if the saved state is never resumed.
   rpc SyncDisks(SyncDisksRequest) returns (SyncDisksResponse);
+  // Raw CPU and memory counters, for live usage. Stateless: the caller
+  // takes the CPU share from the change between two samples.
+  rpc Stats(StatsRequest) returns (GuestStats);
+  // The command monitor: every program started in the guest and how it
+  // ended. Replays what the guest still holds after `after_seq`, then
+  // follows. Guests from before the monitor answer UNIMPLEMENTED.
+  rpc Activity(ActivityRequest) returns (stream ProcessEvent);
 }
 
 message HealthRequest {}
@@ -28,6 +35,18 @@ message HealthResponse {
   string version = 1;
   string kernel = 2;
   uint64 uptime_ms = 3;
+}
+
+message StatsRequest {}
+
+message GuestStats {
+  // From the aggregate `cpu` line of /proc/stat, in clock ticks since boot:
+  // time spent doing anything but idle and iowait, and all time.
+  uint64 cpu_busy_ticks = 1;
+  uint64 cpu_total_ticks = 2;
+  // From /proc/meminfo: MemTotal and MemAvailable.
+  uint64 mem_total_bytes = 3;
+  uint64 mem_available_bytes = 4;
 }
 
 message ShutdownRequest {}
@@ -70,3 +89,68 @@ message GuestMount {
 }
 
 message PrepareWorkspacesResponse {}
+
+message ActivityRequest {
+  // Replay events after this one. Ignored, and everything held replayed,
+  // when `boot_id` is not the guest's current boot.
+  uint64 after_seq = 1;
+  string boot_id = 2;
+}
+
+// One thing the command monitor saw.
+message ProcessEvent {
+  // Numbered from 1 on each boot. A gap is reported by a `lost` event.
+  uint64 seq = 1;
+  // Changes on every boot; a resumed guest keeps its boot.
+  string boot_id = 2;
+  // Guest wall-clock time, nanoseconds since the Unix epoch.
+  int64 unix_nanos = 3;
+  oneof kind {
+    ProcessExec exec = 4;
+    ProcessExit exit = 5;
+    ActivityLost lost = 6;
+  }
+  // Host API only: the sandbox (id) it happened in. Set by sbxd.
+  string sandbox = 7;
+}
+
+// A program started (a successful execve).
+message ProcessExec {
+  uint32 pid = 1;
+  uint32 ppid = 2;
+  // Real user id it runs as.
+  uint32 uid = 3;
+  // The session it belongs to: how its root was started ("agent", "exec",
+  // "shell"), or "system" for anything outside a session (dockerd,
+  // containers, the guest's own helpers).
+  string session = 4;
+  // The pid of the session's root process; 0 for "system".
+  uint32 session_pid = 5;
+  // The program's path.
+  string exe = 6;
+  // Its arguments, with secret-looking values replaced by "[redacted]".
+  repeated string argv = 7;
+  string cwd = 8;
+  // Arguments left out to keep the event small.
+  uint32 omitted_args = 9;
+}
+
+// A program that was started ended.
+message ProcessExit {
+  uint32 pid = 1;
+  // The `seq` of its exec event.
+  uint64 exec_seq = 2;
+  // Exit status when it exited normally.
+  int32 code = 3;
+  // Terminating signal number, 0 when it exited normally.
+  int32 signal = 4;
+  uint64 duration_ms = 5;
+}
+
+// Events the monitor could not keep.
+message ActivityLost {
+  uint64 count = 1;
+  // "kernel" (the audit backlog overflowed) or "buffer" (the guest's
+  // buffer overflowed before the host read it).
+  string reason = 2;
+}

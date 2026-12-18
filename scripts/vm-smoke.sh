@@ -7,10 +7,28 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-bin="${root}/target/${PROFILE:-debug}"
+target="${CARGO_TARGET_DIR:-${root}/target}"
+bin="${target}/${PROFILE:-debug}"
 guest="${root}/target/guest"
-for f in Image builder.img sbx-init; do
+# The guest follows the host's architecture (vz on Apple Silicon, kvm on
+# Linux arm64 or x86_64), and so does its kernel's file name.
+case "$(uname -m)" in
+  x86_64) arch=x86_64 kernel=vmlinux ;;
+  *) arch=aarch64 kernel=Image ;;
+esac
+if [[ "$(uname -s)" == Darwin ]]; then
+  owner() { stat -f %u "$1"; }
+  mode() { stat -f %Lp "$1"; }
+else
+  owner() { stat -c %u "$1"; }
+  mode() { stat -c %a "$1"; }
+fi
+for f in "${kernel}" builder.img sbx-init; do
   [[ -f "${guest}/${f}" ]] || { echo "missing ${guest}/${f}; run 'make guest' first" >&2; exit 1; }
+done
+# Host tools the checks use; without lsof a port check would pass vacuously.
+for t in curl git lsof python3; do
+  command -v "${t}" >/dev/null || { echo "missing ${t} on this host" >&2; exit 1; }
 done
 
 home="$(mktemp -d)"
@@ -32,7 +50,7 @@ trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; echo "--- sbxd log"; cat "${log}" >&2 || true; find "${SBX_HOME}" -name '*console.log' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; >&2; exit 1; }
 # Virtualization restores a saved VM only while the user's session is unlocked.
-session_locked() { [[ "$(ioreg -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]; }
+session_locked() { [[ "$(uname -s)" == Darwin && "$(ioreg -n Root -d1)" == *'"CGSSessionScreenIsLocked"=Yes'* ]]; }
 
 "${bin}/sbxd" --guest-dir "${guest}" --log-pretty >"${log}" 2>&1 &
 pid=$!
@@ -52,16 +70,21 @@ sbx policy check network github.com >/dev/null || fail "balanced does not allow 
 set +e; sbx policy check network example.com >/dev/null; code=$?; set -e
 [[ ${code} == 1 ]] || fail "check of a denied host exited ${code}, want 1"
 [[ "$(sbx policy check network 169.254.169.254:80 || true)" == *"always blocked"* ]] || fail "metadata not hard-denied"
+set +e; refused="$(sbx policy allow network example.com 2>&1)"; code=$?; set -e
+[[ ${code} != 0 && "${refused}" == *"built-in"* ]] || fail "a built-in default was edited: ${refused}"
+sbx policy create smoke --from balanced >/dev/null || fail "policy create"
+sbx policy use smoke --default >/dev/null || fail "policy use --default"
 sbx policy allow network example.com >/dev/null || fail "policy allow"
 sbx policy check network example.com >/dev/null || fail "allowed host still denied"
 sbx policy rm network --resource example.com >/dev/null || fail "policy rm"
-sbx policy ls | grep -q '^Preset: balanced' || fail "policy ls"
+sbx policy ls | grep -q '^Policy: smoke (custom, from balanced), the default' || fail "policy ls"
+sbx policy show | grep -q '^smoke \*' || fail "policy show"
 
 echo "==> run (pulls base, builds its disk, boots the VM)"
 start=$(date +%s)
 out="$(sbx run base "${work}" "${extra_ro}:/opt/extra:ro" "${extra_rw}" -- uname -sm < /dev/null)" || fail "run"
 echo "    ${out} (in $(( $(date +%s) - start ))s)"
-[[ "${out}" == "Linux aarch64" ]] || fail "unexpected uname: ${out}"
+[[ "${out}" == "Linux ${arch}" ]] || fail "unexpected uname: ${out}"
 
 name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
 id="$(sbx ls | awk 'NR>1 {print $2; exit}')"
@@ -136,7 +159,7 @@ python3 -m http.server "${port}" --bind 127.0.0.1 --directory "${work}" >/dev/nu
 http_pid=$!
 sleep 1
 [[ "$(gcurl "http://host.docker.internal:${port}/")" == *" 7" ]] || fail "host port reachable without a localhost rule"
-sbx policy allow network "localhost:${port}" >/dev/null || fail "policy allow localhost:${port}"
+sbx policy allow network --sandbox "${name}" "localhost:${port}" >/dev/null || fail "policy allow localhost:${port}"
 [[ "$(gcurl "http://host.docker.internal:${port}/")" == "200 0" ]] || fail "host port not reachable with a localhost rule"
 kill "${http_pid}" 2>/dev/null || true
 wait "${http_pid}" 2>/dev/null || true
@@ -188,9 +211,9 @@ sbx secret rm github 2>/dev/null || fail "secret rm"
 echo "==> ports"
 # A server in the guest on 0.0.0.0 (the template has none: build a tiny one
 # and run it from the shared workspace), published on an OS-picked host port.
-(cd "${root}" && cargo build -q -p sbx-init --example smoke_server --target aarch64-unknown-linux-musl) \
+(cd "${root}" && cargo build -q -p sbx-init --example smoke_server --target "${arch}-unknown-linux-musl") \
   || fail "building the guest test server"
-cp "${root}/target/aarch64-unknown-linux-musl/debug/examples/smoke_server" "${work}/smoke_server"
+cp "${target}/${arch}-unknown-linux-musl/debug/examples/smoke_server" "${work}/smoke_server"
 guest_server() {
   sbx exec -T "${name}" -- sh -c "setsid nohup '$(cd "${work}" && pwd -P)/smoke_server' 8080 from-guest-server >/dev/null 2>&1 &" < /dev/null
 }
@@ -233,9 +256,9 @@ echo from-host > "${work}/h.txt"
 [[ "$(sbx exec -T "${name}" -- cat h.txt < /dev/null)" == from-host ]] || fail "host write not visible in guest"
 sbx exec -T "${name}" -- sh -c 'echo from-guest > g.txt && echo more >> h.txt' < /dev/null || fail "guest write"
 [[ "$(cat "${work}/g.txt")" == from-guest && "$(tail -1 "${work}/h.txt")" == more ]] || fail "guest write not visible on host"
-[[ "$(stat -f %u "${work}/g.txt")" == "${uid}" ]] || fail "guest-created file not owned by the host user"
+[[ "$(owner "${work}/g.txt")" == "${uid}" ]] || fail "guest-created file not owned by the host user"
 sbx exec -T -u root "${name}" -- sh -c 'echo root > r.txt' < /dev/null || fail "root write"
-[[ "$(stat -f %u "${work}/r.txt")" == "${uid}" ]] || fail "root-created file owned by $(stat -f %u "${work}/r.txt") on the host"
+[[ "$(owner "${work}/r.txt")" == "${uid}" ]] || fail "root-created file owned by $(owner "${work}/r.txt") on the host"
 echo ro > "${extra_ro}/ro.txt"
 [[ "$(sbx exec -T "${name}" -- cat /opt/extra/ro.txt < /dev/null)" == ro ]] || fail "read-only extra not readable"
 set +e; sbx exec -T -u root "${name}" -- sh -c 'echo x > /opt/extra/new' < /dev/null 2>/dev/null; code=$?; set -e
@@ -257,17 +280,74 @@ grep -q " /home ext4" <<<"${mounts}" || fail "/home not on the state disk"
 sbx exec -T -u root "${name}" -- sh -c 'echo kept > /root/marker && echo kept > /var/lib/docker/marker' < /dev/null || fail "write state"
 sbx exec -T "${name}" -- sh -c 'echo kept > ~/marker' < /dev/null || fail "write agent home"
 
+echo "==> command monitor"
+[[ "$(sbx inspect --json "${name}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["monitor"])')" == on ]] \
+  || fail "command monitor not on: $(sbx inspect "${name}" | grep -i monitor)"
+token="smoke$RANDOM$RANDOM"
+sbx exec -T "${name}" -- sh -c "ls /tmp >/dev/null; env false; /bin/echo --password=${token} >/dev/null; curl -sS -m 3 -H 'Authorization: Bearer ${token}' https://smoke.invalid/ 2>/dev/null; uname -m >/dev/null" < /dev/null \
+  || fail "exec for the monitor"
+activity_has() { sbx activity "${name}" --json -n 1000 | python3 -c "$1" "${token}"; }
+for _ in $(seq 20); do activity_has '
+import json, sys
+ev = [json.loads(l) for l in sys.stdin]
+assert any(e["kind"] == "exec" and e["argv"][:1] == ["curl"] for e in ev)
+' 2>/dev/null && break; sleep 0.25; done
+activity_has '
+import json, sys
+token = sys.argv[1]
+raw = sys.stdin.read()
+assert token not in raw, "a redacted value reached the host"
+ev = [json.loads(l) for l in raw.splitlines()]
+execs = {e["seq"]: e for e in ev if e["kind"] == "exec"}
+def ran(prog):
+    found = [e for e in execs.values() if e["argv"][:1] == [prog]]
+    assert found, (prog, "not recorded", [e["argv"] for e in execs.values()])
+    return found[-1]
+ls = ran("ls")
+assert ls["session"] == "exec" and ls["session_pid"] > 0 and ls["cwd"], ls
+ends = {e["exec_seq"]: e for e in ev if e["kind"] == "exit"}
+f = ran("false")
+assert ends.get(f["seq"], {}).get("code") == 1, ("false did not exit 1", ends.get(f["seq"]))
+env = ran("env")
+assert env["pid"] == f["pid"] and env["seq"] not in ends, ("env did not become false in place", env, f)
+assert ran("/bin/echo")["argv"][1] == "--password=[redacted]", ran("/bin/echo")["argv"]
+assert any("Bearer [redacted]" in a for a in ran("curl")["argv"]), ran("curl")["argv"]
+# The last command of sh -c runs in the process of the shell, and its exit
+# is its own even when it is seen before its exec.
+u = ran("uname")
+assert u["session"] == "exec" and ends.get(u["seq"], {}).get("code") == 0, ("uname", u, ends.get(u["seq"]))
+' || fail "sbx activity: $(sbx activity "${name}" -n 30)"
+[[ "$(sbx activity "${name}" --failed)" == *" false"* ]] || fail "activity --failed does not list false"
+if find "${SBX_HOME}" -name '*console.log' -exec grep -lE 'cannot lock the audit|command monitor unavailable|cannot add the exec rule' {} + | grep -q .; then
+  fail "the guest monitor did not start cleanly"
+fi
+
 echo "==> stop / start / rm"
-# A plain stop saves the VM; start resumes it, memory (tmpfs) and all.
+# A plain stop saves the VM; start resumes it, memory (tmpfs) and all. The vz
+# driver always can; kvm only where virtiofsd can hand its state over.
+saves=1
+if [[ "$(uname -s)" != Darwin ]] && ! sbx doctor 2>/dev/null | grep -q 'resumes where it was'; then
+  # CI sets SBX_SMOKE_REQUIRE_RESUME=1 so that a host losing resume support
+  # fails instead of quietly checking the cold boot.
+  [[ "${SBX_SMOKE_REQUIRE_RESUME:-0}" != 1 ]] || fail "resume required, but sbx doctor says this host cannot resume: $(sbx doctor 2>&1)"
+  saves=0
+fi
 sbx exec -T "${name}" -- sh -c 'echo resumed > /tmp/resume-marker' < /dev/null || fail "writing the tmpfs marker"
 sbx stop "${name}" | grep -q stopped || fail "stop"
-[[ -f "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "stop did not save the VM"
+if (( saves )); then
+  # A file (vz) or a directory (kvm).
+  [[ -e "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "stop did not save the VM"
+fi
 [[ "$(sbx port ls "${name}")" == *"127.0.0.1:${fixed}->8080/tcp4  inactive"* ]] || fail "published port not kept (inactive) while stopped"
 set +e; curl -sS -m 5 -o /dev/null "http://127.0.0.1:${fixed}/" 2>/dev/null; code=$?; set -e
 [[ ${code} == 7 ]] || fail "a stopped sandbox's port still answers (curl exit ${code})"
 sbx start "${name}" >/dev/null || fail "restart"
 start_mode() { grep 'sandbox.start' "${log}" | tail -1 | sed $'s/\x1b\\[[0-9;]*m//g' | grep -o 'mode="[a-z]*"'; }
-if session_locked; then
+if (( ! saves )); then
+  echo "    this host's virtiofsd cannot hand its state over: checking a cold boot instead of a resume"
+  [[ "$(start_mode)" == 'mode="boot"' ]] || fail "start without resume support: $(start_mode)"
+  guest_server || fail "restarting the guest server"
+elif session_locked; then
   # Virtualization decrypts a saved VM with a Secure Enclave key that only
   # works while the session is unlocked: start falls back to a cold boot.
   echo "    screen locked: checking the cold-boot fallback instead of a resume"
@@ -279,6 +359,16 @@ else
   [[ "$(sbx exec -T "${name}" -- cat /tmp/resume-marker < /dev/null)" == resumed ]] || fail "guest memory not restored"
 fi
 [[ ! -e "${SBX_HOME}/sandboxes/${id}/vm.state" ]] || fail "saved VM kept after resuming"
+# The monitor picks up where it was: new programs, and nothing twice.
+sbx exec -T "${name}" -- uname -n < /dev/null >/dev/null || fail "exec after restart"
+for _ in $(seq 20); do sbx activity "${name}" -n 5 | grep -q 'uname -n' && break; sleep 0.25; done
+sbx activity "${name}" --json -n 4000 | python3 -c '
+import json, sys
+ev = [json.loads(l) for l in sys.stdin]
+keys = [(e["boot_id"], e["seq"]) for e in ev]
+assert len(keys) == len(set(keys)), "an event was delivered twice"
+assert any(e["kind"] == "exec" and e["argv"] == ["uname", "-n"] for e in ev), "nothing recorded after restart"
+' || fail "activity after restart"
 # The guest server kept running through the save; the new gateway reaches it.
 [[ "$(hcurl "http://127.0.0.1:${fixed}/")" == from-guest-server ]] || fail "published port not back after resume"
 [[ "$(sbx exec -T "${name}" -- curl -sS -m 10 -o /dev/null -w '%{http_code}' https://github.com < /dev/null)" == 200 ]] \
@@ -335,10 +425,10 @@ echo "==> audit"
 sbx audit verify | grep -q '^audit log intact' || fail "audit verify: $(sbx audit verify 2>&1)"
 audit="${SBX_HOME}/audit/audit.jsonl"
 for kind in daemon.start policy.init sandbox.create image.verified sandbox.exec sandbox.stop \
-  sandbox.start secret.set secret.remove gateway.conn port.publish sandbox.remove; do
+  sandbox.start secret.set secret.remove gateway.conn port.publish sandbox.remove guest.exec guest.exit; do
   grep -q "\"kind\":\"${kind}\"" "${audit}" || fail "no ${kind} in the audit log"
 done
 grep -q "${fake}" "${audit}" && fail "the secret value is in the audit log"
-[[ "$(stat -f %Lp "${audit}")" == 600 ]] || fail "audit log is not owner-only"
+[[ "$(mode "${audit}")" == 600 ]] || fail "audit log is not owner-only"
 
 echo "PASS"

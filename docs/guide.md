@@ -17,20 +17,44 @@ sbx doctor
 
 `sbx daemon install --print` shows the agent's plist without installing it;
 `sbx daemon uninstall` stops and removes it (`brew services start sbx` is the
-Homebrew equivalent). The agent runs only in your logged-in GUI session,
+Homebrew equivalent). Running `sbx daemon install` again replaces a running
+sbxd, for example with a new build: it waits for the old one to save its
+running sandboxes and exit (launchd allows it 5 minutes), loads the new one,
+and returns once it answers, so the next `sbx` command finds it up. Sandboxes
+that were running come back stopped; `sbx start` resumes them from where they
+were. The agent runs only in your logged-in GUI session,
 where sbxd can use your keychain and resume saved VMs. To remove the `.pkg`:
 `sbx daemon uninstall`, then `sudo rm /usr/local/bin/sbx /usr/local/bin/sbxd /usr/local/bin/git-remote-sbx`,
 `sudo rm -r /usr/local/share/sbx` and `sudo pkgutil --forget io.shebash.sbx`.
 Your sandboxes stay in `~/Library/Application Support/sbx` until you delete it.
+
+On Linux, `sbx daemon install` writes a systemd user unit,
+`~/.config/systemd/user/sbxd.service`, enables it and (re)starts it; its log
+is the journal (`journalctl --user -u sbxd`), and systemd allows sbxd 5
+minutes to stop its sandboxes. A user's units run while they are logged in:
+on a server, or to keep sandboxes running after you log out, run `sudo
+loginctl enable-linger $USER` (`install` reminds you when lingering is off).
+State lives in `~/.local/share/sbx`.
+
+Linux sandboxes run on Cloud Hypervisor with KVM: you need access to
+`/dev/kvm` (`sudo usermod -aG kvm $USER`, then log in again) and the
+`cloud-hypervisor` and `virtiofsd` helpers, which the Linux packages put in
+`<prefix>/libexec/sbx` (`SBX_CH` and `SBX_VIRTIOFSD` point at others).
+`sbx doctor` checks all of it and names the fix. Everything runs as you, never
+root: the VMM is confined with Landlock to its own sandbox's files (on Linux
+6.2 or later; before that it has its seccomp filter only), and virtiofsd to
+the shared folder.
 
 ## Everyday commands
 
 ```bash
 sbx run base ~/code/myproject                 # create or resume, boot, open a shell
 sbx ls
+sbx inspect myproject-base                    # how it was made, what can change; --json
 sbx exec myproject-base -- uname -a
 sbx exec -u root myproject-base -- id
 sbx shell myproject-base
+sbx activity myproject-base -f                # every program it runs, live
 sbx stop myproject-base                       # saves the VM; sbx start resumes it
 sbx rm myproject-base                         # deletes its disks; --force if running
 # extra workspaces: PATH[:TARGET][:ro]
@@ -39,7 +63,128 @@ sbx run base ~/code/myproject ~/code/lib:ro ~/data:/opt/data
 
 `sbx run` in the same folder resumes the same sandbox (its id is a hash of the
 workspace path and template). Its name is `<folder>-<template>` unless you
-pass `--name`.
+pass `--name`. `sbx attach NAME` reattaches to a sandbox's agent from anywhere,
+starting it first if it is stopped.
+
+`sbx inspect NAME` shows how a sandbox was made and what still applies to it.
+Each section says whether it can change:
+
+| Section | Shows | Can change? |
+|---|---|---|
+| Sandbox | name, id, state, template, image digest, driver, age | — |
+| Resources | CPUs, memory | no: fixed when the sandbox is made |
+| Workspace | path, mounted or cloned, extra mounts and their modes | no: fixed when the sandbox is made |
+| Ports | published ports and their state | yes: `sbx port` |
+| Network | the policy it uses (built-in or custom, and what a custom one was copied from), that policy's rule count, this sandbox's own rules | yes: `sbx policy use NAME --sandbox NAME`, and `sbx policy allow\|deny --sandbox` for its own rules |
+| Secrets | services stored for it or for all sandboxes; a global one it overrides is marked | yes: `sbx secret` |
+| Monitor | whether the [command monitor](#command-monitor) records what it runs | yes: `sbx upgrade` for a sandbox whose guest predates it |
+
+Secret values are never shown. `--json` prints the same as JSON.
+
+## Dashboard
+
+`sbx` with no command, in a terminal, opens a live dashboard. So does `sbx tui`.
+It works like k9s. A banner at the top shows how many sandboxes run, their CPU
+and memory, the default policy and how many custom ones there are, and the
+version (it gives its room to the lists
+on a terminal under 26 rows). Below it, `tab` moves between five tabs, and
+each tab starts as a list:
+
+- **Sandboxes**: name, state, agent, vCPUs, CPU and memory now, published
+  ports, network policy (`none` in red: no network), workspace and age. `/`
+  matches the policy too, so `/strict` lists the sandboxes on `strict`.
+- **Network**: the network log as it happens.
+- **Activity**: every program the sandboxes ran, the latest first, from the
+  [command monitor](#command-monitor): time, sandbox, session, user, exit,
+  how long it took and the command line. `enter` opens one: its full argv,
+  working directory, executable, pids and how it ended.
+- **Policy**: the [egress policies](#egress-policy): the built-ins, then
+  yours, with what each was copied from, its rule count, the sandboxes that
+  use it and which is the default (`*`). `enter` lists a policy's rules (id,
+  allow or deny, resource, copied or added, and scope), then the own rules of
+  the sandboxes that use it; `enter` again opens one rule.
+- **Secrets** ([below](#secrets)): what is stored, for which sandbox, and the
+  env vars and hosts each one covers (for a custom secret, also its headers
+  when they are not the defaults). Values are never shown.
+
+`enter` opens the selected row and `esc` comes back to the list (on the Policy
+tab, one level at a time: rule, rules, policies). While a row is open, ↑↓ do
+nothing, so a key never moves on to another row unseen; the tab line shows
+what is open. `/` filters the list: rows narrow as you type
+(any field, any case), `enter` keeps the filter and `esc` clears it. Each tab
+keeps its own filter, and keys only ever act on a row the filter shows.
+
+| Key | Sandboxes | Network | Activity | Policy | Secrets |
+|---|---|---|---|---|---|
+| `↑↓` / `jk`, `home` / `end` | select a sandbox | select a connection | select a program | select a policy, or a rule | select a secret |
+| `enter` | open its details | open the connection | open the program | open the policy's rules, then a rule | open the secret |
+| `esc` | back to the list, then clear the filter | same | same | same, then back to the policies | same |
+| `/` | filter | filter | filter | filter | filter |
+| `a` | attach to its agent (starts it if needed) | allow that host (see below) | | in a custom policy: allow hosts you type | |
+| `b` | | block that host (see below) | | in a custom policy: block hosts you type | |
+| `x` | open a shell (starts it if needed) | | | | |
+| `s` | start or stop it | | | | |
+| `c` | create a sandbox (agent, workspace, name, policy, clone), then attach | | | | |
+| `n` | | | | new policy, a copy of the selected one | store a secret |
+| `d` | | | | make the selected policy the default, after a yes | |
+| `e` | | | | | replace its value |
+| `r` | remove it, after a yes (stops it first) | | | delete the policy, or remove the rule, after a yes | remove it, after a yes |
+| `tab` | next tab | next tab | next tab | next tab | next tab |
+| `?` | every key | every key | every key | every key | every key |
+| `q`, `ctrl-c` | quit after a yes; sandboxes keep running | | | | |
+
+On the Activity tab, `/` matches the sandbox, session, user, command and
+working directory, and also `running` or `failed`, so `/failed` lists only
+what exited non-zero or was killed. The tab holds the last 2000 programs.
+
+On the Policy tab, `n` asks for a name (lowercase letters, digits and dashes)
+and, with ←→, the policy to copy; it starts at the one selected. In a custom
+policy's rules, `a` and `b` ask for hosts, in the syntax
+`sbx policy allow network` takes (several at once, separated by commas or
+spaces), and add them to that policy. A built-in's rules are read-only: `a`,
+`b` and `r` say so, and `n` on the list copies it. A sandbox's own rule,
+listed under its policy, can be removed with `r` even under a built-in.
+`r` on the list deletes a custom policy only when it is not the default and
+no sandbox uses it; otherwise it says which.
+
+On the Network tab, `a` and `b` turn the selected connection's host into a
+rule. When the sandbox it came from uses a custom policy, the rule goes into
+that policy; under a built-in, it becomes a rule of that sandbox's own. The
+confirm says which.
+
+`n` asks for the service, the scope and the value. The scope starts at the
+sandbox selected on the Sandboxes panel; ←→ changes it, with "all sandboxes"
+as the last choice, shown as "global (all sandboxes)" like `sbx secret ls` shows "(global)". The value shows only as dots. `ctrl-u` clears the field
+the cursor is on, and `esc` drops the whole form.
+
+The last service choice, "other API (custom)", stores a
+[custom secret](#custom-secrets), like `sbx secret set-custom`. It adds three
+fields: the variable the sandbox sees (Env), the hosts the value is sent to,
+separated by commas or spaces, and the headers to send it in (leave Headers
+blank for the defaults). `e` on a custom secret opens it with its hosts and
+headers filled in. Storing it again needs the value again, and keeps the
+placeholder the sandbox already has.
+
+`enter` on a sandbox opens its details in place of the list: everything
+`sbx inspect` shows, plus its CPU and memory right now. Each section says
+whether it is fixed at creation or changeable, and where to change it. There,
+`a`, `x`, `s` and `r` act on that sandbox as on the list, ↑↓ selects a
+published port, `A` lists what it ran (the Activity tab, filtered to it),
+`p` publishes a new one (`8080:3000`, or `3000` to let the OS
+pick the host port) and `u` unpublishes the selected one after a yes. `P`
+picks another egress policy for it; after a yes, its new connections follow
+that policy at once (open ones are not re-checked). `L` opens its
+[logs](#logs), live, in a view that ↑↓, PgUp/PgDn, Home and End scroll
+(End follows the newest again); `esc` comes back to the details. Every
+key there goes to the sandbox you opened, even if the list behind it moves.
+PgUp/PgDn scroll it on a short terminal, and `esc` goes back.
+
+When you attach, open a shell or create a sandbox, the dashboard hands the
+terminal over. You get exactly what `sbx attach`, `sbx shell` or `sbx run`
+would give you. When that session ends, the dashboard comes back.
+
+CPU and memory come from the guest. Sandboxes made before this guest version
+show `—` until their template is rebuilt.
 
 ## Workspaces
 
@@ -83,14 +228,15 @@ sbx run gemini .               # Gemini CLI (secret: google)
 VM only sees a placeholder). Without one, it offers its own sign-in (Claude
 subscription or Console, ChatGPT, Google): open the link it prints in your
 Mac's browser and paste the code back. The sign-in token is then kept on the
-sandbox's state disk, inside the VM. The `balanced` preset allows each
-agent's sign-in hosts (`platform.claude.com`, `claude.ai`, `auth.openai.com`,
-`chatgpt.com`, `oauth2.googleapis.com`, `cloudcode-pa.googleapis.com`, …).
-A policy made from an older `balanced` lacks them, and Claude Code then stops
-at "Unable to connect to Anthropic services". Allow them once:
+sandbox's state disk, inside the VM. The built-in `balanced` policy allows
+each agent's sign-in hosts (`platform.claude.com`, `claude.ai`,
+`auth.openai.com`, `chatgpt.com`, `oauth2.googleapis.com`,
+`cloudcode-pa.googleapis.com`, …). A custom policy copied from an older
+`balanced` lacks them, and Claude Code then stops at "Unable to connect to
+Anthropic services". Allow them in it once:
 
 ```bash
-sbx policy allow network platform.claude.com,claude.ai,claude.com,mcp-proxy.anthropic.com,code.claude.com
+sbx policy allow network --policy NAME platform.claude.com,claude.ai,claude.com,mcp-proxy.anthropic.com,code.claude.com
 ```
 
 The CLIs are not in the image. The first `sbx run` in a sandbox installs the
@@ -111,7 +257,7 @@ the agent's group, so `docker`, `docker compose` and `docker buildx` work
 without sudo; images and volumes live in `/var/lib/docker` on the state disk.
 Containers' traffic leaves through the sandbox's gateway like everything
 else, so the egress policy applies to them and to image pulls (the balanced
-preset allows Docker Hub, ghcr.io, cgr.dev, quay.io and public.ecr.aws). The
+policy allows Docker Hub, ghcr.io, cgr.dev, quay.io and public.ecr.aws). The
 host's Docker is never reachable. Engine log: `sbx exec -u root <sbx> -- cat
 /var/log/dockerd.log`.
 
@@ -198,8 +344,13 @@ digest is recorded on the sandbox (`image`).
 `sbx stop` saves the running VM (memory and devices) next to its disks and
 `sbx start` resumes it where it was, in well under a second: processes,
 `/tmp` and running containers carry on. The saved state is about the size of
-the guest memory in use, owner-only, encrypted by Virtualization.framework
-with a key held in this Mac's Secure Enclave, and used once. sbxd boots from
+the guest memory in use, owner-only, and used once. On macOS
+Virtualization.framework encrypts it with a key held in this Mac's Secure
+Enclave. On Linux it needs a virtiofsd that can hand its state over (the one
+the packages ship; `sbx doctor` says under `resume`): programs with files
+open in the workspace carry on too, and a file you deleted on the host
+meanwhile just fails for the guest. Without it, `sbx stop` shuts the guest
+down cleanly and `sbx start` boots. sbxd boots from
 the disks instead when the VM changed since the save (new sbxd, kernel or
 resources), when the restore fails, or when the screen is locked (the
 Secure Enclave key is usable only while you are logged in and unlocked).
@@ -207,23 +358,130 @@ Before saving, the guest flushes its disks, so nothing on disk depends on the
 saved state. `sbx stop --force` pulls the plug and saves nothing. After a
 resume, connections that went through the gateway are reset.
 
-## Egress policy
+## Idle auto-stop
 
-Sandboxes are deny-by-default on the network, as in Docker Sandboxes. Pick a
-preset once (`sbx run` asks on a terminal):
+sbxd can stop a sandbox nobody is using, saving it exactly as `sbx stop`
+does, so the next `sbx start`, `attach` or `run` resumes it where it was.
+It is off unless you turn it on:
 
 ```bash
-sbx policy init balanced     # or allow-all, deny-all
-sbx policy allow network api.example.com,**.example.org:443
-sbx policy deny network --sandbox myproject-base github.com:22
-sbx policy check network example.com   # exit 1 when denied
-sbx policy ls
+sbx run claude . --idle-stop 30m     # when the sandbox is made
+sbx idle myapp-claude 2h             # later: a period (90s, 30m, 2h, 1h30m, 1d)
+sbx idle myapp-claude off            # never, whatever the daemon default
+sbx idle myapp-claude default        # follow the daemon default
+sbx idle myapp-claude                # show it
+sbxd --idle-stop 1h                  # daemon default (or SBX_IDLE_STOP=1h)
 ```
 
-Deny beats allow. Private networks, the host, link-local and cloud metadata
-are blocked under every preset. The `balanced` list is in
-`crates/sbx-policy/src/presets.rs`. Changes apply to the next DNS lookup and
-connection in every running sandbox.
+Periods run from 1 minute to 30 days. The setting is kept with the sandbox
+across stops and daemon restarts; changing it starts the idle clock over.
+
+A sandbox counts as **in use**, and is not stopped, while any of these keeps
+happening:
+
+- an exec stream is open through sbxd: `sbx run`, `attach`, `exec`, `shell`,
+  or the dashboard's shell. Its end counts too.
+- its guest uses more than 5% of one CPU between two checks (every 30 s).
+  A guest that does not report its CPU, or does not answer in time, counts as
+  busy.
+- the gateway finishes an outbound connection it allowed, or a connection
+  arrives on one of its published ports.
+- it starts, or its idle setting changes.
+
+It is stopped once the last of these is older than its period. Refused
+lookups and connections do not count: something retrying a blocked host is
+not someone using the sandbox. A single connection held open with no CPU
+use, no session and nothing finishing is not seen until it ends; agents run
+inside an exec session, so this matters only for background processes.
+
+`sbx inspect` and the dashboard's details show the period and where it comes
+from, and while the sandbox runs, how long until it would stop (or that a
+session is open). Each stop is an audited `sandbox.idle_stop` event with how
+long it was idle; setting changes are audited as `sandbox.idle_setting`.
+
+## Checkpoints
+
+A checkpoint is a snapshot of a stopped sandbox you can roll it back to:
+before you let an agent loose on a big refactor, say.
+
+```bash
+sbx stop myproject-claude
+sbx checkpoint myproject-claude "before refactor"   # label optional
+sbx checkpoint ls myproject-claude                  # id, age, size, saved VM, label
+sbx restore myproject-claude "before refactor"      # id, unique id prefix, or label
+sbx checkpoint rm myproject-claude 3f9a             # same
+```
+
+A checkpoint holds the sandbox's root disk and [state disk](#state-disk)
+(so `/root`, `/home` and Docker's images and containers too) and, if the
+sandbox was stopped with a [saved VM](#stop-and-fast-resume), that as well.
+`sbx restore` puts all of it back, and the next start resumes where the
+checkpoint was taken; a checkpoint without a saved VM throws away the one the
+sandbox has (it belongs to the disks being replaced) and the next start boots.
+A restored saved VM is checked like any other: if sbxd, the kernel or the
+sandbox's resources changed since, it boots instead. The checkpoint itself
+stays, so you can restore it again.
+
+Both commands refuse a running sandbox: stop it first. The disks are cloned
+(APFS copy-on-write), so a checkpoint is instant whatever the disk's size and
+takes space only as the sandbox and the checkpoint drift apart; `SIZE` in
+`sbx checkpoint ls` counts the blocks the clone shares with the sandbox, so
+the space it really costs is at most that. Checkpoints live in the sandbox's
+directory (`sandboxes/<id>/checkpoints/`) and `sbx rm` deletes them with it.
+
+Not in a checkpoint: the workspace (a mounted folder is your files on the
+host; a `--clone` workspace lives on the state disk, so it is), the
+sandbox's settings (ports, policy, secrets), and anything outside the VM.
+Ids are made by sbxd; a label is free text (up to 200 characters, no control
+characters) and is only ever data. Creating, restoring and removing one are
+audited (`sandbox.checkpoint`, `sandbox.restore`,
+`sandbox.checkpoint_remove`).
+
+## Egress policy
+
+Sandboxes are deny-by-default on the network, as in Docker Sandboxes. Rules
+live in named policies, and each sandbox uses one. Three are built in and
+read-only: `allow-all`, `balanced` and `deny-all`. They change only when sbx
+does. To change one, copy it: the copy is yours, starts with every rule the
+original has now, and does not follow later sbx updates.
+
+Choose the default once (`sbx run` asks on a terminal). Sandboxes get it when
+made without `--policy`:
+
+```bash
+sbx policy init balanced                     # the default: allow-all, balanced or deny-all
+sbx policy create work --from balanced       # a copy you can edit
+sbx policy use work --default                # new sandboxes, and those never given one, use it
+sbx policy allow network api.example.com,**.example.org:443   # into the default (work)
+sbx policy allow network --policy work example.net            # into a named policy
+sbx run claude . --policy deny-all           # this sandbox starts with deny-all
+sbx policy use work --sandbox myproject-claude                # swap one sandbox's policy
+sbx policy deny network --sandbox myproject-base github.com:22   # one sandbox's own rule
+sbx policy check network example.com         # exit 1 when denied
+sbx policy show                              # every policy, the default (*), who uses each
+sbx policy show work                         # one policy's rules
+sbx policy ls myproject-claude               # what is in force for one sandbox
+sbx policy delete work                       # only when it is not the default and unused
+```
+
+`allow`, `deny` and `rm` change the default policy unless given `--policy` or
+`--sandbox`; when the default is a built-in they refuse and say how to copy
+it. A sandbox's own rules (`--sandbox`) sit on top of whichever policy it
+uses. Deny beats allow. Private networks, the host, link-local and cloud
+metadata are blocked under every policy. The `balanced` list is in
+`crates/sbx-policy/src/presets.rs`. Rule changes and swaps apply to the next
+DNS lookup and connection in every running sandbox; connections already open
+are not re-checked.
+
+`sbx policy reset` forgets the default, which sandbox uses which policy, and
+every sandbox's own rules; sandboxes then have no network until a default is
+chosen again. Custom policies are kept: delete them with `sbx policy delete`.
+
+A `policy.json` from before named policies is converted when sbxd starts,
+with the same verdicts as before. A preset left as it was becomes that
+built-in as the default. A preset with rules added to it, or with any of its
+rules removed, becomes a custom policy called `custom`, copied from that
+preset, and the default.
 
 Inside a sandbox, only TCP gets out, and only where the policy says:
 
@@ -302,15 +560,187 @@ cannot be bounced into a query string or a header the service echoes.
 `sbx policy log` shows which secrets each connection used (names only), and
 `set`/`rm` apply to the next request in running sandboxes.
 
+### Custom secrets
+
+For any other API, `sbx secret set-custom` stores a secret bound to the hosts,
+variable and headers you name (experimental, as in Docker Sandboxes):
+
+```bash
+printf '%s' "$API_KEY" | sbx secret set-custom \
+    --host api.example.com --host uploads.example.com \
+    --env API_KEY --header X-Api-Key --value-stdin
+sbx secret set-custom --sandbox myproject-base \
+    --host npm.pkg.github.com --env NODE_AUTH_TOKEN   # prompts, input hidden
+sbx secret ls --host api.example.com     # also --env-name API_KEY, --sandbox
+sbx secret rm custom:API_KEY             # the name `ls` shows
+```
+
+- `--host` (repeatable) takes the network-rule host syntax: `api.example.com`,
+  `*.example.com` (one label), `**.example.com` (any depth). A bare `**`, a
+  whole top-level domain (`*.com`), IP addresses and ports other than 443 are
+  refused: the value is sent by host name over HTTPS only.
+- `--env` is the variable that holds the placeholder (`sbx-cs-` and 32 random
+  hex digits) in the sandbox. It cannot be a built-in service's variable
+  (`GH_TOKEN`, `OPENAI_API_KEY`, …; use `sbx secret set` for those) or one of
+  the CA variables.
+- `--header` (repeatable) names the request headers the value may be sent in.
+  Without it: `Authorization`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`,
+  `Private-Token`, `X-Goog-Api-Key`, `DD-API-KEY` (Docker's default list).
+  Headers HTTP or the gateway control (`Host`, `Content-Length`, …) are
+  refused.
+- The value comes from `--value-stdin` or a hidden prompt, and must be at
+  least 8 characters. There is no `--value`: it would land in shell history.
+- A secret never opens a host. Sandboxes still reach only what the
+  [egress policy](#egress-policy) allows, so a secret for a blocked host is
+  never used. `set-custom` warns when the policy blocks any of its hosts for
+  the secret's scope, and prints the `sbx policy allow network` command that
+  would allow them. A wildcard is checked with one host under it.
+- One custom secret per variable and scope. Setting it again needs `--force`
+  and keeps the placeholder, so running processes go on working; change its
+  hosts or headers that way too. A sandbox's own wins over a global one for the
+  same variable.
+
+The placeholder is replaced in the bound headers (raw, after `Bearer`, or
+inside `Basic`) of requests to the bound hosts only; anywhere else it is
+refused with a 403, as for services. The value is kept like a service's
+(keychain account `global/custom:API_KEY`); the record (hosts, variable,
+headers, placeholder, never the value) is `$SBX_HOME/custom-secrets.json`
+(0600). Not supported yet: Docker's `--ref`/`--command` sources, changing
+headers without re-entering the value (`--placeholder`), and plaintext HTTP
+(`secret.allowPlaintextHTTP`).
+
 The CA's key is `$SBX_HOME/sandboxes/<id>/ca.key` (0600) and never leaves the
-host. Not covered yet: secrets for services outside the list, responses that
-echo the real value back, and HTTP/2 to intercepted hosts (ALPN offers
+host. Not covered yet: responses that echo the real value back, and HTTP/2 to intercepted hosts (ALPN offers
 HTTP/1.1 only, which every listed API accepts).
+
+## Command monitor
+
+Every program started inside a sandbox is recorded: what ran, from where, by
+whom and how it ended. That covers the agent and every tool it calls, `sbx
+exec` and `sbx shell`, and Docker containers too, down to a one-millisecond
+`true`.
+
+```bash
+sbx activity myapp-claude            # the last 200 programs
+sbx activity myapp-claude -f         # and follow
+sbx activity --failed                # every sandbox: only what failed
+sbx activity myapp-claude --session agent --json -n 1000
+```
+
+```text
+TIME       SANDBOX       SESSION    USER   EXIT  TOOK  COMMAND
+14:02:11Z  myapp-claude  agent:412  agent  0     0.3s  git status --short
+14:02:12Z  myapp-claude  agent:412  agent  1     2.1s  npm test
+14:02:20Z  myapp-claude  exec:907   root   -     -     sh -c 'tail -f /var/log/app.log'
+```
+
+The **session** says what started it: `agent` is the agent and everything it
+runs, `exec` an `sbx exec`, `shell` an `sbx shell`, each with the pid of the
+program that began it. `system` is everything else in the guest, such as
+`dockerd` and the programs in your containers. **USER** is `agent` for the
+agent's own user, `root`, or a uid. An exit of `-` means still running; a
+program killed by a signal shows the signal (`SIGKILL`).
+
+`--json` prints one object per program with every field: the full argv, the
+working directory, the executable, pid and parent pid. `-f` prints each
+program as it starts, then again when it ends.
+
+**How it works.** The guest's init (PID 1) asks the Linux kernel's audit
+subsystem for every `execve`, so the arguments are captured by the kernel at
+the moment of the exec, not read back later. It then locks the audit
+configuration until the next boot: root inside the sandbox (the agent has
+`sudo`) can neither remove the rule nor switch auditing off. Fork and exit
+events from the kernel give each program its session and its exit status.
+
+**Secrets stay in the guest.** Environment variables are never recorded.
+Before an argument leaves the guest, the values of options and `key=value`
+pairs named like a password, token, secret or API key are replaced with
+`[redacted]`, and so are `Bearer` credentials and values in known token
+formats (`sk-…`, `ghp_…`, `github_pat_…`, `glpat-…`, `xox?-…`, `AKIA…`). Very
+long command lines are cut at 4 KiB, with a count of what was cut.
+
+**Where it goes.** sbxd keeps the last 4096 programs across sandboxes in
+memory, for `sbx activity` and the dashboard, and writes each start and end
+to the [audit log](#audit-log) as `guest.exec` and `guest.exit`, so the trail
+is hash-chained and goes out over OpenTelemetry with the rest. If programs
+start faster than they can be read, the guest says how many were lost
+(`guest.activity_lost`, shown as a row of its own): nothing is dropped
+silently.
+
+**Sandboxes made before the monitor** have an older guest on their root disk.
+`sbx inspect` says so in its Monitor row (`off: its guest predates the
+monitor`). Upgrade them:
+
+```bash
+sbx stop myapp-claude
+sbx upgrade myapp-claude
+sbx start myapp-claude
+```
+
+`sbx upgrade` rebuilds the sandbox's root disk from the same template image
+(the same digest) with the current guest, and keeps everything else: the
+state disk (`/root`, `/home` and `/var/lib/docker`), the workspace, ports,
+policy and secrets. Changes made outside the state disk, such as packages
+installed into `/usr`, are lost, and the next start is a fresh boot rather
+than a resume. It refuses a running sandbox.
+
+## Logs
+
+`sbx logs` shows what a sandbox logged, oldest first, merged by time: its
+guest console (the kernel and sbx-init) and sbxd's own events about it
+(created, started or resumed, a resume skipped, stopped, a save that failed,
+ports, its gateway stopping or failing, refused connections, secrets it
+could not get).
+
+```bash
+sbx logs myproject-base               # everything since it was created
+sbx logs myproject-base -f            # then each new line as it comes
+sbx logs myproject-base --since 10m   # the last 10 minutes (30s, 2h, 1d, 1h30m)
+sbx logs myproject-base -n 50         # the last 50 lines
+sbx logs myproject-base --json        # one JSON object per line
+```
+
+```text
+2026-12-17T10:31:32.101Z console [    0.000000] Booting Linux on physical CPU 0x0000000000 [0x610f0000]
+2026-12-17T10:31:32.588Z console 2026-12-17T10:31:32.571Z  INFO sbx-init ready version="0.1.0" pid1=true
+2026-12-17T10:31:33.012Z sbxd    sandbox.start mode=boot ms=812
+2026-12-17T10:42:07.430Z sbxd    gateway.stop WARN gateway failed error="…"
+```
+
+Times are the host's, in UTC. Console lines are stamped by sbxd when it
+reads them (within a fifth of a second), never by the guest's clock, which
+the guest can set and which stands still while a sandbox is saved. Escape
+sequences and other control characters the guest prints are removed or
+replaced, so a sandbox cannot drive your terminal. `-f` ends when the
+sandbox is removed or sbxd stops; `-n` and `--since` apply to what is
+already logged.
+
+Where they come from, all through sbxd (`sbx` never reads its files):
+
+- **Console.** The VM writes its console to
+  `$SBX_HOME/sandboxes/<id>/console.log`, emptied at each start. While the
+  sandbox runs, sbxd moves each line, stamped, into `console.timed.log`
+  next to it. Both are bounded whatever the guest prints: `console.log` is
+  emptied each time 1 MiB of it has been read, more than 8 MiB written
+  between two reads is skipped (with a line saying how much), lines are cut
+  at 4 KiB, and `console.timed.log` is renamed to `console.timed.log.1`
+  (replacing the one before) before it passes 4 MiB. Older lines go first.
+- **sbxd's events** are the [audit log](#audit-log)'s records for that
+  sandbox, from its latest `sandbox.create` on (a sandbox made again in the
+  same folder has the same id). Allowed connections and lookups are left
+  out (`sbx policy log` has them; refused ones are shown), and so is each
+  program it runs (`sbx activity` has those). sbxd's own diagnostic output
+  (its stderr, `~/Library/Logs/sbx/` under launchd, the journal under
+  systemd) is not included.
+
+`sbx rm` deletes a sandbox's console files with it; its audit records stay.
 
 ## Audit log
 
 sbxd appends every security-relevant event to `$SBX_HOME/audit/audit.jsonl`:
-sandbox lifecycle and `exec` (program, user), secret and policy changes,
+sandbox lifecycle and `exec` (program, user), every program a sandbox ran
+(`guest.exec`, `guest.exit`, from the [command monitor](#command-monitor)),
+`sbx upgrade`, secret and policy changes,
 template verification, published ports, and every connection, lookup and
 credential injection the gateway allowed or refused. Each line carries the
 SHA-256 of the line before it, so editing, removing or reordering lines is

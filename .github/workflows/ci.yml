@@ -35,17 +35,31 @@ jobs:
       - name: Cross-build the guest init
         run: |
           cargo clippy -p sbx-init --target aarch64-unknown-linux-musl --all-targets -- -D warnings
+          cargo clippy -p sbx-init --target x86_64-unknown-linux-musl --all-targets -- -D warnings
           cargo guest-init
+          cargo guest-init-x86_64
 
-  # The guest init's own tests need Linux (PTYs, process groups, reaping).
+  # Linux hosts: the whole workspace (driver-vz compiles to nothing here).
+  # The guest init's own tests need Linux too (PTYs, process groups,
+  # reaping), and sbxd's disk copies are checked on ext4. `linux-guest` (a
+  # required check, hence the name) is arm64; `linux-x86_64` the other.
   linux-guest:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy -p sbx-init -p sbx-driver -p sbxd -p sbx --all-targets -- -D warnings
-      - run: cargo test -p sbx-init -p sbx-driver -p sbxd -p sbx
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
 
   supply-chain:
     runs-on: ubuntu-24.04
@@ -70,6 +84,64 @@ jobs:
         with:
           workspaces: fuzz
       - run: make fuzz FUZZ_TIME=30
+
+  # The kvm driver end to end on x86_64: GitHub's ubuntu-24.04 runners expose
+  # /dev/kvm (nested virtualization) on Linux 6.8+, which Cloud Hypervisor
+  # needs. Boots the x86_64 guest (PVH vmlinux) with the pinned Cloud
+  # Hypervisor and virtiofsd, and requires save/resume to work.
+  vm-smoke-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: KVM access for the runner user
+        run: |
+          uname -r
+          [[ -e /dev/kvm ]] || { echo "::error::this runner has no /dev/kvm (no nested virtualization)"; exit 1; }
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libseccomp-dev libcap-ng-dev lsof
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: vm-smoke-linux
+      # The guest (kernel build in Docker) and the helpers (virtiofsd built
+      # from source) change rarely: cache each on what it is built from.
+      - id: guest-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/guest
+          key: guest-x86_64-${{ hashFiles('guest/**', 'crates/sbx-init/**', 'crates/sbx-monitor/**', 'crates/sbx-proto/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+      - if: steps.guest-cache.outputs.cache-hit != 'true'
+        run: guest/build.sh x86_64
+      - id: vmm-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/vmm
+          key: vmm-x86_64-${{ hashFiles('packaging/linux/versions.env', 'scripts/fetch-vmm.sh', 'rust-toolchain.toml') }}
+      - if: steps.vmm-cache.outputs.cache-hit != 'true'
+        run: scripts/fetch-vmm.sh x86_64 ~/vmm
+      - name: AppArmor userns profile for virtiofsd
+        # What the .deb installs, pointed at this virtiofsd (docs/linux.md).
+        run: |
+          if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == 1 ]]; then
+            sed "s#/usr/libexec/sbx/virtiofsd#${HOME}/vmm/virtiofsd#" packaging/linux/apparmor/shebash-sbx-virtiofsd \
+              | sudo tee /etc/apparmor.d/shebash-sbx-virtiofsd >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/shebash-sbx-virtiofsd
+          fi
+      - run: cargo build -p sbx -p sbxd
+      - name: VM smoke (kvm, x86_64)
+        env:
+          SBX_SMOKE_REQUIRE_RESUME: "1"
+        run: |
+          export SBX_CH="${HOME}/vmm/cloud-hypervisor" SBX_VIRTIOFSD="${HOME}/vmm/virtiofsd"
+          PATH="${PWD}/target/debug:${PATH}" scripts/vm-smoke.sh
 
   vm-smoke:
     # Boots a real microVM. Runs only where a self-hosted Apple Silicon
