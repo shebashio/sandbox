@@ -1,0 +1,22 @@
+#!/bin/sh
+# Runs before the shebash-sbx package is removed: as the .deb's prerm
+# (`remove`) and as the .rpm's %preun (`0` erase). Upgrades keep the AppArmor
+# profile; postinst refreshes it.
+set -e
+
+case "${1:-}" in
+  remove | 0) ;;
+  *) exit 0 ;;
+esac
+
+profile=/etc/apparmor.d/shebash-sbx-virtiofsd
+if [ -f "${profile}" ]; then
+  if [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ] \
+    && command -v apparmor_parser >/dev/null 2>&1; then
+    apparmor_parser -R "${profile}" 2>/dev/null || true
+  fi
+  # postinst created it (it is not a package file), so remove it here.
+  rm -f "${profile}"
+  rm -f /var/cache/apparmor/*/shebash-sbx-virtiofsd
+fi
+exit 0

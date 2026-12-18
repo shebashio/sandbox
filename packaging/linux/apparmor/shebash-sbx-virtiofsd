@@ -1,0 +1,17 @@
+# AppArmor profile for SHE BASH Sandbox's bundled virtiofsd.
+#
+# Ubuntu 23.10 and later stop unprivileged processes from creating user
+# namespaces unless an AppArmor profile allows it. virtiofsd sandboxes itself
+# in a user namespace (--sandbox namespace) when sbxd runs it as an ordinary
+# user, so it needs `userns`. Everything else stays unconfined, the same
+# pattern Ubuntu uses for browsers and other sandboxing programs.
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile shebash-sbx-virtiofsd /usr/libexec/sbx/virtiofsd flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/shebash-sbx-virtiofsd>
+}

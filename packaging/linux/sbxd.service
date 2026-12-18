@@ -1,0 +1,15 @@
+[Unit]
+Description=SHE BASH Sandbox daemon
+Documentation=https://github.com/shebashio/sandbox/blob/main/docs/linux.md
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/sbxd
+Restart=on-failure
+RestartSec=2
+# SIGTERM to sbxd alone: it stops its VMs itself, then exits.
+KillMode=mixed
+TimeoutStopSec=300
+
+[Install]
+WantedBy=default.target
