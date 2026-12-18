@@ -1,0 +1,158 @@
+# Web API
+
+The HTTP API behind the web UI. `sbx web` serves it locally, and `sbx-api`
+serves it when hosted. It is a thin layer over sbxd's gRPC API
+(`crates/sbx-proto/proto/sbx/v1/*.proto`). Every request and response body is
+the **proto3 JSON form** of a message in those files.
+
+The JSON rules:
+
+- Field names are lowerCamelCase: `sandbox_id` becomes `sandboxId`.
+- Enums are their names as strings, such as `"STATE_RUNNING"`.
+- `int64` and `uint64` are strings, such as `"memoryBytes": "2147483648"`.
+- `bytes` are base64.
+- Fields at their default value (`0`, `""`, `false`, empty list, first enum
+  value) are **left out**. Read every field as optional.
+- A `oneof` appears as whichever of its fields is set.
+
+## Auth
+
+**Local (`sbx web`).** The command opens `http://127.0.0.1:<port>/#t=<token>`.
+The app reads the token from the URL fragment, then:
+
+1. `POST /api/v1/session` with body `{"token":"<token>"}`. Success is `204`
+   with an `HttpOnly; SameSite=Strict` session cookie.
+2. It removes the fragment from the URL with `history.replaceState`.
+3. A `401` from any later call means the session is gone: the app tells the
+   user to run `sbx web` again.
+
+**Hosted (`sbx-api`).** Cloudflare Access signs the user in before any request
+reaches the server. The server reads the identity from the
+`Cf-Access-Jwt-Assertion` header, which Access sets. The app does nothing.
+
+**Every** `POST`, `PUT` or `DELETE` must carry the header `X-SBX-Request: 1`;
+without it the server answers `403`. This is the CSRF guard. The server also
+checks `Origin` on those requests and on the WebSocket upgrade.
+
+`GET /api/v1/me` returns:
+
+```json
+{"mode": "local" | "hosted", "email": "…", "tenant": "…", "admin": false, "version": "0.2.0"}
+```
+
+`email` and `tenant` are present only in hosted mode.
+
+## Unary calls
+
+```
+POST /api/v1/rpc/{Service}/{Method}
+Content-Type: application/json
+X-SBX-Request: 1
+
+<request message as proto3 JSON>
+```
+
+The answer is `200` with the response message as proto3 JSON.
+
+The calls the web API allows:
+
+| Service | Methods |
+|---|---|
+| `Sandboxes` | `Create` `Get` `List` `Start` `Stop` `Remove` `PublishPorts` `UnpublishPorts` `ListPorts` `Stats` `Upgrade` `SetIdleStop` `CreateCheckpoint` `ListCheckpoints` `RestoreCheckpoint` `RemoveCheckpoint` |
+| `System` | `Info` |
+| `Policies` | `Get` `Init` `Reset` `ListPolicies` `CreatePolicy` `DeletePolicy` `UsePolicy` `AddRules` `RemoveRules` `Check` `Log` |
+| `Secrets` | `Set` `SetCustom` `List` `Remove` |
+
+Any other method gets `404`. `Exec` is reached only through the terminal
+WebSocket, and the streaming methods only through the server-sent event
+endpoints below.
+
+Hosted mode changes some requests before they reach sbxd. In
+`Sandboxes.Create`:
+
+- `workspace` is ignored. The server picks a directory in the tenant's own
+  space, and the response's `workspace` shows which.
+- `mounts` and `gitClone` are refused (`400`).
+- An optional `repository` query parameter, an `https://` git URL, is cloned
+  inside the sandbox after it starts.
+
+`PublishPorts` is refused when hosted.
+
+## Errors
+
+A gRPC error comes back as the HTTP status for its code, with this body:
+
+```json
+{"code": "NOT_FOUND", "message": "no sandbox named foo"}
+```
+
+| gRPC code | HTTP status |
+|---|---|
+| `INVALID_ARGUMENT`, `OUT_OF_RANGE` | 400 |
+| `UNAUTHENTICATED` | 401 |
+| `PERMISSION_DENIED` | 403 |
+| `NOT_FOUND` | 404 |
+| `ALREADY_EXISTS`, `ABORTED` | 409 |
+| `FAILED_PRECONDITION` | 412 |
+| `RESOURCE_EXHAUSTED` (also: over quota) | 429 |
+| `UNAVAILABLE` (also: sbxd unreachable) | 503 |
+| `DEADLINE_EXCEEDED` | 504 |
+| anything else | 500 |
+
+## Streams (server-sent events)
+
+Every stream is a `GET` the browser opens with `EventSource`. The session
+cookie authenticates it. Every `data:` line is one JSON message. The server
+sends a comment line every 15 s to keep the connection open, and closes the
+stream when sbxd stops; `EventSource` reconnects by itself.
+
+| Endpoint | Events |
+|---|---|
+| `GET /api/v1/stream/stats` | `snapshot`, once a second: `{"sandboxes": [Sandbox…], "stats": SandboxStatsResponse}` |
+| `GET /api/v1/stream/activity?sandbox=&limit=2000` | `event`: one `ProcessEvent` each. Held events are replayed oldest first, then live ones follow |
+| `GET /api/v1/stream/network?sandbox=&limit=200` | `snapshot`: one `LogResponse` first, then `entry`: one live `LogEntry` each |
+| `GET /api/v1/stream/logs/{sandbox}?tail=2000` | `entry`: one `SandboxLogEntry` each, oldest first, then live |
+
+When a stream fails, the server sends an `error` event whose data is
+`{"code","message"}`, then closes the stream.
+
+## Terminal (WebSocket)
+
+```
+GET /api/v1/terminal/{sandbox}?mode=attach|shell&cols=120&rows=32   (Upgrade: websocket)
+```
+
+- `attach` runs the sandbox's agent, the same as `sbx attach`.
+- `shell` opens a login shell, the same as `sbx shell`.
+- Either one starts a stopped sandbox first.
+- `cols` and `rows` set the size the terminal starts at.
+
+From the browser:
+
+- A **binary** frame is bytes for the process's stdin.
+- A **text** frame is a JSON control message:
+  - `{"type":"resize","cols":N,"rows":N}`
+  - `{"type":"signal","signal":N}`
+  - `{"type":"eof"}`
+
+From the server:
+
+- A **binary** frame is output: the terminal's bytes, stdout and stderr
+  together.
+- A **text** frame is one of:
+  - `{"type":"started","pid":N}`
+  - `{"type":"exit","code":N,"signal":N}`, after which the server closes the
+    socket;
+  - `{"type":"error","message":"…"}`.
+
+Closing the socket hangs up the process, which receives `SIGHUP`, the same as
+closing a terminal window.
+
+## Health
+
+| Endpoint | Answers |
+|---|---|
+| `GET /healthz` | `200` while the HTTP server is up |
+| `GET /readyz` | `200` when sbxd (when hosted, the tenant router) answers; otherwise `503` |
+
+Neither needs authentication. Neither returns anything about sandboxes.

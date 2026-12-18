@@ -1,0 +1,33 @@
+// Hand-drawn 24×24 stroke icons (no icon pack).
+export const PATHS = {
+  sandboxes: 'M12 3 3.5 7.5v9L12 21l8.5-4.5v-9L12 3Zm0 0v9m0 0 8.5-4.5M12 12 3.5 7.5',
+  network: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm-9 9h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z',
+  activity: 'M3 12h4l2.5-6 5 12 2.5-6h4',
+  policies: 'M12 3 4.5 6v5.5c0 4.6 3.2 8.2 7.5 9.5 4.3-1.3 7.5-4.9 7.5-9.5V6L12 3Zm-3 9 2 2 4-4',
+  secrets: 'M14.5 9.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0Zm-1.3 3.2L20 19.5M17 16.5l2-2',
+  system: 'M9 3h6m-6 18h6M3 9v6m18-6v6M7 7h10v10H7V7Zm3 3h4v4h-4v-4Z',
+  plus: 'M12 5v14M5 12h14',
+  play: 'M7 5v14l11-7L7 5Z',
+  stop: 'M7 7h10v10H7z',
+  trash: 'M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  chevron: 'm9 6 6 6-6 6',
+  back: 'M15 6l-6 6 6 6',
+  x: 'M6 6l12 12M18 6 6 18',
+  search: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm4.7 11.2L20 20',
+  terminal: 'M4 5h16v14H4V5Zm3 4 3 3-3 3m5 0h5',
+  refresh: 'M20 12a8 8 0 1 1-2.3-5.7M20 4v4.5h-4.5',
+  check: 'm5 12.5 4.5 4.5L19 7.5',
+  alert: 'M12 4 2.5 20h19L12 4Zm0 6v4.5m0 2.5v.5',
+  info: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 8v5m0-8.5v.5',
+  menu: 'M4 7h16M4 12h16M4 17h16',
+  more: 'M5 12h.01M12 12h.01M19 12h.01',
+  upgrade: 'M12 19V5m-6 6 6-6 6 6',
+  camera: 'M4 8h3l2-3h6l2 3h3v11H4V8Zm8 2.5a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',
+  restore: 'M4 12a8 8 0 1 0 2.3-5.7M4 4v4.5h4.5M12 8v4l3 2',
+  lock: 'M6 11h12v9H6v-9Zm2.5 0V8a3.5 3.5 0 0 1 7 0v3',
+  plug: 'M9 3v5m6-5v5M6 8h12v3a6 6 0 0 1-12 0V8Zm6 9v4',
+  pause: 'M8 5v14m8-14v14',
+  down: 'M12 5v14m-6-6 6 6 6-6',
+} as const
+
+export type IconName = keyof typeof PATHS

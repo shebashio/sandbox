@@ -20,26 +20,14 @@ pub mod secrets;
 pub mod service;
 pub mod systemd;
 pub mod tui;
+pub mod web;
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use hyper_util::rt::TokioIo;
-use sbx_proto::v1::{
-    Sandbox, StartRequest, State, policies_client::PoliciesClient,
-    sandboxes_client::SandboxesClient, secrets_client::SecretsClient, system_client::SystemClient,
-};
-use tokio::net::UnixStream;
-use tonic::transport::{Channel, Endpoint};
+use sbx_proto::v1::{Sandbox, StartRequest, State};
 
-/// Clients for one daemon.
-#[derive(Debug, Clone)]
-pub struct Client {
-    pub sandboxes: SandboxesClient<Channel>,
-    pub policies: PoliciesClient<Channel>,
-    pub secrets: SecretsClient<Channel>,
-    pub system: SystemClient<Channel>,
-}
+pub use sbx_proto::local::Client;
 
 /// Resolves the socket for `home`, or the default home.
 pub fn socket_for(home: Option<&Path>) -> Result<PathBuf> {
@@ -53,26 +41,7 @@ pub fn socket_for(home: Option<&Path>) -> Result<PathBuf> {
 
 /// Connects to the daemon listening on `socket`.
 pub async fn connect(socket: &Path) -> Result<Client> {
-    if !socket.exists() {
-        return Err(anyhow!(
-            "sbxd is not running (no socket at {}). Start it with `sbxd`.",
-            socket.display()
-        ));
-    }
-    let path = socket.to_owned();
-    let channel = Endpoint::from_static("http://sbxd.local.invalid")
-        .connect_with_connector(tower::service_fn(move |_| {
-            let path = path.clone();
-            async move { UnixStream::connect(path).await.map(TokioIo::new) }
-        }))
-        .await
-        .with_context(|| format!("connecting to sbxd at {}", socket.display()))?;
-    Ok(Client {
-        sandboxes: SandboxesClient::new(channel.clone()),
-        policies: PoliciesClient::new(channel.clone()),
-        secrets: SecretsClient::new(channel.clone()),
-        system: SystemClient::new(channel),
-    })
+    Ok(sbx_proto::local::connect(socket).await?)
 }
 
 /// Starts `s` unless it is already running; says so on stderr, which stays

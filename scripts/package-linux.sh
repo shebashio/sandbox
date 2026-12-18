@@ -63,7 +63,8 @@ if [[ ! -x "${vmm}/cloud-hypervisor" || ! -x "${vmm}/virtiofsd" ]]; then
 fi
 
 echo "==> building ${name}"
-cargo build --release --locked -p sbx -p sbxd
+# A package always carries the browser UI: no web/dist (make web) is an error.
+SBX_WEB_REQUIRE_UI=1 cargo build --release --locked -p sbx -p sbxd
 bins=("${target_dir}/release/sbx" "${target_dir}/release/sbxd" "${target_dir}/release/git-remote-sbx")
 [[ "$("${bins[0]}" --version)" == "sbx ${version}" ]] || { echo "sbx --version does not say ${version}" >&2; exit 1; }
 

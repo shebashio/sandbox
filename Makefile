@@ -18,10 +18,16 @@ ARCH ?= $(HOST_GUEST_ARCH)
 GUEST_DIR := target/guest$(if $(filter $(HOST_GUEST_ARCH),$(ARCH)),,-$(ARCH))
 GUEST_KERNEL := $(if $(filter x86_64,$(ARCH)),vmlinux,Image)
 
-.PHONY: help build sbx sbxd install install-daemon pkg guest guest-install test lint deny smoke smoke-agent demo fuzz clean-guest template-lock template-scan
+.PHONY: help web web-check build sbx sbxd install install-daemon pkg guest guest-install test lint deny smoke smoke-agent demo fuzz clean-guest template-lock template-scan
 
 help: ## Show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
+
+web: ## Build the browser UI into web/dist (embedded by the next sbx build; needs Node 22.12+)
+	cd web && npm ci --ignore-scripts && npm run build
+
+web-check: ## Browser UI: type-check, unit tests and npm audit
+	cd web && npm ci --ignore-scripts && npm run typecheck && npm test && npm audit --audit-level=high
 
 build: sbx sbxd ## Build sbx and a signed sbxd
 
@@ -49,11 +55,11 @@ install: build ## Copy sbx, sbxd and git-remote-sbx into $PREFIX/bin (default ~/
 install-daemon: install ## make install, then restart sbxd from there (running sandboxes are saved and resume)
 	"$(BINDIR)/sbx" daemon install
 
-pkg: ## Release tarball, .pkg and Homebrew formula into target/dist (needs `make guest`)
+pkg: ## Release tarball, .pkg and Homebrew formula into target/dist (needs `make guest` and `make web`)
 	scripts/package.sh
 
 .PHONY: linux-packages
-linux-packages: ## Linux only: tarball, .deb and .rpm for this arch into target/dist (needs the guest, cargo-deb, cargo-generate-rpm)
+linux-packages: ## Linux only: tarball, .deb and .rpm for this arch into target/dist (needs the guest, cargo-deb, cargo-generate-rpm, make web)
 	scripts/package-linux.sh
 
 guest: ## Build the guest kernel, builder disk and init (Docker) for ARCH=arm64|x86_64 (default: host)

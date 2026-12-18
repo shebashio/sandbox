@@ -13,17 +13,17 @@ async-trait.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 futures.workspace = true
-hyper-util.workspace = true
 nix.workspace = true
 ratatui.workspace = true
 sbx-audit.workspace = true
 sbx-policy.workspace = true
-sbx-proto.workspace = true
+sbx-proto = { workspace = true, features = ["client"] }
+sbx-web.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
-tower.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
