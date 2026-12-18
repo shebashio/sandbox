@@ -18,9 +18,25 @@ pub const AUDIT_EXECVE: u16 = 1309;
 pub const AUDIT_EOE: u16 = 1320;
 pub const AUDIT_PROCTITLE: u16 = 1327;
 
-/// aarch64 syscall numbers the monitor's rule matches.
-pub const SYS_EXECVE: u32 = 221;
-pub const SYS_EXECVEAT: u32 = 281;
+/// The guest architecture's `AUDIT_ARCH_*` (`linux/audit.h`) and the
+/// syscall numbers the monitor's rule matches. sbx-init is built for the
+/// guest, so the target's architecture is the guest's: x86_64, else aarch64
+/// (also what tests and fuzzing on any other host see).
+#[cfg(target_arch = "x86_64")]
+mod guest_arch {
+    /// `AUDIT_ARCH_X86_64`
+    pub const GUEST_AUDIT_ARCH: u32 = 0xC000_003E;
+    pub const SYS_EXECVE: u32 = 59;
+    pub const SYS_EXECVEAT: u32 = 322;
+}
+#[cfg(not(target_arch = "x86_64"))]
+mod guest_arch {
+    /// `AUDIT_ARCH_AARCH64`
+    pub const GUEST_AUDIT_ARCH: u32 = 0xC000_00B7;
+    pub const SYS_EXECVE: u32 = 221;
+    pub const SYS_EXECVEAT: u32 = 281;
+}
+pub use guest_arch::{GUEST_AUDIT_ARCH, SYS_EXECVE, SYS_EXECVEAT};
 
 /// An event whose EOE never came is completed this long after its first
 /// record.
@@ -358,8 +374,14 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use std::sync::LazyLock;
 
-    const SYSCALL: &str = r#"audit(1765900000.123:42): arch=c00000b7 syscall=221 success=yes exit=0 a0=ffffd9c0 a1=ffffd9e0 a2=ffffda00 a3=0 items=2 ppid=812 pid=813 auid=4294967295 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=4294967295 comm="ls" exe="/usr/bin/ls" key=(null)"#;
+    /// A successful execve's SYSCALL record, for the architecture under test.
+    static SYSCALL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            r#"audit(1765900000.123:42): arch={GUEST_AUDIT_ARCH:x} syscall={SYS_EXECVE} success=yes exit=0 a0=ffffd9c0 a1=ffffd9e0 a2=ffffda00 a3=0 items=2 ppid=812 pid=813 auid=4294967295 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=4294967295 comm="ls" exe="/usr/bin/ls" key=(null)"#
+        )
+    });
 
     fn feed(a: &mut Assembler, records: &[(u16, &str)], now: u64) -> Vec<Exec> {
         records
@@ -393,7 +415,7 @@ mod tests {
         let got = feed(
             &mut a,
             &[
-                (AUDIT_SYSCALL, SYSCALL),
+                (AUDIT_SYSCALL, SYSCALL.as_str()),
                 (
                     AUDIT_EXECVE,
                     r#"audit(1765900000.123:42): argc=3 a0="ls" a1="-la" a2=2F746D702F6D7920646972"#,
@@ -432,7 +454,7 @@ mod tests {
         let got = feed(
             &mut a,
             &[
-                (AUDIT_SYSCALL, SYSCALL),
+                (AUDIT_SYSCALL, SYSCALL.as_str()),
                 (
                     AUDIT_EXECVE,
                     r#"audit(1765900000.123:42): argc=3 a0="sh" a1="-c" a2_len=12 a2[0]=6563686F2022"#,
@@ -463,7 +485,8 @@ mod tests {
             )
             .is_empty()
         );
-        let open = SYSCALL.replace("syscall=221", "syscall=56");
+        // 56 is neither execve nor execveat on either architecture.
+        let open = SYSCALL.replace(&format!("syscall={SYS_EXECVE} "), "syscall=56 ");
         assert!(
             feed(
                 &mut a,
@@ -486,7 +509,7 @@ mod tests {
         let got = feed(
             &mut a,
             &[
-                (AUDIT_SYSCALL, SYSCALL),
+                (AUDIT_SYSCALL, SYSCALL.as_str()),
                 (AUDIT_SYSCALL, &other),
                 (AUDIT_EXECVE, r#"audit(1765900000.124:43): argc=1 a0="b""#),
                 (AUDIT_EXECVE, r#"audit(1765900000.123:42): argc=1 a0="a""#),
@@ -507,7 +530,7 @@ mod tests {
             feed(
                 &mut a,
                 &[
-                    (AUDIT_SYSCALL, SYSCALL),
+                    (AUDIT_SYSCALL, SYSCALL.as_str()),
                     (AUDIT_EXECVE, r#"audit(1765900000.123:42): argc=1 a0="ls""#),
                 ],
                 100
@@ -525,7 +548,7 @@ mod tests {
         let got = feed(
             &mut a,
             &[
-                (AUDIT_SYSCALL, SYSCALL),
+                (AUDIT_SYSCALL, SYSCALL.as_str()),
                 (
                     AUDIT_PROCTITLE,
                     "audit(1765900000.123:42): proctitle=6C73002D6C61",
