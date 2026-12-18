@@ -30,6 +30,9 @@ pub struct Record {
     /// Host ports forwarded into the sandbox while it runs.
     #[serde(default)]
     pub ports: Vec<crate::ports::Port>,
+    /// Idle auto-stop; the daemon's default for older records.
+    #[serde(default)]
+    pub idle_stop: crate::idle::Setting,
 }
 
 /// An extra workspace: a host directory and where the guest sees it.
@@ -191,6 +194,7 @@ mod tests {
             }],
             git_clone: false,
             ports: Vec::new(),
+            idle_stop: crate::idle::Setting::Default,
         }
     }
 
@@ -202,6 +206,7 @@ mod tests {
         )
         .unwrap();
         assert!(r.mounts.is_empty());
+        assert_eq!(r.idle_stop, crate::idle::Setting::Default);
     }
 
     #[test]

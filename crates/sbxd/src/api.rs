@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures::{Stream, StreamExt, future, stream};
 use sbx_driver::VmStatus;
+use sbx_proto::v1::SetIdleStopRequest;
 use sbx_proto::v1::{
     Check, CreateRequest, ExecInput, ExecOutput, GetRequest, InfoRequest, InfoResponse,
     ListRequest, ListResponse, PortsRequest, PortsResponse, ProcessEvent, PublishedPort,
@@ -119,6 +120,10 @@ fn to_proto(v: View) -> Sandbox {
         ports: v.ports.into_iter().map(port_proto).collect(),
         policy: String::new(),
         monitor: String::new(),
+        // Filled in by `Api::sandbox`, which knows the daemon's default.
+        idle_stop: String::new(),
+        idle_stop_secs: 0,
+        idle_stop_at_unix: 0,
     }
 }
 
@@ -150,6 +155,7 @@ impl Api {
     }
 
     fn sandbox(&self, v: View) -> Sandbox {
+        let idle = self.d.idle_view(&v);
         let mut s = to_proto(v);
         s.driver = self.d.driver.name().to_owned();
         s.policy = self.d.policy.policy_of(Some(&s.id)).unwrap_or_default();
@@ -161,6 +167,7 @@ impl Api {
                 .map(|m| m.as_str().to_owned())
                 .unwrap_or_default();
         }
+        idle.apply(&mut s);
         s
     }
 }
@@ -184,6 +191,7 @@ impl Sandboxes for Api {
                 git_clone: r.git_clone,
                 publish: r.publish,
                 policy: r.policy,
+                idle_stop: r.idle_stop,
             })
             .await?;
         Ok(Response::new(self.sandbox(v)))
@@ -302,6 +310,8 @@ impl Sandboxes for Api {
             return Err(Status::invalid_argument("first exec message must be start"));
         };
         let rec = self.d.running(&start.sandbox).await?;
+        // The sandbox is in use until the stream ends.
+        let session = self.d.idle.activity.session(&rec.id);
         // Agent commands run as the agent user in the primary workspace
         // unless the caller asks otherwise.
         match start.user.as_str() {
@@ -355,7 +365,16 @@ impl Sandboxes for Api {
             .filter_map(|r| future::ready(r.ok()));
         let outbound = stream::once(future::ready(head)).chain(rest);
         let resp = guest.exec(outbound).await?;
-        Ok(Response::new(Box::pin(resp.into_inner())))
+        Ok(Response::new(session.hold(resp.into_inner())))
+    }
+
+    async fn set_idle_stop(
+        &self,
+        req: Request<SetIdleStopRequest>,
+    ) -> Result<Response<Sandbox>, Status> {
+        let r = req.into_inner();
+        let v = self.d.set_idle_stop(&r.sandbox, &r.idle_stop).await?;
+        Ok(Response::new(self.sandbox(v)))
     }
 
     async fn create_checkpoint(

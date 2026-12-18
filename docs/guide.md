@@ -333,6 +333,47 @@ Before saving, the guest flushes its disks, so nothing on disk depends on the
 saved state. `sbx stop --force` pulls the plug and saves nothing. After a
 resume, connections that went through the gateway are reset.
 
+## Idle auto-stop
+
+sbxd can stop a sandbox nobody is using, saving it exactly as `sbx stop`
+does, so the next `sbx start`, `attach` or `run` resumes it where it was.
+It is off unless you turn it on:
+
+```bash
+sbx run claude . --idle-stop 30m     # when the sandbox is made
+sbx idle myapp-claude 2h             # later: a period (90s, 30m, 2h, 1h30m, 1d)
+sbx idle myapp-claude off            # never, whatever the daemon default
+sbx idle myapp-claude default        # follow the daemon default
+sbx idle myapp-claude                # show it
+sbxd --idle-stop 1h                  # daemon default (or SBX_IDLE_STOP=1h)
+```
+
+Periods run from 1 minute to 30 days. The setting is kept with the sandbox
+across stops and daemon restarts; changing it starts the idle clock over.
+
+A sandbox counts as **in use**, and is not stopped, while any of these keeps
+happening:
+
+- an exec stream is open through sbxd: `sbx run`, `attach`, `exec`, `shell`,
+  or the dashboard's shell. Its end counts too.
+- its guest uses more than 5% of one CPU between two checks (every 30 s).
+  A guest that does not report its CPU, or does not answer in time, counts as
+  busy.
+- the gateway finishes an outbound connection it allowed, or a connection
+  arrives on one of its published ports.
+- it starts, or its idle setting changes.
+
+It is stopped once the last of these is older than its period. Refused
+lookups and connections do not count: something retrying a blocked host is
+not someone using the sandbox. A single connection held open with no CPU
+use, no session and nothing finishing is not seen until it ends; agents run
+inside an exec session, so this matters only for background processes.
+
+`sbx inspect` and the dashboard's details show the period and where it comes
+from, and while the sandbox runs, how long until it would stop (or that a
+session is open). Each stop is an audited `sandbox.idle_stop` event with how
+long it was idle; setting changes are audited as `sandbox.idle_setting`.
+
 ## Checkpoints
 
 A checkpoint is a snapshot of a stopped sandbox you can roll it back to:

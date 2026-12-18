@@ -8,6 +8,7 @@ pub mod audit;
 pub mod checkpoint;
 pub mod exec;
 pub mod git;
+pub mod idle;
 pub mod inspect;
 pub mod launchd;
 pub mod mounts;
