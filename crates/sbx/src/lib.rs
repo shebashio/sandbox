@@ -11,6 +11,7 @@ pub mod git;
 pub mod idle;
 pub mod inspect;
 pub mod launchd;
+pub mod logs;
 pub mod mounts;
 pub mod policy;
 pub mod ports;

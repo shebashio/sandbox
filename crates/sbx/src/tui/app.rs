@@ -384,6 +384,8 @@ pub enum DetailsSub {
         from: String,
         to: String,
     },
+    /// Its logs, live (`L`).
+    Logs(super::logs::LogsView),
 }
 
 /// One sandbox's settings, opened with `i`. Port actions go to `id`, the
@@ -1031,6 +1033,24 @@ impl App {
         }
     }
 
+    /// The sandbox whose logs are open, if they are.
+    pub fn logs_id(&self) -> Option<&str> {
+        match &self.modal {
+            Modal::Details(v) if matches!(v.sub, DetailsSub::Logs(_)) => Some(&v.id),
+            _ => None,
+        }
+    }
+
+    /// News for the logs view, if it is still open on sandbox `id`.
+    pub fn on_sandbox_logs(&mut self, id: &str, u: super::logs::Update) {
+        if let Modal::Details(v) = &mut self.modal
+            && v.id == id
+            && let DetailsSub::Logs(view) = &mut v.sub
+        {
+            view.apply(u);
+        }
+    }
+
     /// The open sandbox and its policy, fresh from the daemon; kept only
     /// while its details are open. Its secrets are the ones listed here.
     pub fn set_details(&mut self, id: String, r: Result<(Sandbox, Policy), String>) {
@@ -1615,6 +1635,13 @@ impl App {
                     };
                 }
             }
+            // Esc (or ctrl-c) back to the details.
+            DetailsSub::Logs(mut view) => {
+                let page = usize::from(self.details_height);
+                if !ctrl_c && view.on_key(k.code, page) {
+                    v.sub = DetailsSub::Logs(view);
+                }
+            }
             DetailsSub::None => match k.code {
                 _ if ctrl_c => {
                     self.modal = Modal::ConfirmQuit;
@@ -1645,6 +1672,7 @@ impl App {
                     return Action::None;
                 }
                 KeyCode::Char('p') => v.sub = DetailsSub::Publish(String::new()),
+                KeyCode::Char('L') => v.sub = DetailsSub::Logs(Default::default()),
                 // What it ran: the Activity tab, filtered to it.
                 KeyCode::Char('A') => {
                     self.panel = Panel::Activity;
@@ -2925,6 +2953,42 @@ mod tests {
         assert_eq!(a.panel, Panel::Activity);
         assert_eq!(a.filter(), "web");
         assert_eq!(commands(&a), ["git status"]);
+    }
+
+    #[test]
+    fn details_l_opens_that_sandboxs_logs_and_esc_comes_back() {
+        use super::super::logs::Update;
+        let now = Instant::now();
+        let mut a = app_with(vec![sb("i1", "web", State::Running)]);
+        a.on_key(key(KeyCode::Down), now);
+        a.on_key(key(KeyCode::Enter), now);
+        assert_eq!(a.logs_id(), None);
+        a.on_key(key(KeyCode::Char('L')), now);
+        assert_eq!(a.logs_id(), Some("i1"));
+        let line = |text: &str| {
+            Update::Entry(Box::new(sbx_proto::v1::SandboxLogEntry {
+                text: text.into(),
+                source: sbx_proto::v1::SandboxLogSource::Console.into(),
+                ..Default::default()
+            }))
+        };
+        a.on_sandbox_logs("i1", Update::Reset);
+        a.on_sandbox_logs("i1", line("booted"));
+        a.on_sandbox_logs("other", line("not ours"));
+        let Modal::Details(v) = &a.modal else {
+            panic!("details closed");
+        };
+        let DetailsSub::Logs(view) = &v.sub else {
+            panic!("logs closed");
+        };
+        assert_eq!(view.lines.len(), 1);
+        assert_eq!(view.lines[0].body, "booted");
+        // Keys that mean something in the details only scroll here.
+        assert_eq!(a.on_key(key(KeyCode::Char('s')), now), Action::None);
+        assert_eq!(a.logs_id(), Some("i1"));
+        a.on_key(key(KeyCode::Esc), now);
+        assert_eq!(a.logs_id(), None);
+        assert_eq!(a.details_id(), Some("i1"), "back in the details");
     }
 
     fn rule(id: &str, decision: Decision, resource: &str, sandbox: &str) -> PolicyRule {

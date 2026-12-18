@@ -62,6 +62,10 @@ pub const AUDITED: &[&str] = &[
     "guest.exit",
     "guest.activity_lost",
     "guest.activity_unavailable",
+    // A sandbox lost its network, or a published port could not be had:
+    // shown by `sbx logs` next to the sandbox's lifecycle.
+    "gateway.stop",
+    "port.unavailable",
     "sandbox.idle_stop",
     "sandbox.idle_setting",
     "sandbox.checkpoint",

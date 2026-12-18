@@ -12,6 +12,7 @@ pub mod custom_secrets;
 pub mod daemon;
 pub mod guest;
 pub mod idle;
+pub mod logs;
 pub mod paths;
 pub mod policy;
 pub mod ports;
@@ -55,10 +56,12 @@ pub async fn serve(
     // Followers of the connection and activity logs never finish on their own; end them
     // so that the server's graceful shutdown does not wait on them forever.
     let (connlog, activity) = (daemon.connlog.clone(), daemon.activity.clone());
+    let logs = daemon.logs.clone();
     let shutdown = async move {
         shutdown.await;
         connlog.close();
         activity.close();
+        logs.close();
     };
     let api = api::Api::new(daemon);
     tonic::transport::Server::builder()
