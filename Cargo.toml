@@ -99,6 +99,9 @@ driver-kvm = { path = "crates/driver-kvm" }
 # Sonatype lists "BSD-3-Clause-GPL-2.0" for it because the bindings are
 # generated from Linux UAPI headers (GPL-2.0 WITH Linux-syscall-note, which
 # allows this use); the crate itself is Apache-2.0 OR BSD-3-Clause.
+# kvm-ioctls (Apache-2.0 OR MIT, with kvm-bindings, Apache-2.0) only asks
+# KVM whether it has what Cloud Hypervisor needs; vetted 2026-12-18.
+kvm-ioctls = "0.24.0"
 landlock = "0.4.7"
 vhost = { version = "0.18.1", features = ["vhost-user-backend"] }
 vhost-user-backend = "0.24.1"

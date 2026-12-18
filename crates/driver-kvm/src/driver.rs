@@ -90,6 +90,11 @@ pub struct KvmDriver {
     fs_sandbox: Mutex<Option<Sandbox>>,
     /// What the virtiofsd found can do, read once at start.
     fs_features: Features,
+    /// Whether the kernel lets Cloud Hypervisor confine itself with
+    /// Landlock (it needs [`crate::confine::VMM_ABI`]).
+    vmm_landlock: bool,
+    /// KVM was found to lack what Cloud Hypervisor needs ([`KVM_TOO_OLD`]).
+    kvm_too_old: bool,
 }
 
 fn backend(msg: impl Into<String>) -> DriverError {
@@ -137,11 +142,25 @@ impl KvmDriver {
             .as_deref()
             .map(virtiofs::features)
             .unwrap_or_default();
+        let vmm_landlock = crate::confine::kernel_has_landlock(crate::confine::VMM_ABI);
+        if !vmm_landlock {
+            warn!(
+                "the kernel lacks Landlock ABI 3 (Linux 6.2): Cloud Hypervisor runs under its seccomp filter without Landlock"
+            );
+        }
+        // Only a definite no: without access to /dev/kvm yet (the kvm
+        // group needs a new login), boots report that themselves.
+        let kvm_too_old = matches!(kvm_has_user_memory2(), Ok(false));
+        if kvm_too_old {
+            warn!("{KVM_TOO_OLD}");
+        }
         Ok(Self {
             cfg,
             vms: Mutex::new(HashMap::new()),
             fs_sandbox: Mutex::new(None),
             fs_features,
+            vmm_landlock,
+            kvm_too_old,
         })
     }
 
@@ -221,6 +240,9 @@ impl KvmDriver {
     }
 
     async fn boot(&self, id: &str, restore: Option<PathBuf>) -> Result<()> {
+        if self.kvm_too_old {
+            return Err(backend(KVM_TOO_OLD));
+        }
         let spec = {
             let mut vms = self.lock();
             let e = vms
@@ -272,6 +294,7 @@ impl KvmDriver {
         let extra = Extra {
             restore,
             save_to: Some(save_to),
+            landlock: self.vmm_landlock,
         };
         let mut cmd = Command::new(self.ch()?);
         cmd.arg("-v")
@@ -793,6 +816,19 @@ impl Drop for KvmDriver {
     }
 }
 
+/// Cloud Hypervisor maps guest memory with `KVM_SET_USER_MEMORY_REGION2`
+/// and refuses to start a VM on a kernel without it.
+const KVM_TOO_OLD: &str = "this kernel's KVM lacks KVM_CAP_USER_MEMORY2, which Cloud Hypervisor needs: run Linux 6.8 or later (Debian 12: the bookworm-backports kernel; Ubuntu 22.04: the HWE kernel)";
+
+/// Whether KVM offers what Cloud Hypervisor needs, asked of a VM as it
+/// asks (a distribution kernel may backport it, so the version is no guide).
+fn kvm_has_user_memory2() -> io::Result<bool> {
+    let vm = kvm_ioctls::Kvm::new()
+        .and_then(|k| k.create_vm())
+        .map_err(io::Error::from)?;
+    Ok(vm.check_extension(kvm_ioctls::Cap::UserMemory2))
+}
+
 /// `sbx doctor`'s checks for a Linux host.
 async fn host_checks(cfg: &Config, fs: Features) -> Vec<HostCheck> {
     let mut checks = Vec::new();
@@ -802,9 +838,13 @@ async fn host_checks(cfg: &Config, fs: Features) -> Vec<HostCheck> {
         .open("/dev/kvm");
     checks.push(HostCheck {
         name: "kvm".into(),
-        ok: kvm.is_ok(),
+        ok: kvm.is_ok() && matches!(kvm_has_user_memory2(), Ok(true)),
         detail: match kvm {
-            Ok(_) => "/dev/kvm is available".into(),
+            Ok(_) => match kvm_has_user_memory2() {
+                Ok(true) => "/dev/kvm is available".into(),
+                Ok(false) => KVM_TOO_OLD.into(),
+                Err(e) => format!("/dev/kvm opens, but KVM cannot create a VM: {e}"),
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 "no /dev/kvm: enable virtualization (VT-x/AMD-V) in the firmware, or nested virtualization if this is a VM".into()
             }
@@ -860,22 +900,35 @@ async fn host_checks(cfg: &Config, fs: Features) -> Vec<HostCheck> {
             },
         });
     }
-    let landlock = crate::confine::kernel_supports_landlock();
-    checks.push(HostCheck {
-        name: "landlock".into(),
-        ok: landlock,
-        detail: if landlock {
-            "the kernel enforces Landlock (confines the VMM and file sharing)".into()
-        } else {
-            "the kernel does not enforce Landlock: the VMM and virtiofsd run without it".into()
-        },
-    });
+    checks.push(landlock_check(
+        crate::confine::kernel_has_landlock(landlock::ABI::V1),
+        crate::confine::kernel_has_landlock(crate::confine::VMM_ABI),
+    ));
     checks.push(HostCheck {
         name: "architecture".into(),
         ok: cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
         detail: std::env::consts::ARCH.into(),
     });
     checks
+}
+
+/// `sbx doctor`'s Landlock line: whether the kernel has Landlock at all,
+/// and whether it has the ABI Cloud Hypervisor needs to use it.
+fn landlock_check(any: bool, vmm: bool) -> HostCheck {
+    let detail = match (any, vmm) {
+        (_, true) => "the kernel enforces Landlock (confines the VMM and file sharing)",
+        (true, false) => {
+            "the kernel's Landlock predates ABI 3 (Linux 6.2): it confines file sharing, and the VMM runs under its seccomp filter alone"
+        }
+        (false, false) => {
+            "the kernel does not enforce Landlock: the VMM and virtiofsd run without it"
+        }
+    };
+    HostCheck {
+        name: "landlock".into(),
+        ok: any,
+        detail: detail.into(),
+    }
 }
 
 #[cfg(test)]
@@ -911,5 +964,16 @@ mod tests {
         std::fs::write(run.join("abc/api.sock"), "").unwrap();
         reap_stale(&run);
         assert!(!run.join("abc").exists());
+    }
+
+    #[test]
+    fn the_landlock_check_says_what_it_confines() {
+        let full = landlock_check(true, true);
+        assert!(full.ok && full.detail.contains("confines the VMM and file sharing"));
+        // Debian 12's 6.1: Landlock, but not the ABI Cloud Hypervisor needs.
+        let old = landlock_check(true, false);
+        assert!(old.ok && old.detail.contains("seccomp filter alone"));
+        let none = landlock_check(false, false);
+        assert!(!none.ok && none.detail.contains("run without it"));
     }
 }

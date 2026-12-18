@@ -41,8 +41,9 @@ Linux sandboxes run on Cloud Hypervisor with KVM: you need access to
 `cloud-hypervisor` and `virtiofsd` helpers, which the Linux packages put in
 `<prefix>/libexec/sbx` (`SBX_CH` and `SBX_VIRTIOFSD` point at others).
 `sbx doctor` checks all of it and names the fix. Everything runs as you, never
-root: the VMM is confined with Landlock to its own sandbox's files, and
-virtiofsd to the shared folder.
+root: the VMM is confined with Landlock to its own sandbox's files (on Linux
+6.2 or later; before that it has its seccomp filter only), and virtiofsd to
+the shared folder.
 
 ## Everyday commands
 

@@ -162,7 +162,13 @@ because unix socket paths are limited to 107 bytes):
 
 **Confinement.** Cloud Hypervisor runs with its default seccomp filter and
 `--landlock`: it may open only its run directory, the kernel, its disks, its
-save directory and `/dev/urandom`. virtiofsd runs `--sandbox=namespace` where
+save directory and `/dev/urandom`. Cloud Hypervisor treats every filesystem
+access up to Landlock ABI 3 (`Truncate`, Linux 6.2) as a hard requirement, so
+on a kernel without it sbxd leaves `--landlock` off and the VMM runs under
+seccomp alone; `sbx doctor` says which. The host needs Linux 6.8 or later all
+the same: Cloud Hypervisor (v55) requires `KVM_CAP_USER_MEMORY2`, and sbxd
+asks KVM for it (doctor, and before each boot) rather than trusting the
+version, since distribution kernels backport. virtiofsd runs `--sandbox=namespace` where
 unprivileged user namespaces work; where they do not (Ubuntu 24.04 restricts
 them through AppArmor unless a profile allows it), sbxd re-executes itself as
 a Landlock launcher (`sbxd __sbx-landlock`) that limits virtiofsd to the
