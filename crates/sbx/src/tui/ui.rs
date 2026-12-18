@@ -20,6 +20,7 @@ use super::app::{
     RuleForm, SecretField, SecretForm, TEMPLATES, Usage, rule_scope, scope_label, target,
 };
 use super::logo;
+use super::logs::LogsView;
 use crate::inspect::{Change, sections};
 
 const GREEN: Color = Color::Rgb(0x73, 0xef, 0x4b);
@@ -1454,7 +1455,60 @@ fn details(f: &mut Frame, app: &App, area: Rect, v: &DetailsView) {
                 }
             ),
         ),
+        DetailsSub::Logs(view) => sandbox_logs(f, area, view, &v.name),
     }
+}
+
+/// A sandbox's logs over its details: console lines in grey, sbxd's events
+/// muted, its warnings and errors red; the newest at the bottom.
+fn sandbox_logs(f: &mut Frame, area: Rect, view: &LogsView, name: &str) {
+    let state = if view.back > 0 {
+        format!("{} newer below", view.back.min(view.lines.len()))
+    } else {
+        "live".to_owned()
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(GREEN))
+        .title(Span::styled(
+            format!(" {name} · logs · {state} "),
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        ))
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let height = usize::from(inner.height);
+    let mut lines: Vec<Line> = view
+        .window(height)
+        .map(|l| {
+            let style = if l.alert {
+                Style::new().fg(RED)
+            } else if l.console {
+                Style::new().fg(GREY)
+            } else {
+                Style::new().fg(MUTED)
+            };
+            Line::from(vec![
+                Span::styled(format!("{} ", l.head), Style::new().fg(MUTED)),
+                Span::styled(l.body.clone(), style),
+            ])
+        })
+        .collect();
+    if let Some(e) = &view.error {
+        lines.push(Line::styled(format!("✗ {e}"), Style::new().fg(RED)));
+    } else if lines.is_empty() {
+        let note = if view.joined {
+            "Nothing logged yet."
+        } else {
+            "Loading…"
+        };
+        lines.push(Line::styled(note, Style::new().fg(MUTED)));
+    }
+    // An error line can push one more than fits: keep the newest.
+    let skip = lines.len().saturating_sub(height);
+    f.render_widget(Paragraph::new(lines.split_off(skip)), inner);
 }
 
 fn keys(f: &mut Frame, app: &App, area: Rect) {
@@ -1472,6 +1526,12 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
             DetailsSub::ConfirmUnpublish { .. } => &[("y", "unpublish"), ("any key", "keep")],
             DetailsSub::PickPolicy(_) => &[("↑↓", "choose"), ("enter", "swap"), ("esc", "cancel")],
             DetailsSub::ConfirmPolicy { .. } => &[("y", "swap"), ("any key", "keep")],
+            DetailsSub::Logs(_) => &[
+                ("↑↓/pgup/pgdn", "scroll"),
+                ("home", "oldest"),
+                ("end", "newest, live"),
+                ("esc", "back"),
+            ],
             DetailsSub::None => &[
                 ("a", "attach"),
                 ("x", "shell"),
@@ -1481,6 +1541,7 @@ fn keys(f: &mut Frame, app: &App, area: Rect) {
                 ("u", "unpublish"),
                 ("P", "policy"),
                 ("A", "activity"),
+                ("L", "logs"),
                 ("pgup/pgdn", "scroll"),
                 ("esc", "back"),
             ],
@@ -1656,6 +1717,7 @@ fn help(f: &mut Frame, area: Rect) {
         ("    p / u", "opened: publish or unpublish a port"),
         ("    P", "opened: swap its egress policy"),
         ("    A", "opened: what it ran (the Activity tab)"),
+        ("    L", "opened: its logs (console and sbxd), live"),
         ("  s", "start or stop it"),
         ("  c", "create a sandbox and attach"),
         ("  r", "remove it"),
@@ -2307,6 +2369,69 @@ mod tests {
         assert_eq!(age(10, 0), "0s");
         assert_eq!(bytes(512 << 20), "512M");
         assert_eq!(bytes(3 << 29), "1.5G");
+    }
+
+    #[test]
+    fn the_logs_view_shows_the_newest_lines_and_says_when_scrolled_back() {
+        use super::super::app::{DetailsSub, DetailsView};
+        use super::super::logs::Update;
+        use sbx_proto::v1::{SandboxLogEntry, SandboxLogSource};
+        let mut app = App::new("/".into());
+        app.set_sandboxes(vec![sandbox("1", "app-claude", State::Running)]);
+        let mut view = LogsView::default();
+        let loading = |view: &LogsView| {
+            let mut app = App::new("/".into());
+            app.modal = Modal::Details(DetailsView {
+                id: "1".into(),
+                name: "app-claude".into(),
+                port_pick: None,
+                scroll: 0,
+                sub: DetailsSub::Logs(view.clone()),
+            });
+            render(&app, 100, 30)
+        };
+        assert!(loading(&view).contains("Loading…"));
+        view.apply(Update::Reset);
+        assert!(loading(&view).contains("Nothing logged yet."));
+        for i in 0..100 {
+            view.apply(Update::Entry(Box::new(SandboxLogEntry {
+                time_unix_ms: 1_797_330_692_000 + i,
+                source: SandboxLogSource::Console.into(),
+                text: format!("line {i}"),
+                ..Default::default()
+            })));
+        }
+        view.apply(Update::Entry(Box::new(SandboxLogEntry {
+            time_unix_ms: 1_797_330_693_000,
+            source: SandboxLogSource::Daemon.into(),
+            kind: "gateway.stop".into(),
+            level: "WARN".into(),
+            text: "gateway failed".into(),
+            ..Default::default()
+        })));
+        let out = loading(&view);
+        assert!(out.contains("app-claude · logs · live"), "{out}");
+        assert!(out.contains("10:31:32.099 console line 99"), "{out}");
+        assert!(
+            out.contains("10:31:33.000 sbxd    gateway.stop WARN gateway failed"),
+            "{out}"
+        );
+        assert!(!out.contains("line 0 "), "the oldest scrolled away: {out}");
+        assert!(out.contains("L logs") || out.contains("esc back"), "{out}");
+        view.on_key(crossterm::event::KeyCode::Home, 10);
+        let out = loading(&view);
+        assert!(out.contains("newer below"), "{out}");
+        assert!(out.contains("console line 0"), "{out}");
+        // A tiny terminal does not panic.
+        let mut app = App::new("/".into());
+        app.modal = Modal::Details(DetailsView {
+            id: "1".into(),
+            name: "app-claude".into(),
+            port_pick: None,
+            scroll: 0,
+            sub: DetailsSub::Logs(view),
+        });
+        render(&app, 20, 5);
     }
 
     #[test]

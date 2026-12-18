@@ -157,6 +157,7 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | Start a sandbox on another policy | `sbx run claude . --policy deny-all` |
 | Watch the network | `sbx policy log -f` |
 | See every command the agent runs | `sbx activity myapp-claude -f` |
+| Read what a sandbox logged (boot, sbxd's events) | `sbx logs myapp-claude -f` |
 | Give an older sandbox the command monitor | `sbx stop myapp-claude` · `sbx upgrade myapp-claude` |
 | Store a key | `sbx secret set github` (or `gh auth token \| sbx secret set github`) |
 | Store a key for any API | `sbx secret set-custom --host api.example.com --env API_KEY` |

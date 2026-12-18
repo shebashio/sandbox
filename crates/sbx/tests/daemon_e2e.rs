@@ -2443,3 +2443,214 @@ async fn upgrade_replaces_only_the_root_disk_of_a_stopped_sandbox() {
     .unwrap();
     h.shutdown().await;
 }
+
+fn logs_req(sandbox: &str, follow: bool) -> sbx_proto::v1::SandboxLogsRequest {
+    sbx_proto::v1::SandboxLogsRequest {
+        sandbox: sandbox.to_owned(),
+        follow,
+        ..Default::default()
+    }
+}
+
+/// An audit event about `sandbox`, as sbxd's audit layer would write it.
+fn audit_event(kind: &str, level: &str, sandbox: &str, extra: &[(&str, &str)]) -> sbx_audit::Event {
+    let mut fields = serde_json::Map::new();
+    fields.insert("sandbox".into(), sandbox.into());
+    for (k, v) in extra {
+        fields.insert((*k).into(), (*v).into());
+    }
+    sbx_audit::Event {
+        kind: kind.into(),
+        level: level.into(),
+        target: "sbxd::daemon".into(),
+        fields,
+    }
+}
+
+/// A sandbox's logs so far, as `sbx logs` prints them.
+async fn log_lines(
+    c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
+    req: sbx_proto::v1::SandboxLogsRequest,
+) -> Vec<String> {
+    let mut stream = c.logs(req).await.unwrap().into_inner();
+    let mut lines = Vec::new();
+    while let Some(e) = stream.message().await.unwrap() {
+        lines.push(sbx::logs::entry_line(&e));
+    }
+    lines
+}
+
+/// Waits until the logs have a line containing `want` (the console pump
+/// runs every 200 ms).
+async fn logs_show(
+    c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
+    sandbox: &str,
+    want: &str,
+) -> Vec<String> {
+    for _ in 0..250 {
+        let lines = log_lines(c, logs_req(sandbox, false)).await;
+        if lines.iter().any(|l| l.contains(want)) {
+            return lines;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the logs of {sandbox} never showed {want:?}");
+}
+
+/// Reads a follower until a line containing `want` arrives.
+async fn follow_until(live: &mut tonic::Streaming<sbx_proto::v1::SandboxLogEntry>, want: &str) {
+    let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(e) = live.message().await.unwrap() {
+            if sbx::logs::entry_line(&e).contains(want) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(found, "the follower never got {want:?}");
+}
+
+fn append_console(path: &std::path::Path, text: &str) {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn logs_merge_the_console_with_sbxds_events_and_follow_them() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let audit = sbx_audit::AuditLog::open(&h.paths.audit).unwrap();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    audit
+        .append(audit_event("sandbox.create", "INFO", &s.id, &[]))
+        .unwrap();
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    // Play the guest: it writes to its console.
+    let console = h.driver.spec(&s.id).unwrap().console_log;
+    append_console(
+        &console,
+        "[    0.000000] Booting Linux\n\x1b[31msbx-init ready\x1b[0m\r\n",
+    );
+    let lines = logs_show(c, &s.name, "sbx-init ready").await;
+    audit
+        .append(audit_event(
+            "sandbox.start",
+            "INFO",
+            &s.id,
+            &[("mode", "boot")],
+        ))
+        .unwrap();
+    audit
+        .append(audit_event("sandbox.start", "INFO", "ffffffffffff", &[]))
+        .unwrap();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].ends_with(" sbxd    sandbox.create"), "{lines:?}");
+    assert!(lines[1].ends_with(" console [    0.000000] Booting Linux"));
+    assert!(
+        lines[2].ends_with(" console sbx-init ready"),
+        "escapes dropped"
+    );
+
+    let lines = log_lines(c, logs_req(&s.id, false)).await;
+    assert_eq!(
+        lines.len(),
+        4,
+        "another sandbox's events stay out: {lines:?}"
+    );
+    assert!(lines[3].ends_with(" sbxd    sandbox.start mode=boot"));
+    let mut last = logs_req(&s.id, false);
+    last.tail = 1;
+    assert_eq!(log_lines(c, last).await, lines[3..]);
+    let mut later = logs_req(&s.id, false);
+    later.since_unix_ms = i64::MAX;
+    assert!(log_lines(c, later).await.is_empty());
+
+    // The CLI prints the same, and JSON lines with --json.
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_sbx"))
+        .arg("--home")
+        .arg(&h.paths.home)
+        .args(["logs", &s.name, "-n", "2", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(json.len(), 2);
+    assert_eq!(json[0]["source"], "console");
+    assert_eq!(json[1]["kind"], "sandbox.start");
+    assert_eq!(json[1]["fields"]["mode"], "boot");
+
+    // Following: what is logged next arrives as it is logged.
+    let mut live = c.logs(logs_req(&s.name, true)).await.unwrap().into_inner();
+    follow_until(&mut live, "sandbox.start mode=boot").await;
+    append_console(&console, "hello from the guest\n");
+    follow_until(&mut live, "console hello from the guest").await;
+    audit
+        .append(audit_event(
+            "gateway.stop",
+            "WARN",
+            &s.id,
+            &[("message", "gateway failed")],
+        ))
+        .unwrap();
+    follow_until(&mut live, "sbxd    gateway.stop WARN gateway failed").await;
+
+    // A last line the guest never finished is kept when it stops.
+    append_console(&console, "powering off");
+    c.stop(StopRequest {
+        sandbox: s.id.clone(),
+        force: false,
+    })
+    .await
+    .unwrap();
+    let lines = log_lines(c, logs_req(&s.id, false)).await;
+    assert!(
+        lines.last().unwrap().ends_with(" console powering off"),
+        "{lines:?}"
+    );
+
+    // Removing the sandbox ends its followers.
+    c.remove(RemoveRequest {
+        sandbox: s.id.clone(),
+        force: false,
+    })
+    .await
+    .unwrap();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while live.message().await.unwrap().is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the follower outlived its sandbox");
+    let err = c.logs(logs_req(&s.name, false)).await.unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn stopping_sbxd_ends_log_followers() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    let mut live = c.logs(logs_req(&s.id, true)).await.unwrap().into_inner();
+    tokio::time::timeout(std::time::Duration::from_secs(10), h.shutdown())
+        .await
+        .expect("sbxd waited on a log follower");
+    assert!(matches!(live.message().await, Ok(None) | Err(_)));
+}

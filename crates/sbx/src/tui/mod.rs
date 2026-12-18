@@ -10,6 +10,7 @@
 
 mod app;
 mod logo;
+mod logs;
 pub(crate) mod ui;
 
 use std::path::{Path, PathBuf};
@@ -53,6 +54,8 @@ enum Msg {
     Activity(Box<sbx_proto::v1::ProcessEvent>),
     /// A fresh inspection of the sandbox whose details are open.
     Details(String, Result<Box<(Sandbox, Policy)>, String>),
+    /// News for the logs view open on this sandbox.
+    SandboxLogs(String, logs::Update),
     Done {
         id: Option<String>,
         result: Result<String, String>,
@@ -78,6 +81,8 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
     ));
     let follower = tokio::spawn(follow(client.clone(), tx.clone()));
     let watcher = tokio::spawn(follow_activity(client.clone(), tx.clone()));
+    let (logs_tx, logs_rx) = watch::channel(None);
+    let reader = tokio::spawn(logs::follow(client.clone(), tx.clone(), logs_rx));
 
     // The create form's default workspace, only if it can be written down
     // exactly: a lossy conversion could name a different directory.
@@ -92,6 +97,7 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
         rx,
         refresh,
         details: details_tx,
+        logs: logs_tx,
     };
     let result = event_loop(
         &mut terminal,
@@ -105,6 +111,7 @@ pub async fn run(client: Client, home: Option<PathBuf>) -> Result<i32> {
     poller.abort();
     follower.abort();
     watcher.abort();
+    reader.abort();
     result
 }
 
@@ -116,6 +123,8 @@ struct Links {
     refresh: Arc<Notify>,
     /// The sandbox whose details are open, for the poller to inspect.
     details: watch::Sender<Option<String>>,
+    /// The sandbox whose logs are open, for their follower.
+    logs: watch::Sender<Option<String>>,
 }
 
 async fn event_loop(
@@ -150,6 +159,12 @@ async fn event_loop(
                     {
                         links.refresh.notify_one();
                     }
+                    let logs = app.logs_id().map(str::to_owned);
+                    links.logs.send_if_modified(|cur| {
+                        let changed = *cur != logs;
+                        cur.clone_from(&logs);
+                        changed
+                    });
                     match action {
                         Action::None => {}
                         Action::Quit => return Ok(0),
@@ -191,6 +206,7 @@ async fn event_loop(
                 Msg::ActivityReset => app.reset_activity(),
                 Msg::Activity(e) => app.add_activity(&e),
                 Msg::Details(id, r) => app.set_details(id, r.map(|b| *b)),
+                Msg::SandboxLogs(id, u) => app.on_sandbox_logs(&id, u),
                 Msg::Done { id, result } => {
                     if let Some(id) = id {
                         app.busy.remove(&id);

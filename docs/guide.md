@@ -155,7 +155,9 @@ published port, `A` lists what it ran (the Activity tab, filtered to it),
 `p` publishes a new one (`8080:3000`, or `3000` to let the OS
 pick the host port) and `u` unpublishes the selected one after a yes. `P`
 picks another egress policy for it; after a yes, its new connections follow
-that policy at once (open ones are not re-checked). Every
+that policy at once (open ones are not re-checked). `L` opens its
+[logs](#logs), live, in a view that ↑↓, PgUp/PgDn, Home and End scroll
+(End follows the newest again); `esc` comes back to the details. Every
 key there goes to the sandbox you opened, even if the list behind it moves.
 PgUp/PgDn scroll it on a short terminal, and `esc` goes back.
 
@@ -579,6 +581,56 @@ state disk (`/root`, `/home` and `/var/lib/docker`), the workspace, ports,
 policy and secrets. Changes made outside the state disk, such as packages
 installed into `/usr`, are lost, and the next start is a fresh boot rather
 than a resume. It refuses a running sandbox.
+
+## Logs
+
+`sbx logs` shows what a sandbox logged, oldest first, merged by time: its
+guest console (the kernel and sbx-init) and sbxd's own events about it
+(created, started or resumed, a resume skipped, stopped, a save that failed,
+ports, its gateway stopping or failing, refused connections, secrets it
+could not get).
+
+```bash
+sbx logs myproject-base               # everything since it was created
+sbx logs myproject-base -f            # then each new line as it comes
+sbx logs myproject-base --since 10m   # the last 10 minutes (30s, 2h, 1d, 1h30m)
+sbx logs myproject-base -n 50         # the last 50 lines
+sbx logs myproject-base --json        # one JSON object per line
+```
+
+```text
+2026-12-17T10:31:32.101Z console [    0.000000] Booting Linux on physical CPU 0x0000000000 [0x610f0000]
+2026-12-17T10:31:32.588Z console 2026-12-17T10:31:32.571Z  INFO sbx-init ready version="0.1.0" pid1=true
+2026-12-17T10:31:33.012Z sbxd    sandbox.start mode=boot ms=812
+2026-12-17T10:42:07.430Z sbxd    gateway.stop WARN gateway failed error="…"
+```
+
+Times are the host's, in UTC. Console lines are stamped by sbxd when it
+reads them (within a fifth of a second), never by the guest's clock, which
+the guest can set and which stands still while a sandbox is saved. Escape
+sequences and other control characters the guest prints are removed or
+replaced, so a sandbox cannot drive your terminal. `-f` ends when the
+sandbox is removed or sbxd stops; `-n` and `--since` apply to what is
+already logged.
+
+Where they come from, all through sbxd (`sbx` never reads its files):
+
+- **Console.** The VM writes its console to
+  `$SBX_HOME/sandboxes/<id>/console.log`, emptied at each start. While the
+  sandbox runs, sbxd moves each line, stamped, into `console.timed.log`
+  next to it. Both are bounded whatever the guest prints: `console.log` is
+  emptied each time 1 MiB of it has been read, more than 8 MiB written
+  between two reads is skipped (with a line saying how much), lines are cut
+  at 4 KiB, and `console.timed.log` is renamed to `console.timed.log.1`
+  (replacing the one before) before it passes 4 MiB. Older lines go first.
+- **sbxd's events** are the [audit log](#audit-log)'s records for that
+  sandbox, from its latest `sandbox.create` on (a sandbox made again in the
+  same folder has the same id). Allowed connections and lookups are left
+  out (`sbx policy log` has them; refused ones are shown), and so is each
+  program it runs (`sbx activity` has those). sbxd's own diagnostic output
+  (its stderr, `~/Library/Logs/sbx/` under launchd) is not included.
+
+`sbx rm` deletes a sandbox's console files with it; its audit records stay.
 
 ## Audit log
 
