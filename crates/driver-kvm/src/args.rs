@@ -84,6 +84,9 @@ pub struct Extra {
     /// A directory the VMM may write a snapshot into (`vm.snapshot`). It
     /// is fixed at start, since Landlock rules cannot be added later.
     pub save_to: Option<PathBuf>,
+    /// Confine the VMM with Landlock (the kernel has
+    /// [`crate::confine::VMM_ABI`]).
+    pub landlock: bool,
 }
 
 /// The full argument list (without the program name).
@@ -151,7 +154,7 @@ pub fn ch_args(spec: &VmSpec, layout: &Layout, extra: &Extra) -> Vec<OsString> {
     // takes its rules from the snapshot's config (the same paths: the run
     // directory, the disks, the save directory it is restored from), and
     // Cloud Hypervisor refuses `--landlock-rules` beside `--restore`.
-    if extra.restore.is_none() {
+    if extra.landlock && extra.restore.is_none() {
         a.push("--landlock".into());
         let mut rules: Vec<(PathBuf, &str)> =
             vec![(layout.dir.clone(), "rw"), (spec.kernel.clone(), "r")];
@@ -213,7 +216,10 @@ mod tests {
         let a = strings(ch_args(
             &spec(),
             &Layout::new("/run/sbx/abc123"),
-            &Extra::default(),
+            &Extra {
+                landlock: true,
+                ..Extra::default()
+            },
         ));
         assert_eq!(
             value_of(&a, "--api-socket"),
@@ -270,6 +276,7 @@ mod tests {
     fn restore_takes_the_snapshot_and_no_boot_options() {
         let extra = Extra {
             restore: Some("/s/vm.state".into()),
+            landlock: true,
             ..Extra::default()
         };
         let a = strings(ch_args(&spec(), &Layout::new("/r"), &extra));
@@ -287,12 +294,20 @@ mod tests {
     fn the_save_directory_is_writable() {
         let extra = Extra {
             save_to: Some("/h/vmm-saves/abc".into()),
+            landlock: true,
             ..Extra::default()
         };
         let a = strings(ch_args(&spec(), &Layout::new("/r"), &extra));
         let rules = value_of(&a, "--landlock-rules");
         assert!(rules.contains(&"path=/h/vmm-saves/abc,access=rw"));
-        let a = strings(ch_args(&spec(), &Layout::new("/r"), &Extra::default()));
+        let a = strings(ch_args(
+            &spec(),
+            &Layout::new("/r"),
+            &Extra {
+                landlock: true,
+                ..Extra::default()
+            },
+        ));
         assert!(
             !value_of(&a, "--landlock-rules")
                 .iter()
@@ -314,5 +329,18 @@ mod tests {
         s.disks[0].path = "/s/a,b.img".into();
         assert!(check_paths(&s, &Layout::new("/r")).is_err());
         assert!(check_paths(&spec(), &Layout::new("/r")).is_ok());
+    }
+
+    #[test]
+    fn without_landlock_for_the_vmm_there_are_no_rules() {
+        // A kernel before Landlock ABI 3: Cloud Hypervisor would refuse
+        // to start with `--landlock`, so it runs under seccomp alone.
+        let extra = Extra {
+            save_to: Some("/h/vmm-saves/abc".into()),
+            ..Extra::default()
+        };
+        let a = strings(ch_args(&spec(), &Layout::new("/r"), &extra));
+        assert!(!a.iter().any(|x| x.starts_with("--landlock")));
+        assert_eq!(value_of(&a, "--kernel"), ["/g/Image"]);
     }
 }

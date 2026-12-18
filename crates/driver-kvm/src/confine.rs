@@ -16,8 +16,8 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
 use landlock::{
-    ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
-    path_beneath_rules,
+    ABI, Access, AccessFs, CompatLevel, Compatible as _, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    RulesetStatus, path_beneath_rules,
 };
 
 /// sbxd's first argument that asks for this.
@@ -25,6 +25,11 @@ pub const ENTRY: &str = "__sbx-landlock";
 
 /// The highest Landlock ABI asked for; older kernels get what they have.
 const ABI_WANTED: ABI = ABI::V3;
+
+/// The Landlock ABI Cloud Hypervisor's `--landlock` needs: it handles
+/// every filesystem access up to ABI 3 (`Truncate`, Linux 6.2) as a hard
+/// requirement and refuses to start on an older kernel.
+pub const VMM_ABI: ABI = ABI::V3;
 
 /// System paths every dynamically linked program needs to read.
 const SYSTEM_READ: &[&str] = &[
@@ -135,10 +140,15 @@ pub fn run(args: &[OsString]) -> io::Error {
         .exec()
 }
 
-/// Whether the running kernel enforces Landlock (for `sbx doctor`).
-pub fn kernel_supports_landlock() -> bool {
-    std::fs::read_to_string("/sys/kernel/security/lsm")
-        .is_ok_and(|lsms| lsms.split(',').any(|l| l.trim() == "landlock"))
+/// Whether the running kernel enforces Landlock with every filesystem
+/// access of `abi`. Found by creating, not applying, a ruleset that
+/// requires them.
+pub fn kernel_has_landlock(abi: ABI) -> bool {
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(abi))
+        .and_then(|r| r.create())
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -185,7 +195,7 @@ mod tests {
     /// file and not one outside its rules.
     #[test]
     fn a_confined_program_reads_only_what_it_may() {
-        if !kernel_supports_landlock() {
+        if !kernel_has_landlock(ABI::V1) {
             eprintln!("skipped: no Landlock on this kernel");
             return;
         }

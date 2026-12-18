@@ -36,7 +36,7 @@ cd ~/code/myapp && sbx run claude .   # Claude Code, approval prompts off, safel
 That's it. The first run pulls and verifies the template, builds its disk and
 installs Claude Code. After that, `sbx run` is back in seconds.
 
-**Linux** (KVM; Ubuntu, Debian, Fedora, RHEL; x86_64 and arm64): `.deb`,
+**Linux** (KVM, Linux 6.8 or later; Ubuntu, Debian, Fedora, RHEL; x86_64 and arm64): `.deb`,
 `.rpm` or tarball, then `systemctl --user enable --now sbxd`. See
 [docs/linux.md](docs/linux.md).
 

@@ -14,6 +14,10 @@
 # Runs on Linux of the same ARCH (virtiofsd is built natively) with git, curl,
 # a C toolchain, pkg-config, libseccomp-dev and libcap-ng-dev. virtiofsd links
 # libseccomp and libcap-ng statically, so it needs only glibc at run time.
+#
+# VIRTIOFSD_LINK=dynamic links them dynamically instead, for a local test
+# host whose distribution ships no static libcap-ng (Fedora, RHEL). Release
+# packages never use it.
 set -euo pipefail
 
 usage() { echo "usage: $0 x86_64|aarch64 OUTDIR" >&2; exit 2; }
@@ -87,21 +91,31 @@ libdir() {
   [[ "${a}" == /* ]] || { echo "${1} not found: install libseccomp-dev and libcap-ng-dev" >&2; exit 1; }
   dirname "${a}"
 }
-seccomp_dir="$(libdir libseccomp.a)"
-capng_dir="$(libdir libcap-ng.a)"
+link="${VIRTIOFSD_LINK:-static}"
+case "${link}" in
+  static)
+    seccomp_dir="$(libdir libseccomp.a)"
+    capng_dir="$(libdir libcap-ng.a)"
+    link_env=(LIBSECCOMP_LINK_TYPE=static "LIBSECCOMP_LIB_PATH=${seccomp_dir}"
+      LIBCAPNG_LINK_TYPE=static "LIBCAPNG_LIB_PATH=${capng_dir}")
+    ;;
+  dynamic)
+    echo "    linking libseccomp and libcap-ng dynamically: for this host only, not for packages"
+    link_env=()
+    ;;
+  *) echo "VIRTIOFSD_LINK must be static or dynamic, not '${link}'" >&2; exit 2 ;;
+esac
 # With this repository's pinned compiler (rust-toolchain.toml).
 toolchain="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "${root}/rust-toolchain.toml")"
 (
   cd "${src}"
-  RUSTUP_TOOLCHAIN="${toolchain}" \
-  LIBSECCOMP_LINK_TYPE=static LIBSECCOMP_LIB_PATH="${seccomp_dir}" \
-  LIBCAPNG_LINK_TYPE=static LIBCAPNG_LIB_PATH="${capng_dir}" \
+  env RUSTUP_TOOLCHAIN="${toolchain}" "${link_env[@]}" \
     cargo build --quiet --release --locked \
       --target-dir "${work}/virtiofsd-target"
 )
 cp "${work}/virtiofsd-target/release/virtiofsd" "${work}/virtiofsd.bin"
 cp "${src}/LICENSE-APACHE" "${src}/LICENSE-BSD-3-Clause" "${work}/licenses/virtiofsd/"
-if readelf -d "${work}/virtiofsd.bin" | grep -E 'NEEDED.*(libseccomp|libcap-ng)'; then
+if [[ "${link}" == static ]] && readelf -d "${work}/virtiofsd.bin" | grep -E 'NEEDED.*(libseccomp|libcap-ng)'; then
   echo "virtiofsd links libseccomp or libcap-ng dynamically" >&2
   exit 1
 fi

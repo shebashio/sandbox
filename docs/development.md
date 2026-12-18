@@ -200,7 +200,19 @@ scripts/linux-testbed.sh down
 
 Each VM sees the checkout read-only at the same path and builds into
 `~/target` inside the VM. `test` fetches the pinned helpers with
-`scripts/fetch-vmm.sh` unless `SBX_CH` and `SBX_VIRTIOFSD` are set in the VM.
+`scripts/fetch-vmm.sh` unless `SBX_CH` and `SBX_VIRTIOFSD` are set in the VM
+(on Fedora, which has no static libcap-ng, it links that VM's virtiofsd
+dynamically). `up` provisions again a VM whose provisioning did not finish.
+
+Known limits of the testbed, not of sbx:
+
+- **Debian 12** needs its bookworm-backports kernel (Cloud Hypervisor needs
+  Linux 6.8): `sudo apt install -t bookworm-backports linux-image-cloud-arm64`
+  in the VM, then restart it. On the stock 6.1 `sbx doctor` says so.
+- **Fedora 45** (Linux 7.2): restoring a saved VM makes macOS stop the whole
+  Lima VM (no guest panic; the nested hypervisor ends it). Everything else
+  passes, including the cold-boot path. Ubuntu 24.04 (6.8) and Debian 12
+  (6.12) resume fine on the same Mac.
 
 ## Releasing
 

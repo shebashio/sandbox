@@ -10,18 +10,25 @@ per shared folder. Both are bundled, pinned and checksummed
 
 | Distribution | Versions | Package |
 |---|---|---|
-| Ubuntu | 22.04, 24.04 | `.deb` |
-| Debian | 12, 13 | `.deb` |
+| Ubuntu | 24.04 and later; 22.04 with the HWE kernel (6.8) | `.deb` |
+| Debian | 13; 12 with the bookworm-backports kernel | `.deb` |
 | Fedora | 41 and later | `.rpm` |
-| RHEL, Rocky Linux, AlmaLinux | 9 | `.rpm` |
+| RHEL, Rocky Linux, AlmaLinux | 10; 9 only if its kernel passes `sbx doctor`'s `kvm` check (not yet tested) | `.rpm` |
 
-On x86_64 and arm64 (aarch64). Other distributions with glibc 2.34 or newer
-and systemd can use the tarball.
+On x86_64 and arm64 (aarch64). Other distributions with glibc 2.34 or newer,
+systemd and a new enough kernel (below) can use the tarball.
 
 ## Requirements
 
 - **KVM.** `/dev/kvm` must exist: virtualization enabled in the firmware
   (Intel VT-x or AMD-V; on arm64, a kernel booted at EL2).
+- **Linux 6.8 or later.** Cloud Hypervisor maps guest memory with
+  `KVM_SET_USER_MEMORY_REGION2` and will not start a VM without it
+  (`KVM_CAP_USER_MEMORY2`, new in 6.8). On Debian 12 install the backports
+  kernel (`sudo apt install -t bookworm-backports linux-image-amd64`, or
+  `-arm64`, then reboot); on Ubuntu 22.04 the HWE kernel
+  (`sudo apt install linux-generic-hwe-22.04`). `sbx doctor` asks KVM itself,
+  so a distribution kernel that backports it passes too.
 - **Access to `/dev/kvm`** for the user who runs `sbxd`:
 
   | Distribution | `/dev/kvm` | What to do |
@@ -137,6 +144,12 @@ those releases do not restrict user namespaces anyway. Local additions go in
 With the tarball, `install.sh` prints the two commands that install the same
 profile for `PREFIX/libexec/sbx/virtiofsd` when the restriction is on
 (`sysctl kernel.apparmor_restrict_unprivileged_userns` is `1`).
+
+**Landlock.** `cloud-hypervisor` confines itself to its own sandbox's files
+with Landlock, which needs Landlock ABI 3 (Linux 6.2). A kernel that has
+Cloud Hypervisor's KVM requirement but an older Landlock (a distribution
+backport) runs it under its seccomp filter alone, and `virtiofsd` keeps the
+Landlock the kernel has; `sbx doctor` says which applies.
 
 **SELinux** (Fedora, RHEL) in enforcing mode should need no change: `sbxd`,
 `cloud-hypervisor` and `virtiofsd` run as your user in the unconfined user

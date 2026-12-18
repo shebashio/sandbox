@@ -45,11 +45,11 @@ case "${ID}" in
   ubuntu | debian)
     sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-      build-essential pkg-config libseccomp-dev libcap-ng-dev git curl python3 >/dev/null
+      build-essential pkg-config libseccomp-dev libcap-ng-dev git curl lsof python3 >/dev/null
     ;;
   fedora | rhel | rocky | almalinux)
     sudo dnf install -y -q gcc make pkgconf-pkg-config libseccomp-devel libcap-ng-devel \
-      git curl python3 >/dev/null
+      git curl lsof python3 >/dev/null
     ;;
   *) echo "no provisioning for ${ID}" >&2; exit 1 ;;
 esac
@@ -63,8 +63,13 @@ if ! command -v rustup >/dev/null && [[ ! -x "${HOME}/.cargo/bin/rustup" ]]; the
 fi
 # Keep the user's systemd manager (and sbxd, if installed) running without a login.
 sudo loginctl enable-linger "${USER}"
+touch "${HOME}/.sbx-testbed-provisioned"
 EOF
 }
+
+# Whether provisioning finished (it writes a marker last).
+# shellcheck disable=SC2016 # expanded in the VM
+provisioned() { limactl shell "$(vm "$1")" -- sh -c 'test -e "${HOME}/.sbx-testbed-provisioned"' 2>/dev/null; }
 
 up() {
   local d="$1" name
@@ -72,15 +77,17 @@ up() {
   if limactl list -q | grep -qx "${name}"; then
     echo "==> ${name} exists; starting it"
     limactl start "${name}" >/dev/null
-    return
+    # A provisioning run that did not finish (a stalled mirror) runs again.
+    provisioned "${d}" && return
+  else
+    echo "==> creating ${name}"
+    limactl create --tty=false --name "${name}" \
+      --vm-type vz --set '.nestedVirtualization = true' \
+      --cpus 4 --memory 8 --disk 60 \
+      --mount-only "${root}" \
+      "template:${d}" >/dev/null
+    limactl start "${name}" >/dev/null
   fi
-  echo "==> creating ${name}"
-  limactl create --tty=false --name "${name}" \
-    --vm-type vz --set '.nestedVirtualization = true' \
-    --cpus 4 --memory 8 --disk 60 \
-    --mount-only "${root}" \
-    "template:${d}" >/dev/null
-  limactl start "${name}" >/dev/null
   echo "==> provisioning ${name}"
   provision "${d}"
   # The kvm group needs a new login session.
@@ -102,6 +109,8 @@ cargo test -q --workspace
 cargo build -q -p sbx -p sbxd
 if [[ -z "${SBX_CH:-}" || -z "${SBX_VIRTIOFSD:-}" ]]; then
   [[ -x scripts/fetch-vmm.sh ]] || { echo "needs scripts/fetch-vmm.sh, or SBX_CH and SBX_VIRTIOFSD set in the VM" >&2; exit 1; }
+  # Fedora ships no static libcap-ng: link this test host's virtiofsd dynamically.
+  [[ "$(cc -print-file-name=libcap-ng.a)" == /* ]] || export VIRTIOFSD_LINK=dynamic
   [[ -x "${HOME}/vmm/cloud-hypervisor" && -x "${HOME}/vmm/virtiofsd" ]] || scripts/fetch-vmm.sh "$(uname -m)" "${HOME}/vmm"
   export SBX_CH="${HOME}/vmm/cloud-hypervisor" SBX_VIRTIOFSD="${HOME}/vmm/virtiofsd"
 fi

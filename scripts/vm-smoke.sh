@@ -26,6 +26,10 @@ fi
 for f in "${kernel}" builder.img sbx-init; do
   [[ -f "${guest}/${f}" ]] || { echo "missing ${guest}/${f}; run 'make guest' first" >&2; exit 1; }
 done
+# Host tools the checks use; without lsof a port check would pass vacuously.
+for t in curl git lsof python3; do
+  command -v "${t}" >/dev/null || { echo "missing ${t} on this host" >&2; exit 1; }
+done
 
 home="$(mktemp -d)"
 work="$(mktemp -d)"
