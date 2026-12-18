@@ -8,6 +8,7 @@ pub mod exec;
 pub mod git;
 pub mod inspect;
 pub mod launchd;
+pub mod logs;
 pub mod mounts;
 pub mod policy;
 pub mod ports;

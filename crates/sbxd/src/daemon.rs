@@ -183,6 +183,8 @@ pub struct Daemon {
     pub policy: Arc<PolicyStore>,
     /// What the gateways decided, for `sbx policy log`.
     pub connlog: Arc<ConnLog>,
+    /// Console pumps and log followers, for `sbx logs`.
+    pub logs: Arc<crate::logs::Logs>,
     store: Store,
     /// The egress gateway and port listeners of each running sandbox.
     running: Mutex<HashMap<String, Running>>,
@@ -299,6 +301,7 @@ impl Daemon {
             templates,
             policy,
             connlog: Arc::new(ConnLog::default()),
+            logs: Arc::default(),
             store,
             running: Mutex::new(HashMap::new()),
             upstream: Arc::new(HostNetwork),
@@ -811,6 +814,7 @@ impl Daemon {
         if !resumed {
             self.driver.start(&rec.id).await?;
         }
+        self.logs.watch_console(&rec.id, &console);
         let mode = if resumed { "resume" } else { "boot" };
         let ready = async {
             self.attach_gateway(&rec).await?;
@@ -831,6 +835,7 @@ impl Daemon {
         if let Err(e) = ready.await {
             let _ = self.driver.stop(&rec.id, StopMode::Force).await;
             self.detach_gateway(&rec.id);
+            self.logs.unwatch_console(&rec.id);
             return Err(Error::Unavailable(format!(
                 "{e}; guest console log: {}",
                 console.display()
@@ -930,6 +935,7 @@ impl Daemon {
             guest::power_off(&self.driver, id, SHUTDOWN_TIMEOUT).await?
         };
         self.detach_gateway(id);
+        self.logs.unwatch_console(id);
         if mode != "already" {
             info!(event = "sandbox.stop", sandbox = %id, mode);
         }
@@ -956,6 +962,7 @@ impl Daemon {
             Err(e) => return Err(e.into()),
         }
         self.detach_gateway(&rec.id);
+        self.logs.unwatch_console(&rec.id);
         let dir = self.paths.sandbox_dir(&rec.id);
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(io_err(format!("removing {}", dir.display())))?;

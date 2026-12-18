@@ -126,6 +126,9 @@ enum Cmd {
         session: SessionArgs,
         sandbox: String,
     },
+    /// What a sandbox logged: its guest console and sbxd's events about it,
+    /// merged by time.
+    Logs(sbx::logs::LogsArgs),
     /// Host ports published into a sandbox.
     Port {
         #[command(subcommand)]
@@ -438,6 +441,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Port { cmd } => sbx::ports::run(&mut c, cmd).await,
         Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
         Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
+        Cmd::Logs(args) => sbx::logs::run(&mut c, args).await,
         Cmd::Doctor | Cmd::Audit { .. } | Cmd::Daemon { .. } => unreachable!("handled above"),
     }
 }

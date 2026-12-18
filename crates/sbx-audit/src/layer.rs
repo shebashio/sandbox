@@ -52,6 +52,10 @@ pub const AUDITED: &[&str] = &[
     "gateway.inbound",
     "gateway.intercept",
     "gateway.secret",
+    // A sandbox lost its network, or a published port could not be had:
+    // shown by `sbx logs` next to the sandbox's lifecycle.
+    "gateway.stop",
+    "port.unavailable",
 ];
 
 fn candidate(meta: &Metadata<'_>) -> bool {

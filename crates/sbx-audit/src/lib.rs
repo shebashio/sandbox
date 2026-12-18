@@ -24,7 +24,7 @@
 
 mod layer;
 mod otlp;
-mod time;
+pub mod time;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -168,7 +168,7 @@ fn rotated_name(first_seq: u64) -> String {
 }
 
 /// The log's files, oldest first: rotated ones, then the current one.
-fn files(dir: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut rotated = Vec::new();
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name();

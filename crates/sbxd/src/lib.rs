@@ -9,6 +9,7 @@ pub mod connlog;
 pub mod custom_secrets;
 pub mod daemon;
 pub mod guest;
+pub mod logs;
 pub mod paths;
 pub mod policy;
 pub mod ports;
@@ -52,9 +53,11 @@ pub async fn serve(
     // Followers of the connection log never finish on their own; end them
     // so that the server's graceful shutdown does not wait on them forever.
     let connlog = daemon.connlog.clone();
+    let logs = daemon.logs.clone();
     let shutdown = async move {
         shutdown.await;
         connlog.close();
+        logs.close();
     };
     let api = api::Api::new(daemon);
     tonic::transport::Server::builder()

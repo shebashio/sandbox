@@ -315,6 +315,18 @@ impl Sandboxes for Api {
         let resp = guest.exec(outbound).await?;
         Ok(Response::new(Box::pin(resp.into_inner())))
     }
+
+    type LogsStream = crate::logs::EntryStream;
+
+    async fn logs(
+        &self,
+        req: Request<sbx_proto::v1::SandboxLogsRequest>,
+    ) -> Result<Response<Self::LogsStream>, Status> {
+        let r = req.into_inner();
+        let rec = self.d.record(&r.sandbox)?;
+        let q = crate::logs::Query::from(&r);
+        Ok(Response::new(self.d.logs.stream(&self.d.paths, &rec.id, q)))
+    }
 }
 
 #[tonic::async_trait]

@@ -27,6 +27,11 @@ service Sandboxes {
   // answers in time. Sandboxes that are stopped, or whose guest is too old
   // to report them, are left out.
   rpc Stats(SandboxStatsRequest) returns (SandboxStatsResponse);
+  // What a sandbox logged, oldest first: its guest console (kernel and
+  // sbx-init) and sbxd's own events about it, merged by time. With
+  // `follow`, new entries keep coming until the client goes away, the
+  // sandbox is removed or sbxd stops.
+  rpc Logs(SandboxLogsRequest) returns (stream SandboxLogEntry);
 }
 
 service System {
@@ -183,4 +188,38 @@ message Check {
   string name = 1;
   bool ok = 2;
   string detail = 3;
+}
+
+message SandboxLogsRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+  // Keep streaming new entries after what is already logged.
+  bool follow = 2;
+  // Only entries at or after this time, in Unix milliseconds; 0 for all.
+  int64 since_unix_ms = 3;
+  // Only the last this many entries of what is already logged; 0 for all.
+  // Entries that arrive while following are always sent.
+  uint32 tail = 4;
+}
+
+enum SandboxLogSource {
+  SANDBOX_LOG_SOURCE_UNSPECIFIED = 0;
+  // A line the guest wrote to its console, stamped by sbxd when read.
+  SANDBOX_LOG_SOURCE_CONSOLE = 1;
+  // An event sbxd recorded about the sandbox in its audit log.
+  SANDBOX_LOG_SOURCE_DAEMON = 2;
+}
+
+message SandboxLogEntry {
+  // Host time, Unix milliseconds.
+  int64 time_unix_ms = 1;
+  SandboxLogSource source = 2;
+  // Console: the line, control characters replaced. Daemon: the event's
+  // message, if it has one.
+  string text = 3;
+  // Daemon only: the event kind (`sandbox.start`), its level (`INFO`,
+  // `WARN`, `ERROR`) and its other fields as text.
+  string kind = 4;
+  string level = 5;
+  map<string, string> fields = 6;
 }
