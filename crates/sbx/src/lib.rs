@@ -17,6 +17,8 @@ pub mod policy;
 pub mod ports;
 pub mod remote_helper;
 pub mod secrets;
+pub mod service;
+pub mod systemd;
 pub mod tui;
 
 use std::path::{Path, PathBuf};
