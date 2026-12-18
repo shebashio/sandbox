@@ -16,16 +16,18 @@ use sbx_proto::v1::{
     CreateRequest, ExecInput, ExecStart, GetRequest, ListRequest, Sandbox, StartRequest,
     exec_input::Input, exec_output::Output,
 };
-use sbx_web::{ApiError, Backend, Call, Mode, Params, Principal};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use sbx_web::{ApiError, Backend, Call, Hold, Mode, Params, Principal};
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
 use crate::audit::Audit;
 use crate::quota;
-use crate::store::{self, Store, tenant_n};
+use crate::store::{self, Store, TenantState, tenant_n};
 
 /// Terminals one tenant may have open at once.
 pub const TERMINALS_PER_TENANT: usize = 8;
+/// Live streams (stats, activity, network, logs) one tenant may have open.
+pub const STREAMS_PER_TENANT: usize = 16;
 /// Changes one person may make: a burst of this many…
 const BURST: f64 = 30.0;
 /// …refilled at this many a second.
@@ -46,6 +48,10 @@ pub struct Tenants {
     clients: tokio::sync::Mutex<HashMap<i64, Client>>,
     buckets: std::sync::Mutex<HashMap<String, Bucket>>,
     terminals: std::sync::Mutex<HashMap<i64, Arc<Semaphore>>>,
+    streams: std::sync::Mutex<HashMap<i64, Arc<Semaphore>>>,
+    /// One per tenant: held from a quota check until sbxd has answered the
+    /// call it allowed, and by a suspension while it stops what runs.
+    changes: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     audit: Option<Arc<Audit>>,
     /// Itself, for work that outlives a request (repository clones).
     me: std::sync::Weak<Tenants>,
@@ -59,6 +65,8 @@ impl Tenants {
             clients: tokio::sync::Mutex::new(HashMap::new()),
             buckets: std::sync::Mutex::new(HashMap::new()),
             terminals: std::sync::Mutex::new(HashMap::new()),
+            streams: std::sync::Mutex::new(HashMap::new()),
+            changes: std::sync::Mutex::new(HashMap::new()),
             audit,
             me: me.clone(),
         })
@@ -69,13 +77,19 @@ impl Tenants {
         runtime.join(n.to_string()).join("sbxd.sock")
     }
 
-    /// A client for tenant `n`'s sbxd (also used by the meter and admin).
+    /// A client for tenant `n`'s sbxd (also used by the meter and admin):
+    /// only one that runs as the tenant's own user.
     pub async fn client_for(&self, n: i64) -> Result<Client, ApiError> {
         let mut clients = self.clients.lock().await;
         if let Some(c) = clients.get(&n) {
             return Ok(c.clone());
         }
-        let c = sbx_proto::local::connect(&Self::socket(&self.runtime, n))
+        let uid = store::blocking(&self.store, move |s| s.get(n))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::forbidden("no such tenant"))?
+            .uid;
+        let c = sbx_proto::local::connect_as(&Self::socket(&self.runtime, n), uid)
             .await
             .map_err(|e| {
                 warn!(event = "api.tenant_unreachable", tenant = n, error = %e);
@@ -92,13 +106,57 @@ impl Tenants {
         self.clients.lock().await.remove(&n);
     }
 
+    /// Waits for tenant `n`'s other changes (quota-checked calls, a
+    /// suspension) to finish, and keeps them waiting until the guard drops.
+    pub async fn lock(&self, n: i64) -> OwnedMutexGuard<()> {
+        let m = self
+            .changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(n)
+            .or_default()
+            .clone();
+        m.lock_owned().await
+    }
+
+    /// [`Self::lock`], then refuses a tenant that is no longer active: a
+    /// request signed in before a suspension does not slip past it.
+    async fn hold(&self, n: i64) -> Result<OwnedMutexGuard<()>, ApiError> {
+        let guard = self.lock(n).await;
+        let t = store::blocking(&self.store, move |s| s.get(n))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        match t.map(|t| t.state) {
+            Some(TenantState::Active) => Ok(guard),
+            Some(TenantState::Suspended) => Err(suspended()),
+            _ => Err(ApiError::forbidden("no such tenant")),
+        }
+    }
+
+    /// One of tenant `n`'s `max` slots in `map`, or why not.
+    fn slot(
+        map: &std::sync::Mutex<HashMap<i64, Arc<Semaphore>>>,
+        n: i64,
+        max: usize,
+        what: &str,
+    ) -> Result<Hold, ApiError> {
+        let sem = map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(n)
+            .or_insert_with(|| Arc::new(Semaphore::new(max)))
+            .clone();
+        let permit: OwnedSemaphorePermit = sem.try_acquire_owned().map_err(|_| {
+            ApiError::exhausted(format!(
+                "{max} {what} are open for this account; close one first"
+            ))
+        })?;
+        Ok(Box::new(permit))
+    }
+
     fn tenant_of(p: &Principal) -> Result<i64, ApiError> {
         if p.suspended {
-            return Err(ApiError::new(
-                http::StatusCode::FORBIDDEN,
-                "SUSPENDED",
-                "this account is suspended; ask your admin",
-            ));
+            return Err(suspended());
         }
         p.tenant
             .as_deref()
@@ -215,6 +273,10 @@ impl Tenants {
     fn clone_into(self: Arc<Self>, p: Principal, n: i64, s: Sandbox, url: String) {
         tokio::spawn(async move {
             let result = async {
+                // Under the tenant's lock, as any Start: the quota is
+                // checked against what runs now, and a suspension since
+                // the Create is honoured.
+                let held = self.hold(n).await?;
                 self.check_start(n, &s.id).await?;
                 let mut c = self.client_for(n).await?;
                 c.sandboxes
@@ -222,6 +284,7 @@ impl Tenants {
                         sandbox: s.id.clone(),
                     })
                     .await?;
+                drop(held);
                 let start = ExecStart {
                     sandbox: s.id.clone(),
                     // No shell: the URL is one argument, after `--`.
@@ -267,6 +330,14 @@ impl Tenants {
             self.audit(&p, call, &s.name, result.as_ref().map(|_| ()));
         });
     }
+}
+
+fn suspended() -> ApiError {
+    ApiError::new(
+        http::StatusCode::FORBIDDEN,
+        "SUSPENDED",
+        "this account is suspended; ask your admin",
+    )
 }
 
 fn over(why: String) -> ApiError {
@@ -347,28 +418,35 @@ impl Backend for Tenants {
         call: Call,
         params: &Params,
         req: &mut (dyn Any + Send),
-    ) -> Result<(), ApiError> {
+    ) -> Result<Hold, ApiError> {
         let n = Self::tenant_of(p)?;
         if call.mutates {
             self.rate_limit(p)?;
         }
+        // Create and Start are checked against the quota and then made
+        // under the tenant's lock, so that calls at once cannot each see
+        // room for one more.
         match (call.service, call.method) {
             ("Sandboxes", "Create") => {
                 let req = req
                     .downcast_mut::<CreateRequest>()
                     .ok_or_else(|| ApiError::internal("Create without a CreateRequest"))?;
-                self.check_create(n, req, params).await
+                let held = self.hold(n).await?;
+                self.check_create(n, req, params).await?;
+                Ok(Box::new(held))
             }
             ("Sandboxes", "Start") => {
                 let req = req
                     .downcast_ref::<StartRequest>()
                     .ok_or_else(|| ApiError::internal("Start without a StartRequest"))?;
-                self.check_start(n, &req.sandbox).await
+                let held = self.hold(n).await?;
+                self.check_start(n, &req.sandbox).await?;
+                Ok(Box::new(held))
             }
             ("Sandboxes", "PublishPorts") => Err(ApiError::bad_request(
                 "published ports are not available on the hosted service",
             )),
-            _ => Ok(()),
+            _ => Ok(Box::new(())),
         }
     }
 
@@ -394,21 +472,14 @@ impl Backend for Tenants {
         }
     }
 
-    fn terminal_permit(&self, p: &Principal) -> Result<Box<dyn Send + Sync>, ApiError> {
+    fn terminal_permit(&self, p: &Principal) -> Result<Hold, ApiError> {
         let n = Self::tenant_of(p)?;
-        let sem = self
-            .terminals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(n)
-            .or_insert_with(|| Arc::new(Semaphore::new(TERMINALS_PER_TENANT)))
-            .clone();
-        let permit: OwnedSemaphorePermit = sem.try_acquire_owned().map_err(|_| {
-            ApiError::exhausted(format!(
-                "{TERMINALS_PER_TENANT} terminals are open for this account; close one first"
-            ))
-        })?;
-        Ok(Box::new(permit))
+        Self::slot(&self.terminals, n, TERMINALS_PER_TENANT, "terminals")
+    }
+
+    fn stream_permit(&self, p: &Principal) -> Result<Hold, ApiError> {
+        let n = Self::tenant_of(p)?;
+        Self::slot(&self.streams, n, STREAMS_PER_TENANT, "live views")
     }
 
     fn audit(&self, p: &Principal, call: Call, target: &str, outcome: Result<(), &ApiError>) {

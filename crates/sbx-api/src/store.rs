@@ -171,31 +171,30 @@ pub struct Store {
 
 impl Store {
     /// Opens (creating) the store at `path` and brings its schema up to
-    /// date. The file is private to its owner; when root opens it (the
-    /// `tenant` commands), a new file is given to the directory's owner, the
-    /// server's user, so that the server can still write it.
+    /// date. The file must be the opener's own, private, and not a link.
+    /// Only the service user opens it: the server, and the `tenant`
+    /// commands, which drop to that user to do so (`crate::privsep`).
     pub fn open(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        let new = !path.exists();
-        if new {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)?;
-            if nix::unistd::geteuid().is_root()
-                && let Some(dir) = path.parent()
-            {
-                let m = std::fs::metadata(dir)?;
-                std::os::unix::fs::chown(path, Some(m.uid()), Some(m.gid()))?;
-            }
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
         }
-        let mode = std::fs::metadata(path)?.permissions().mode();
-        if mode & 0o077 != 0 {
+        let m = std::fs::symlink_metadata(path)?;
+        let me = nix::unistd::geteuid().as_raw();
+        if !m.file_type().is_file() || m.uid() != me || m.mode() & 0o077 != 0 {
             return Err(StoreError::Invalid(format!(
-                "{} is readable by others (mode {:o}); make it 0600",
+                "{} must be a plain file owned by uid {me} with mode 0600 (it is uid {}, mode {:o})",
                 path.display(),
-                mode & 0o777
+                m.uid(),
+                m.mode() & 0o7777
             )));
         }
         Self::with(Connection::open(path)?)

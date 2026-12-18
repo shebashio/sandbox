@@ -36,14 +36,15 @@ use tower_http::request_id::{
 use tower_http::trace::TraceLayer;
 
 pub use auth::{Authenticator, LocalToken, Principal};
-pub use backend::{Backend, Call, LocalBackend, Mode, Params};
+pub use backend::{Backend, Call, Hold, LocalBackend, Mode, Params};
 pub use error::ApiError;
 pub use rpc::METHODS;
 pub use security::Guard;
 
 /// Largest request body accepted.
 const MAX_BODY: usize = 1 << 20;
-/// Most terminals open at once across the server.
+/// Most terminals open at once across the server, unless
+/// [`Server::with_max_terminals`] says otherwise.
 const MAX_TERMINALS: usize = 64;
 
 /// Everything a request handler needs.
@@ -55,13 +56,16 @@ pub struct AppState {
     /// Turns true when the server stops; streams and terminals end then.
     pub shutdown: watch::Receiver<bool>,
     terminals: Arc<Semaphore>,
+    max_terminals: std::sync::atomic::AtomicUsize,
     version: String,
 }
 
 impl AppState {
     /// Terminal sessions open now, across everybody (for metrics).
     pub fn terminals_open(&self) -> usize {
-        MAX_TERMINALS.saturating_sub(self.terminals.available_permits())
+        self.max_terminals
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(self.terminals.available_permits())
     }
 }
 
@@ -89,6 +93,7 @@ impl Server {
                 guard: Arc::new(guard),
                 shutdown,
                 terminals: Arc::new(Semaphore::new(MAX_TERMINALS)),
+                max_terminals: MAX_TERMINALS.into(),
                 version: version.into(),
             }),
             stop,
@@ -101,6 +106,18 @@ impl Server {
     /// layer them with [`require_principal`] to get a [`Principal`].
     pub fn with_routes(mut self, routes: Router) -> Self {
         self.extra = self.extra.merge(routes);
+        self
+    }
+
+    /// Raises the server-wide cap on open terminals (hosted: many tenants,
+    /// each with its own cap). Lower values are ignored.
+    pub fn with_max_terminals(self, n: usize) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = self.state.max_terminals.load(Relaxed);
+        if n > now {
+            self.state.terminals.add_permits(n - now);
+            self.state.max_terminals.store(n, Relaxed);
+        }
         self
     }
 

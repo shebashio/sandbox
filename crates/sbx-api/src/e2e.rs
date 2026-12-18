@@ -103,6 +103,7 @@ async fn tenant_sbxd(
 
 struct H {
     router: axum::Router,
+    runtime: PathBuf,
     signer: Signer,
     store: Arc<Store>,
     tenants: Arc<Tenants>,
@@ -124,18 +125,17 @@ async fn harness() -> H {
         max_cpus: 8,
         max_memory_mib: 16384,
     };
-    store.add(1, "pat@example.com", 1201, quota, 0).unwrap();
-    store.add(2, "sam@example.com", 1202, quota, 0).unwrap();
+    // The test's sbxds run as this test, so that is each tenant's uid.
+    let me = nix::unistd::geteuid().as_raw();
+    store.add(1, "pat@example.com", me, quota, 0).unwrap();
+    store.add(2, "sam@example.com", me, quota, 0).unwrap();
     let sbxds = vec![
         tenant_sbxd(dir.path(), &runtime, 1).await,
         tenant_sbxd(dir.path(), &runtime, 2).await,
     ];
 
     let signer = Signer::new("k1");
-    let keys = MemKeys {
-        set: std::sync::Mutex::new(signer.jwks.clone()),
-        fetches: 0.into(),
-    };
+    let keys = MemKeys::new(signer.jwks.clone());
     let access = Arc::new(CfAccess::new(
         app(),
         Box::new(keys),
@@ -143,7 +143,7 @@ async fn harness() -> H {
         ["admin@example.com".to_owned()],
     ));
     let audit = Arc::new(crate::audit::Audit::open(&dir.path().join("audit")).unwrap());
-    let tenants = Tenants::new(store.clone(), runtime, Some(audit.clone()));
+    let tenants = Tenants::new(store.clone(), runtime.clone(), Some(audit.clone()));
     let server = sbx_web::Server::new(
         access,
         tenants.clone(),
@@ -161,6 +161,7 @@ async fn harness() -> H {
     let server = server.with_routes(crate::admin::routes(admin, state));
     H {
         router: server.router(),
+        runtime,
         signer,
         store,
         tenants,
@@ -535,5 +536,98 @@ async fn admins_change_quotas_and_suspend() {
         )
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_socket_served_by_another_user_is_not_used() {
+    let h = harness().await;
+    // Tenant 3's socket directory leads to tenant 1's sbxd, which runs as
+    // another uid than tenant 3's: nothing is sent to it.
+    let me = nix::unistd::geteuid().as_raw();
+    h.store
+        .add(3, "kim@example.com", me + 1, Quota::default(), 0)
+        .unwrap();
+    std::os::unix::fs::symlink(h.runtime.join("1"), h.runtime.join("3")).unwrap();
+    let (s, e) = h.rpc("kim@example.com", "Sandboxes/List", json!({})).await;
+    assert_eq!(
+        (s, e["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("UNAVAILABLE")),
+        "{e}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn calls_at_once_cannot_share_one_slot_of_quota() {
+    let h = harness().await;
+    let creates = (0..6).map(|i| {
+        let h = &h;
+        async move {
+            h.rpc(
+                PAT,
+                "Sandboxes/Create",
+                json!({"template": "base", "name": format!("s{i}")}),
+            )
+            .await
+            .0
+        }
+    });
+    let got = futures::future::join_all(creates).await;
+    let made = got.iter().filter(|s| **s == StatusCode::OK).count();
+    let refused = got
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((made, refused), (2, 4), "{got:?}");
+
+    let (_, list) = h.rpc(PAT, "Sandboxes/List", json!({})).await;
+    let names: Vec<String> = list["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_owned())
+        .collect();
+    let started = futures::future::join_all(names.iter().map(|n| {
+        let h = &h;
+        async move { h.rpc(PAT, "Sandboxes/Start", json!({"sandbox": n})).await.0 }
+    }))
+    .await;
+    assert_eq!(
+        started.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "max_running is 1: {started:?}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_views_are_capped_per_tenant() {
+    let h = harness().await;
+    let open = |who: &'static str| {
+        let req = Request::builder()
+            .uri("/api/v1/stream/activity")
+            .header(header::HOST, HOST)
+            .header(HEADER, h.signer.token(who))
+            .body(Body::empty())
+            .unwrap();
+        h.router.clone().oneshot(req)
+    };
+    let mut held = Vec::new();
+    for _ in 0..crate::backend::STREAMS_PER_TENANT {
+        let r = open(PAT).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        held.push(r);
+    }
+    assert_eq!(
+        open(PAT).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Another tenant's views are its own.
+    assert_eq!(open(SAM).await.unwrap().status(), StatusCode::OK);
+    // Closing one frees its slot.
+    held.pop();
+    assert_eq!(open(PAT).await.unwrap().status(), StatusCode::OK);
+    drop(held);
     h.shutdown().await;
 }

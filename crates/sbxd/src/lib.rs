@@ -42,20 +42,31 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
 /// Hosted: binds the API socket for the user sbxd runs as *and* a control
 /// plane running as another user. The socket is 0666 so that the control
 /// plane can connect; what keeps everybody else out is its directory,
-/// which must not be reachable by others (no `o` bits: the host's
+/// which must be sbxd's own, a real directory (not a link), writable by
+/// sbxd alone and not reachable by others (no `o` bits: the host's
 /// tmpfiles or the service unit makes it `0750 <tenant>:sbx-api`), and the
 /// peer check in [`api::Access`].
 pub async fn bind_shared_socket(path: &Path) -> Result<UnixListener> {
+    use std::os::unix::fs::MetadataExt as _;
     let dir = path
         .parent()
         .with_context(|| format!("{} has no directory", path.display()))?;
-    let mode = std::fs::metadata(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .permissions()
-        .mode();
-    if mode & 0o007 != 0 {
+    let m = std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    let mode = m.mode();
+    let me = nix::unistd::geteuid().as_raw();
+    if !m.is_dir() {
+        bail!("{} must be a directory, not a link", dir.display());
+    }
+    if m.uid() != me {
         bail!(
-            "{} is reachable by other users (mode {:o}); a shared sbxd socket needs a directory only its user and the control plane can enter",
+            "{} belongs to uid {}, not to sbxd's uid {me}; a shared sbxd socket needs a directory of its own",
+            dir.display(),
+            m.uid()
+        );
+    }
+    if mode & 0o027 != 0 {
+        bail!(
+            "{} is reachable by other users (mode {:o}); a shared sbxd socket needs a directory only its user can change and only it and the control plane can enter",
             dir.display(),
             mode & 0o777
         );

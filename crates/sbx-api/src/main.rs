@@ -1,11 +1,14 @@
-//! `sbx-api serve` runs the hosted control plane; `sbx-api tenant …` and
-//! `sbx-api usage export` manage tenants on the host (as root).
+//! `sbx-api serve` runs the hosted control plane, as the service user;
+//! `sbx-api tenant …` and `sbx-api usage export` manage tenants on the host.
+//! Run as root, those do only the host operations as root and everything
+//! else as the service user (see `sbx_api::privsep`).
 
 use std::io::IsTerminal as _;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sbx_api::meter::unix_now;
+use sbx_api::privsep::{self, HelperHost};
 use sbx_api::provision::{Provisioner, SystemHost, usage_csv};
 use sbx_api::store::{Quota, Store, Tenant, tenant_n};
 use sbx_api::{Layout, ServeArgs};
@@ -20,6 +23,10 @@ struct Cli {
     /// Log filter (`info`, `sbx_api=debug,warn`, …).
     #[arg(long, env = "SBX_LOG", default_value = "info", global = true)]
     log: String,
+    /// The unprivileged user the server runs as. Run as root, `tenant` and
+    /// `usage` open the store and the audit log as this user.
+    #[arg(long, env = "SBX_API_USER", default_value = "sbx-api", global = true)]
+    service_user: String,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -153,7 +160,18 @@ fn operator() -> String {
     format!("cli:{user}")
 }
 
+/// Run as root: answer the host requests of this command run again as the
+/// service user, and exit as it did.
+fn split_privileges(service_user: &str, layout: &Layout) -> Result<()> {
+    let host = SystemHost {
+        tenant_root: layout.tenant_root.clone(),
+    };
+    let code = privsep::run_as(service_user, &host)?;
+    std::process::exit(code)
+}
+
 fn tenant(layout: &Layout, cmd: TenantCmd) -> Result<()> {
+    let host = HelperHost::inherited()?;
     let store = Store::open(&layout.db)
         .with_context(|| format!("opening the tenant store {}", layout.db.display()))?;
     if matches!(cmd, TenantCmd::Ls) {
@@ -162,18 +180,15 @@ fn tenant(layout: &Layout, cmd: TenantCmd) -> Result<()> {
         }
         return Ok(());
     }
-    anyhow::ensure!(
-        nix::unistd::geteuid().is_root(),
-        "tenant changes make Linux users and services: run as root (sudo)"
-    );
+    let Some(host) = host else {
+        anyhow::bail!("tenant changes make Linux users and services: run as root (sudo)");
+    };
     // Its own chain: the server appends to the main one, and one chain must
     // have one writer.
     let audit = sbx_api::audit::Audit::open(&layout.audit_dir.join("cli"))?;
-    let host = SystemHost;
     let p = Provisioner {
         store: &store,
         host: &host,
-        tenant_root: layout.tenant_root.clone(),
         audit: Some(&audit),
         by: operator(),
     };
@@ -248,8 +263,14 @@ async fn stop_signal() {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let filter = tracing_subscriber::EnvFilter::try_new(&cli.log)?;
+    let root = nix::unistd::geteuid().is_root();
     match cli.cmd {
         Cmd::Serve(args) => {
+            anyhow::ensure!(
+                !root,
+                "sbx-api serve runs as the service user ({}), never as root",
+                cli.service_user
+            );
             // JSON lines for journald and log shippers.
             tracing_subscriber::fmt()
                 .json()
@@ -263,8 +284,16 @@ async fn main() -> Result<()> {
                 .with_writer(std::io::stderr)
                 .with_env_filter(filter)
                 .init();
+            if root {
+                return split_privileges(&cli.service_user, &layout);
+            }
             tenant(&layout, cmd)
         }
-        Cmd::Usage { layout, cmd } => usage(&layout, cmd),
+        Cmd::Usage { layout, cmd } => {
+            if root {
+                return split_privileges(&cli.service_user, &layout);
+            }
+            usage(&layout, cmd)
+        }
     }
 }

@@ -49,6 +49,11 @@ impl std::fmt::Display for Call {
     }
 }
 
+/// Something a backend hands out and the caller keeps for as long as it
+/// needs what it stands for: a terminal slot, a stream slot, or a lock held
+/// from a request's check until sbxd has answered it.
+pub type Hold = Box<dyn Send + Sync>;
+
 /// Resolves principals to daemons, and checks requests on the way.
 #[async_trait]
 pub trait Backend: Send + Sync + std::fmt::Debug {
@@ -59,15 +64,17 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
 
     /// Checks, and may rewrite, a request before it is sent. `req` is the
     /// decoded request message (`CreateRequest` for `Sandboxes.Create`, and
-    /// so on). The default lets everything through unchanged.
+    /// so on). The caller keeps what it returns until sbxd has answered, so
+    /// that a check (a quota) still holds when the call is made. The
+    /// default lets everything through unchanged.
     async fn prepare(
         &self,
         _p: &Principal,
         _call: Call,
         _params: &Params,
         _req: &mut (dyn Any + Send),
-    ) -> Result<(), ApiError> {
-        Ok(())
+    ) -> Result<Hold, ApiError> {
+        Ok(Box::new(()))
     }
 
     /// Runs after `call` succeeded, with its response message (`Sandbox`
@@ -83,7 +90,13 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
 
     /// Whether `p` may open one more terminal session; the guard it returns
     /// is held for the session's life.
-    fn terminal_permit(&self, _p: &Principal) -> Result<Box<dyn Send + Sync>, ApiError> {
+    fn terminal_permit(&self, _p: &Principal) -> Result<Hold, ApiError> {
+        Ok(Box::new(()))
+    }
+
+    /// Whether `p` may open one more live stream (stats, activity, network,
+    /// logs); the guard it returns is held for the stream's life.
+    fn stream_permit(&self, _p: &Principal) -> Result<Hold, ApiError> {
         Ok(Box::new(()))
     }
 

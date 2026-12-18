@@ -3083,5 +3083,28 @@ mod hosted {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("reachable by other users"), "{e}");
+
+        // Group-writable: the control plane's group could swap the socket.
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let e = sbxd::bind_shared_socket(&open.join("sbxd.sock"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("reachable by other users"), "{e}");
+
+        // A link to a private directory is not the directory.
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        let e = sbxd::bind_shared_socket(&link.join("sbxd.sock"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("not a link"), "{e}");
+        assert!(
+            sbxd::bind_shared_socket(&private.join("sbxd.sock"))
+                .await
+                .is_ok()
+        );
     }
 }

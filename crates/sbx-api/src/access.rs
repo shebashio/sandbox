@@ -24,12 +24,17 @@ use crate::store::{self, Store, TenantState};
 pub const HEADER: &str = "cf-access-jwt-assertion";
 /// Access tokens are well under this; anything longer is refused unread.
 const MAX_TOKEN: usize = 16 * 1024;
-/// An unknown key id refreshes the keys at most this often, so a stream of
-/// forged ids cannot make us hammer the certs URL.
+/// The keys are fetched at most this often, whether the last attempt
+/// worked or not, so neither a stream of forged key ids nor an outage of
+/// the certs URL makes us hammer it.
 const MIN_REFRESH: Duration = Duration::from_secs(30);
-/// Keys are refreshed at least this often, so a key Access retired stops
+/// Keys are refreshed once they are this old, so a key Access retired stops
 /// being accepted.
 const MAX_AGE: Duration = Duration::from_secs(3600);
+/// While refreshing fails, the keys last fetched are still used, but not
+/// once they are this old: then every sign-in is refused until a fetch
+/// works again.
+const MAX_STALE: Duration = Duration::from_secs(24 * 3600);
 /// Clock skew allowed on `exp` and `nbf`.
 const LEEWAY_SECS: u64 = 60;
 
@@ -50,7 +55,22 @@ struct Claims {
 #[derive(Debug, Default)]
 struct Keys {
     by_id: HashMap<String, DecodingKey>,
+    /// When the keys were last fetched.
     fetched: Option<Instant>,
+    /// When a fetch was last tried, whether or not it worked.
+    attempted: Option<Instant>,
+}
+
+impl Keys {
+    /// Key `kid`, unless the keys are too old to trust.
+    fn usable(&self, kid: &str) -> Option<DecodingKey> {
+        let trusted = self.fetched.is_some_and(|t| t.elapsed() < MAX_STALE);
+        trusted.then(|| self.by_id.get(kid).cloned()).flatten()
+    }
+
+    fn fresh(&self) -> bool {
+        self.fetched.is_some_and(|t| t.elapsed() < MAX_AGE)
+    }
 }
 
 #[derive(Debug)]
@@ -92,39 +112,57 @@ impl CfAccess {
     /// Fetches the keys now (at start, so a bad configuration shows at
     /// once rather than at the first sign-in).
     pub async fn refresh(&self) -> anyhow::Result<usize> {
+        self.keys.write().await.attempted = Some(Instant::now());
         let set = self.source.fetch().await?;
         let by_id = decoding_keys(&set);
         let n = by_id.len();
         anyhow::ensure!(n > 0, "the key set has no RS256 keys");
+        let now = Instant::now();
         *self.keys.write().await = Keys {
             by_id,
-            fetched: Some(Instant::now()),
+            fetched: Some(now),
+            attempted: Some(now),
         };
         info!(event = "access.keys", keys = n);
         Ok(n)
     }
 
-    async fn key(&self, kid: &str) -> Option<DecodingKey> {
-        {
-            let k = self.keys.read().await;
-            let fresh = k.fetched.is_some_and(|t| t.elapsed() < MAX_AGE);
-            if fresh && let Some(key) = k.by_id.get(kid) {
-                return Some(key.clone());
-            }
-        }
-        // Unknown id, or keys too old: refresh once, unless another request
-        // just did.
-        let _one = self.refreshing.lock().await;
-        let stale = self
+    /// Fetches the keys unless a fetch was tried within [`MIN_REFRESH`].
+    /// The caller holds `refreshing`.
+    async fn refresh_if_due(&self) {
+        let due = self
             .keys
             .read()
             .await
-            .fetched
+            .attempted
             .is_none_or(|t| t.elapsed() >= MIN_REFRESH);
-        if stale && let Err(e) = self.refresh().await {
+        if due && let Err(e) = self.refresh().await {
             warn!(event = "access.keys_failed", error = %e);
         }
-        self.keys.read().await.by_id.get(kid).cloned()
+    }
+
+    async fn key(&self, kid: &str) -> Option<DecodingKey> {
+        let known = {
+            let k = self.keys.read().await;
+            let key = k.usable(kid);
+            if k.fresh() && key.is_some() {
+                return key;
+            }
+            key
+        };
+        if known.is_some() {
+            // A known key, but the keys are due for a refresh: one request
+            // refreshes, and nobody waits for it.
+            if let Ok(_one) = self.refreshing.try_lock() {
+                self.refresh_if_due().await;
+            }
+        } else {
+            // An unknown id (Access rotated, or a forgery): wait for one
+            // refresh, unless one was tried just now.
+            let _one = self.refreshing.lock().await;
+            self.refresh_if_due().await;
+        }
+        self.keys.read().await.usable(kid)
     }
 
     /// The verified email in `token`.
@@ -318,18 +356,35 @@ pub(crate) mod testing {
             .as_secs() as i64
     }
 
-    /// Keys from memory, counting fetches.
+    /// Keys from memory, counting fetches; `down` makes fetches fail.
     #[derive(Debug)]
     pub struct MemKeys {
         pub set: std::sync::Mutex<JwkSet>,
         pub fetches: std::sync::atomic::AtomicUsize,
+        pub down: std::sync::atomic::AtomicBool,
+    }
+
+    impl MemKeys {
+        pub fn new(set: JwkSet) -> Self {
+            Self {
+                set: std::sync::Mutex::new(set),
+                fetches: 0.into(),
+                down: false.into(),
+            }
+        }
     }
 
     #[async_trait]
     impl KeySource for MemKeys {
         async fn fetch(&self) -> Result<JwkSet, crate::keys::KeyError> {
-            self.fetches
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            use std::sync::atomic::Ordering::SeqCst;
+            self.fetches.fetch_add(1, SeqCst);
+            if self.down.load(SeqCst) {
+                return Err(crate::keys::KeyError::Fetch {
+                    url: "mem".into(),
+                    why: "down".into(),
+                });
+            }
             Ok(self.set.lock().unwrap().clone())
         }
     }
@@ -365,10 +420,7 @@ mod tests {
             .add(2, "sam@example.com", 1202, Quota::default(), 0)
             .unwrap();
         store.set_state(2, TenantState::Suspended).unwrap();
-        let keys = Arc::new(MemKeys {
-            set: std::sync::Mutex::new(signer.jwks.clone()),
-            fetches: 0.into(),
-        });
+        let keys = Arc::new(MemKeys::new(signer.jwks.clone()));
         #[derive(Debug)]
         struct Shared(Arc<MemKeys>);
         #[async_trait]
@@ -497,7 +549,11 @@ mod tests {
         // pretending the keys are older.)
         let s2 = Signer::new("k2");
         *keys.set.lock().unwrap() = s2.jwks.clone();
-        a.keys.write().await.fetched = Some(Instant::now() - MIN_REFRESH);
+        {
+            let mut k = a.keys.write().await;
+            k.fetched = Some(Instant::now() - MIN_REFRESH);
+            k.attempted = k.fetched;
+        }
         let p = a.authenticate(&headers(&s2.token("pat@example.com"))).await;
         assert!(p.is_ok());
         assert_eq!(keys.fetches.load(Ordering::SeqCst), 2);
@@ -519,5 +575,44 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn an_outage_of_the_certs_url_is_ridden_out_then_fails_closed() {
+        let s = Signer::new("k1");
+        let (a, keys) = access(&s);
+        a.refresh().await.unwrap();
+        keys.down.store(true, Ordering::SeqCst);
+        async fn ok(a: &CfAccess, s: &Signer) -> bool {
+            a.authenticate(&headers(&s.token("pat@example.com")))
+                .await
+                .is_ok()
+        }
+        let age = |a: &CfAccess, d: Duration| {
+            let mut k = a.keys.try_write().unwrap();
+            k.fetched = Some(Instant::now() - d);
+            k.attempted = k.fetched;
+        };
+
+        // Due for a refresh that fails: the known key still works, and the
+        // failing URL is tried once, not once per request.
+        age(&a, MAX_AGE);
+        for _ in 0..5 {
+            assert!(ok(&a, &s).await);
+        }
+        assert_eq!(keys.fetches.load(Ordering::SeqCst), 2);
+
+        // Too old to trust: refused, still without hammering the URL.
+        age(&a, MAX_STALE);
+        for _ in 0..5 {
+            assert!(!ok(&a, &s).await);
+        }
+        assert_eq!(keys.fetches.load(Ordering::SeqCst), 3);
+
+        // Back up: the next due refresh restores sign-in.
+        keys.down.store(false, Ordering::SeqCst);
+        age(&a, MAX_STALE);
+        assert!(ok(&a, &s).await);
+        assert_eq!(keys.fetches.load(Ordering::SeqCst), 4);
     }
 }

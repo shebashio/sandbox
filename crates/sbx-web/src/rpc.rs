@@ -62,8 +62,9 @@ macro_rules! table {
             match (call.service, call.method) {
                 $(($svc, $m) => {
                     let mut req: $req = decode(body)?;
-                    backend.prepare(p, call, params, &mut req).await?;
+                    let hold = backend.prepare(p, call, params, &mut req).await?;
                     let resp = c.$client.$call(req).await?.into_inner();
+                    drop(hold);
                     backend.complete(p, call, params, &resp).await;
                     encode(&resp)
                 })*

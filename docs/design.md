@@ -712,14 +712,20 @@ Sandbox identity = hash(workspace path, template) by default, so
     policy governs the fetch and the host never fetches a URL.
   - **Quotas** (sandboxes, running, vCPUs, memory; 0 is no limit) are
     checked against the tenant's own `List` before `Create` and `Start`,
-    including the terminal's start. Mutating calls are rate limited per
-    person (30 burst, 1/s); each tenant may hold 8 terminals.
+    including the terminal's start and the repository clone's, and the
+    call is made under a per-tenant lock taken before the check. Mutating
+    calls are rate limited per person (30 burst, 1/s); each tenant may hold
+    8 terminals and 16 live views (`--max-terminals` caps the whole server).
   - **Metering**: every 15 s the running sandboxes' allocated vCPU- and
     MiB-seconds are written to SQLite, keyed by interval so a restart never
     counts twice. `sbx-api usage export` writes CSV.
   - **Administration**: `sbx-api tenant add|ls|quota|suspend|resume|rm`,
     run as root, creates the user, enables `sbxd@<n>` and records the
-    tenant; the server itself stays unprivileged. Admins also have
+    tenant; the server itself refuses to run as root. The command splits
+    itself: root answers only host requests named by tenant number, and a
+    copy running as the service user (`--service-user`, default `sbx-api`)
+    does the rest, so root never opens a file in the service user's
+    directories. Admins also have
     `/api/v1/admin` and the Admin page (list, quotas, suspend, usage).
     Suspending stops what runs and refuses every call.
   - **Audit and metrics**: mutating calls and admin actions go to a

@@ -36,17 +36,30 @@ What stands between an agent and your machine, and the trade-offs we made. The f
 - **Hosted service** (`sbx-api`, [design §11](design.md#11-hosted-v2)):
   plain HTTP on loopback, reachable only through cloudflared behind
   Cloudflare Access. Every request's `Cf-Access-Jwt-Assertion` is verified
-  (RS256, the team's JWKS, `aud`, `iss`, `exp`/`nbf` with 60 s leeway; an
-  unknown key id refreshes the keys at most every 30 s) and the person is
-  the email in it, never a plain header. Pages add HSTS and accept only
+  (RS256, the team's JWKS, `aud`, `iss`, `exp`/`nbf` with 60 s leeway). The
+  keys are fetched at most every 30 s, whether or not the last try worked;
+  while the certs URL is down the last keys are used for up to 24 hours,
+  then every sign-in is refused. The person is the email in the token,
+  never a plain header. Pages add HSTS and accept only
   `https://` origins. Each tenant is its own Linux user running its own sbxd;
   its socket admits that user and the sbx-api user only, so tenants are
-  separated by the kernel, not by sbx-api alone. Hosted sbxd makes
+  separated by the kernel, not by sbx-api alone. sbx-api checks the other
+  way too: it talks to a tenant's socket only if the process serving it
+  runs as that tenant's uid, and sbxd binds a shared socket only in a real
+  directory of its own that nobody else can change. Hosted sbxd makes
   workspaces itself and refuses host paths, mounts and published ports; a
-  repository is cloned inside the sandbox, under its egress policy. Quotas,
-  a per-person rate limit and a terminal cap bound what one person can use.
-  Tenant creation needs root and is CLI only; the server never runs as
-  root. The tenant database is `0600`. `--insecure-test-issuer` (local keys,
+  repository is cloned inside the sandbox, under its egress policy.
+  Quotas (checked and applied under a per-tenant lock, so calls made at
+  once cannot share one slot), a per-person rate limit, and per-tenant caps
+  on terminals (8) and live views (16) bound what one person can use; a
+  suspension waits for calls in flight, then stops what runs. Tenant
+  creation is CLI only and needs root, and the server refuses to run as
+  root. Even the CLI keeps root to the host operations (useradd, systemctl,
+  userdel, moving a removed tenant's home aside), each given only a tenant
+  number; it opens the store and the audit log, which live in the service
+  user's directories, as that user, so links planted there cannot steer a
+  write by root. A removed tenant's home is kept, owned by root, so a later
+  user given the same uid cannot read it. The tenant database is `0600`. `--insecure-test-issuer` (local keys,
   `http` origins) exists for tests and is never packaged.
 - **No host environment crosses into the guest**: exec forwards only `TERM`,
   plus sbxd's own CA-bundle variables and secret placeholders.

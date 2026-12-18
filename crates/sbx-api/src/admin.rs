@@ -183,8 +183,12 @@ async fn suspend(
     store::blocking(&a.store, move |s| s.set_state(n, TenantState::Suspended))
         .await
         .map_err(store_err)?;
-    // Calls are refused from now on; stop (and save) what runs.
+    // Calls are refused from now on. Under the tenant's lock, so a Start
+    // already past its checks finishes first and is stopped with the rest;
+    // stop (and save) what runs.
+    let held = a.tenants.lock(n).await;
     let stopped = stop_all(&a.tenants, n).await;
+    drop(held);
     a.record(&p, "suspend", n, json!({"stopped": stopped}));
     Ok(Json(a.view(n).await?))
 }

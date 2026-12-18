@@ -10,7 +10,7 @@
 //! The server listens on plain HTTP on loopback: cloudflared is the only
 //! way in, and terminates TLS at the edge (docs/hosting.md).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)] // allowed only in `privsep`, for pre_exec and fd 3
 
 pub mod access;
 pub mod admin;
@@ -19,6 +19,7 @@ pub mod backend;
 pub mod keys;
 pub mod meter;
 pub mod metrics;
+pub mod privsep;
 pub mod provision;
 pub mod quota;
 pub mod store;
@@ -83,6 +84,10 @@ pub struct ServeArgs {
     /// Where `/metrics` is served: keep it off the public hostname.
     #[arg(long, env = "SBX_API_METRICS_LISTEN", default_value = "127.0.0.1:9464")]
     pub metrics_listen: SocketAddr,
+    /// Terminals open at once across every tenant (each tenant may have
+    /// 8 of them).
+    #[arg(long, env = "SBX_API_MAX_TERMINALS", default_value_t = 512)]
+    pub max_terminals: usize,
     /// The public hostname people use (`sbx.example.com`); requests naming
     /// any other host are refused.
     #[arg(long, env = "SBX_API_PUBLIC_HOST")]
@@ -182,7 +187,8 @@ pub async fn serve(
         Some(audit.clone()),
     );
     let guard = sbx_web::Guard::new([args.public_host.to_ascii_lowercase()], https);
-    let server = sbx_web::Server::new(access, tenants.clone(), guard, version);
+    let server = sbx_web::Server::new(access, tenants.clone(), guard, version)
+        .with_max_terminals(args.max_terminals);
     let meter = Arc::new(Meter::default());
     let admin = admin::Admin {
         store: store.clone(),

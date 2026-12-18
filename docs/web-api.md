@@ -56,6 +56,10 @@ person's tenant, and there is no way to name another.
   naming the limit, such as "2 running sandboxes is this tenant's limit".
 - Mutating calls are rate-limited per person: `429`
   `{"code":"RATE_LIMITED",…}`.
+- Each tenant may have 8 terminals and 16 streams open at once; one more is
+  `429` `{"code":"RESOURCE_EXHAUSTED",…}`.
+- A tenant whose sandbox service is down (or whose socket is not served by
+  the tenant's own user): `503` `{"code":"UNAVAILABLE",…}`.
 
 ## Unary calls
 

@@ -129,10 +129,13 @@ pub(crate) async fn open(
             let mut req = StartRequest {
                 sandbox: s.id.clone(),
             };
-            app.backend
+            let hold = app
+                .backend
                 .prepare(&p, start, &backend::Params::new(), &mut req)
                 .await?;
-            c.sandboxes.start(req).await?.into_inner()
+            let started = c.sandboxes.start(req).await?.into_inner();
+            drop(hold);
+            started
         };
         Ok::<_, ApiError>((c, s.id, (permit, global)))
     }
