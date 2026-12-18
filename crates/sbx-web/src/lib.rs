@@ -1,0 +1,237 @@
+//! The web UI of SHE BASH Sandbox: an HTTP server holding the browser app
+//! and a JSON, server-sent-event and WebSocket API over sbxd's gRPC API
+//! (docs/web-api.md).
+//!
+//! The same server runs locally (`sbx web`: [`LocalToken`] and
+//! [`LocalBackend`]) and hosted (`sbx-api`: Cloudflare Access and one sbxd
+//! per tenant), through the [`Authenticator`] and [`Backend`] traits.
+
+#![forbid(unsafe_code)]
+
+pub mod assets;
+pub mod auth;
+pub mod backend;
+pub mod error;
+mod rpc;
+pub mod security;
+mod streams;
+mod terminal;
+
+use std::future::Future;
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http::StatusCode;
+use http::header::SET_COOKIE;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
+use tower_http::request_id::{
+    MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
+};
+use tower_http::trace::TraceLayer;
+
+pub use auth::{Authenticator, LocalToken, Principal};
+pub use backend::{Backend, Call, LocalBackend, Mode};
+pub use error::ApiError;
+pub use rpc::METHODS;
+pub use security::Guard;
+
+/// Largest request body accepted.
+const MAX_BODY: usize = 1 << 20;
+/// Most terminals open at once across the server.
+const MAX_TERMINALS: usize = 64;
+
+/// Everything a request handler needs.
+#[derive(Debug)]
+pub struct AppState {
+    pub backend: Arc<dyn Backend>,
+    pub auth: Arc<dyn Authenticator>,
+    pub guard: Arc<Guard>,
+    /// Turns true when the server stops; streams and terminals end then.
+    pub shutdown: watch::Receiver<bool>,
+    terminals: Arc<Semaphore>,
+    version: String,
+}
+
+/// A web server, ready to be given a listener.
+#[derive(Debug)]
+pub struct Server {
+    state: Arc<AppState>,
+    stop: watch::Sender<bool>,
+}
+
+impl Server {
+    pub fn new(
+        auth: Arc<dyn Authenticator>,
+        backend: Arc<dyn Backend>,
+        guard: Guard,
+        version: impl Into<String>,
+    ) -> Self {
+        let (stop, shutdown) = watch::channel(false);
+        Self {
+            state: Arc::new(AppState {
+                backend,
+                auth,
+                guard: Arc::new(guard),
+                shutdown,
+                terminals: Arc::new(Semaphore::new(MAX_TERMINALS)),
+                version: version.into(),
+            }),
+            stop,
+        }
+    }
+
+    pub fn state(&self) -> &Arc<AppState> {
+        &self.state
+    }
+
+    /// The whole application: API, app files and every guard.
+    pub fn router(&self) -> Router {
+        router(self.state.clone())
+    }
+
+    /// Serves on `listener` until `signal` completes, then ends every
+    /// stream and terminal and waits for requests in flight.
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        signal: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let app = self.router();
+        let stop = self.stop;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                signal.await;
+                let _ = stop.send(true);
+            })
+            .await
+    }
+}
+
+/// Request ids: 16 random hex digits, echoed in `x-request-id` and in every
+/// log line about the request.
+#[derive(Debug, Clone, Copy)]
+struct RandomId;
+
+impl MakeRequestId for RandomId {
+    fn make_request_id<B>(&mut self, _: &http::Request<B>) -> Option<RequestId> {
+        let id = auth::random_hex(8).ok()?;
+        http::HeaderValue::from_str(&id).ok().map(RequestId::new)
+    }
+}
+
+fn router(state: Arc<AppState>) -> Router {
+    let api = Router::new()
+        .route("/api/v1/me", get(me))
+        .route("/api/v1/rpc/{service}/{method}", post(rpc::handle))
+        .route("/api/v1/stream/stats", get(streams::stats))
+        .route("/api/v1/stream/activity", get(streams::activity))
+        .route("/api/v1/stream/network", get(streams::network))
+        .route("/api/v1/stream/logs/{sandbox}", get(streams::logs))
+        .route("/api/v1/terminal/{sandbox}", get(terminal::open))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_principal,
+        ));
+    let guard = state.guard.clone();
+    Router::new()
+        .route("/api/v1/session", post(session))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
+        .merge(api)
+        .fallback(get(assets::serve))
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn_with_state(guard, security::middleware))
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &http::Request<_>| {
+                let id = req
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                tracing::info_span!("web", request_id = %id, method = %req.method(), path = %req.uri().path())
+            }),
+        )
+        .layer(SetRequestIdLayer::x_request_id(RandomId))
+}
+
+/// Resolves the principal, or answers `401`/`403`.
+async fn require_principal(
+    State(app): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    match app.auth.authenticate(req.headers()).await {
+        Ok(p) => {
+            req.extensions_mut().insert(p);
+            next.run(req).await
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionRequest {
+    token: String,
+}
+
+/// `POST /api/v1/session`: trade the launch token for a session cookie.
+async fn session(State(app): State<Arc<AppState>>, Json(r): Json<SessionRequest>) -> Response {
+    match app.auth.exchange(&r.token) {
+        Some(id) => (
+            StatusCode::NO_CONTENT,
+            [(
+                SET_COOKIE,
+                auth::session_cookie(&id, app.auth.secure_cookies()),
+            )],
+        )
+            .into_response(),
+        None => {
+            tracing::warn!(event = "web.session.refused");
+            ApiError::unauthenticated("that link is not valid: run `sbx web` again").into_response()
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Me<'a> {
+    mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tenant: Option<&'a str>,
+    admin: bool,
+    version: &'a str,
+}
+
+/// `GET /api/v1/me`: who the app is talking to, and how it is served.
+async fn me(
+    State(app): State<Arc<AppState>>,
+    axum::Extension(p): axum::Extension<Principal>,
+) -> Response {
+    Json(Me {
+        mode: app.backend.mode().as_str(),
+        email: p.email.as_deref(),
+        tenant: p.tenant.as_deref(),
+        admin: p.admin,
+        version: &app.version,
+    })
+    .into_response()
+}
+
+/// `GET /readyz`: whether sbxd answers.
+async fn ready(State(app): State<Arc<AppState>>) -> StatusCode {
+    if app.backend.ready().await {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}

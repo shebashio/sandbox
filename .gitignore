@@ -10,3 +10,7 @@
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage
+
+# The browser UI (make web)
+/web/node_modules
+/web/dist

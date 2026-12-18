@@ -1,0 +1,432 @@
+//! The web API end to end: HTTP -> sbx-web -> sbxd (real API, unix socket)
+//! -> fake driver and guest. Covers sign-in, the guards, unary calls,
+//! a server-sent event stream and the terminal WebSocket.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use futures::{SinkExt, StreamExt};
+use http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use sbx_driver::fake::FakeDriver;
+use sbx_web::{Guard, LocalBackend, LocalToken, Server};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tower::ServiceExt;
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// Templates for tests: `base` is one prebuilt disk file; nothing is pulled.
+#[derive(Debug)]
+struct OneDisk(std::path::PathBuf);
+
+#[async_trait::async_trait]
+impl sbxd::templates::Templates for OneDisk {
+    fn validate(&self, template: &str) -> sbxd::daemon::Result<()> {
+        if template == "base" {
+            Ok(())
+        } else {
+            Err(sbxd::daemon::Error::Invalid(format!(
+                "unknown template {template:?}"
+            )))
+        }
+    }
+
+    async fn disk(&self, _: &str) -> sbxd::daemon::Result<sbxd::templates::TemplateDisk> {
+        Ok(sbxd::templates::TemplateDisk {
+            path: self.0.clone(),
+            image: "sha256:test".into(),
+        })
+    }
+
+    async fn state_disk(&self) -> sbxd::daemon::Result<std::path::PathBuf> {
+        let state = self.0.with_file_name("state.img");
+        std::fs::write(&state, b"state").unwrap();
+        Ok(state)
+    }
+}
+
+struct Harness {
+    router: axum::Router,
+    host: String,
+    workspace: tempfile::TempDir,
+    _home: tempfile::TempDir,
+    stop_sbxd: Option<oneshot::Sender<()>>,
+    sbxd: tokio::task::JoinHandle<anyhow::Result<()>>,
+    listener: Option<tokio::net::TcpListener>,
+    server: Option<Server>,
+}
+
+async fn harness() -> Harness {
+    let home = tempfile::tempdir().unwrap();
+    let paths = sbxd::paths::Paths::new(home.path().join("h"), Some(home.path().join("guest")));
+    paths.ensure().unwrap();
+    std::fs::create_dir_all(&paths.guest).unwrap();
+    for asset in [paths.kernel(), paths.builder_disk(), paths.guest_init()] {
+        std::fs::write(asset, b"asset").unwrap();
+    }
+    let disk = paths.guest.join("base.img");
+    std::fs::write(&disk, b"disk").unwrap();
+    let secrets = Arc::new(sbxd::secrets::FileStore::new(paths.secrets_file.clone()));
+    let daemon = Arc::new(
+        sbxd::daemon::Daemon::new(
+            paths.clone(),
+            Arc::new(FakeDriver::new()),
+            Arc::new(OneDisk(disk)),
+        )
+        .unwrap()
+        .with_secret_store(secrets),
+    );
+    daemon.restore().await.unwrap();
+    let sock = sbxd::bind_socket(&paths.socket).await.unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let sbxd = tokio::spawn(sbxd::serve(daemon, sock, async {
+        let _ = rx.await;
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = Server::new(
+        Arc::new(LocalToken::with_token(TOKEN.into())),
+        Arc::new(LocalBackend::new(paths.socket.clone())),
+        Guard::loopback(port),
+        "test",
+    );
+    Harness {
+        router: server.router(),
+        host: format!("127.0.0.1:{port}"),
+        workspace: tempfile::tempdir().unwrap(),
+        _home: home,
+        stop_sbxd: Some(tx),
+        sbxd,
+        listener: Some(listener),
+        server: Some(server),
+    }
+}
+
+impl Harness {
+    async fn send(&self, req: Request<Body>) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    fn req(&self, method: &str, path: &str) -> http::request::Builder {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, &self.host)
+    }
+
+    async fn sign_in(&self) -> String {
+        let (status, headers, _) = self
+            .send(
+                self.req("POST", "/api/v1/session")
+                    .header("x-sbx-request", "1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "token": TOKEN }).to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+            "{set}"
+        );
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    async fn rpc(&self, cookie: &str, call: &str, body: Value) -> (StatusCode, Value) {
+        let (status, _, body) = self
+            .send(
+                self.req("POST", &format!("/api/v1/rpc/{call}"))
+                    .header(header::COOKIE, cookie)
+                    .header("x-sbx-request", "1")
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.stop_sbxd.take().unwrap().send(());
+        self.sbxd.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_the_launch_token_signs_in() {
+    let h = harness().await;
+    let (status, _, _) = h
+        .send(h.req("GET", "/api/v1/me").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, headers, _) = h
+        .send(
+            h.req("POST", "/api/v1/session")
+                .header("x-sbx-request", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"token":"wrong"}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+
+    let cookie = h.sign_in().await;
+    let (status, headers, body) = h
+        .send(
+            h.req("GET", "/api/v1/me")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let me: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        me,
+        json!({"mode": "local", "admin": false, "version": "test"})
+    );
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    assert!(headers.contains_key("x-request-id"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_guards_refuse_cross_site_requests() {
+    let h = harness().await;
+    let cookie = h.sign_in().await;
+    // No CSRF header.
+    let (status, _, _) = h
+        .send(
+            h.req("POST", "/api/v1/rpc/Sandboxes/List")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Another site's origin.
+    let (status, _, _) = h
+        .send(
+            h.req("POST", "/api/v1/rpc/Sandboxes/List")
+                .header(header::COOKIE, &cookie)
+                .header("x-sbx-request", "1")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // A rebound DNS name.
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .uri("/api/v1/me")
+                .header(header::HOST, "evil.example")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn sandboxes_and_secrets_over_json() {
+    let h = harness().await;
+    let cookie = h.sign_in().await;
+    let ws = h.workspace.path().to_string_lossy().into_owned();
+
+    let (status, s) = h
+        .rpc(
+            &cookie,
+            "Sandboxes/Create",
+            json!({"workspace": ws, "template": "base", "name": "demo"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    assert_eq!(s["name"], "demo");
+    assert_eq!(s["state"], "STATE_STOPPED");
+    assert_eq!(s["cpus"], 2);
+
+    let (status, list) = h.rpc(&cookie, "Sandboxes/List", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["sandboxes"].as_array().unwrap().len(), 1);
+
+    let (status, s) = h
+        .rpc(&cookie, "Sandboxes/Start", json!({"sandbox": "demo"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    assert_eq!(s["state"], "STATE_RUNNING");
+
+    let (status, err) = h
+        .rpc(&cookie, "Sandboxes/Get", json!({"sandbox": "nope"}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err["code"], "NOT_FOUND");
+
+    let (status, err) = h.rpc(&cookie, "Sandboxes/Get", json!({"sandbox": 5})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    let (status, _) = h.rpc(&cookie, "Sandboxes/Exec", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, r) = h
+        .rpc(
+            &cookie,
+            "Secrets/Set",
+            json!({"service": "anthropic", "value": "sk-ant-web-test"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let (status, list) = h.rpc(&cookie, "Secrets/List", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list.to_string().contains("anthropic"));
+    assert!(!list.to_string().contains("sk-ant-web-test"));
+
+    let (status, info) = h.rpc(&cookie, "System/Info", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["driver"], "fake");
+
+    let (status, s) = h
+        .rpc(&cookie, "Sandboxes/Stop", json!({"sandbox": "demo"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    let (status, _) = h
+        .rpc(&cookie, "Sandboxes/Remove", json!({"sandbox": "demo"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn stats_stream_sends_snapshots() {
+    let h = harness().await;
+    let cookie = h.sign_in().await;
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            h.req("GET", "/api/v1/stream/stats")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
+    let mut body = resp.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(text.starts_with("event: snapshot\ndata: {"), "{text}");
+    drop(body);
+    h.shutdown().await;
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The next WebSocket message, or a failure after five seconds.
+async fn next(sock: &mut Socket) -> tungstenite::Message {
+    tokio::time::timeout(Duration::from_secs(5), sock.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_terminal_over_websocket() {
+    let mut h = harness().await;
+    let cookie = h.sign_in().await;
+    let ws = h.workspace.path().to_string_lossy().into_owned();
+    let (status, _) = h
+        .rpc(
+            &cookie,
+            "Sandboxes/Create",
+            json!({"workspace": ws, "template": "base", "name": "demo"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let listener = h.listener.take().unwrap();
+    let server = h.server.take().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let web = tokio::spawn(server.serve(listener, async {
+        let _ = stopped.await;
+    }));
+
+    let url = format!(
+        "ws://{}/api/v1/terminal/demo?mode=shell&cols=100&rows=30",
+        h.host
+    );
+    // Without our Origin the upgrade is refused.
+    let mut bad = url.as_str().into_client_request().unwrap();
+    bad.headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    let err = tokio_tungstenite::connect_async(bad).await.unwrap_err();
+    assert!(matches!(err, tungstenite::Error::Http(r) if r.status() == StatusCode::FORBIDDEN));
+
+    let mut req = url.as_str().into_client_request().unwrap();
+    req.headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    req.headers_mut().insert(
+        header::ORIGIN,
+        format!("http://{}", h.host).parse().unwrap(),
+    );
+    let (mut sock, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    let started = next(&mut sock).await;
+    assert_eq!(
+        started.into_text().unwrap().as_str(),
+        r#"{"type":"started","pid":1}"#
+    );
+    // The fake guest's banner: started as the agent user in a terminal.
+    let banner = next(&mut sock).await.into_data();
+    assert!(
+        String::from_utf8_lossy(&banner).starts_with("fake-exec["),
+        "{banner:?}"
+    );
+
+    sock.send(tungstenite::Message::Binary(b"hello".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut sock).await.into_data().as_ref(), b"hello");
+
+    sock.send(tungstenite::Message::Text(r#"{"type":"eof"}"#.into()))
+        .await
+        .unwrap();
+    let exit = next(&mut sock).await;
+    assert_eq!(
+        exit.into_text().unwrap().as_str(),
+        r#"{"type":"exit","code":0,"signal":0}"#
+    );
+
+    let _ = stop.send(());
+    web.await.unwrap().unwrap();
+    h.shutdown().await;
+}

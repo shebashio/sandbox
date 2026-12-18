@@ -150,6 +150,7 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 |---|---|
 | Start or reattach | `sbx run claude .` |
 | Dashboard: every sandbox, live CPU/memory, network log | `sbx` |
+| The same in a browser, with a terminal | `sbx web` |
 | Reattach to an agent by name | `sbx attach myapp-claude` |
 | See what's running | `sbx ls` |
 | See how a sandbox was made | `sbx inspect myapp-claude` |
@@ -205,6 +206,7 @@ did not allow. The full design is in [docs/design.md](docs/design.md).
 | 🔧 [Operations](docs/operations.md) | Symptoms, where to look, where state lives |
 | 🛠️ [Development](docs/development.md) | Build from source, tests, fuzzing, releasing, re-recording this demo |
 | 📐 [Design](docs/design.md) | Architecture and the reasoning behind it |
+| 🌐 [Web API](docs/web-api.md) | The HTTP, SSE and WebSocket API behind `sbx web` |
 
 ---
 

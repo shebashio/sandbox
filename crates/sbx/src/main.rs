@@ -80,6 +80,9 @@ enum Cmd {
     },
     /// Live dashboard of every sandbox and the network log.
     Tui,
+    /// The dashboard in your browser: serves the web UI on this machine and
+    /// opens it.
+    Web(sbx::web::WebArgs),
     /// Attach to a sandbox's agent session, starting the sandbox if needed.
     Attach {
         sandbox: String,
@@ -298,6 +301,9 @@ async fn run(cli: Cli) -> Result<i32> {
     if let Cmd::Doctor = cmd {
         return doctor(&socket).await;
     }
+    if let Cmd::Web(args) = cmd {
+        return sbx::web::run(cli.home.as_deref(), socket, args).await;
+    }
     let mut c = connect(&socket).await?;
     match cmd {
         Cmd::Tui => {
@@ -487,7 +493,9 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
         Cmd::Logs(args) => sbx::logs::run(&mut c, args).await,
         Cmd::Idle { sandbox, setting } => sbx::idle::run(&mut c, sandbox, setting).await,
-        Cmd::Doctor | Cmd::Audit { .. } | Cmd::Daemon { .. } => unreachable!("handled above"),
+        Cmd::Doctor | Cmd::Audit { .. } | Cmd::Daemon { .. } | Cmd::Web(_) => {
+            unreachable!("handled above")
+        }
     }
 }
 

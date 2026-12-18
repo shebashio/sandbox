@@ -99,6 +99,7 @@ flowchart TD
 | `sbx-gateway` | lib + bin | Userspace network stack (`smoltcp`), DNS, policy, TLS credential swap (`rustls`), connection log. Library inside `sbxd`; standalone bin for hosted. |
 | `sbx-policy` | lib | Policy file parse/merge/evaluate. No I/O, fuzzed. |
 | `sbx-audit` | lib | Event schema, hash chain, sinks (file, OTel). |
+| `sbx-web` | lib | Browser UI server (`axum`): JSON over HTTP for the unary calls (proto3 JSON via `pbjson`), Server-Sent Events for streams, a WebSocket terminal bridged to `Exec`, and the Vue app from `web/` embedded at build time. `Authenticator` and `Backend` traits keep one server for `sbx web` (local token, one socket) and `sbx-api` (Cloudflare Access, a socket per tenant). |
 | `sbx-api` | bin | Hosted control plane (v2): tenants, OIDC, quotas, metering. |
 
 ### 4.2 Driver trait
@@ -674,6 +675,7 @@ sbx sync pull|push <sbx>        copy/git workspace modes
 sbx template ls|pull|build      templates
 sbx context ls|use|login        local daemon vs hosted endpoints
 sbx doctor                      check host support, entitlements, disk, versions
+sbx web [--listen A] [--no-open]  the same in a browser (loopback, one-time token)
 ```
 
 Sandbox identity = hash(workspace path, template) by default, so
@@ -688,6 +690,12 @@ Sandbox identity = hash(workspace path, template) by default, so
   `sbx-gateway` is the only egress path (pod NetworkPolicy denies all else).
 - Delivered through Flux per standard `ops-gitops`; exposed only behind
   Cloudflare Access per `ops-ingress`.
+- **First hosted step (LAB-30)**: before EKS, one KVM host runs one sbxd per
+  tenant, each as its own Linux user (`sbxd@<tenant>.service`), and `sbx-api`
+  serves the `sbx-web` UI behind Cloudflare Access, mapping each verified
+  email to that tenant's socket and enforcing quotas. The HTTP API is the one
+  `sbx web` serves ([web-api.md](web-api.md)), so the browser UI is the same
+  locally and hosted.
 - **GovCloud / FIPS build**: `rustls` on the `aws-lc-rs` FIPS provider
   (FIPS 140-3 validated module) behind a `fips` Cargo feature; Chainguard FIPS
   bases; audit events shipped to the customer's SIEM; STIG/ASD evaluation

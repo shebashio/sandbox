@@ -7,12 +7,26 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# proto3 JSON (serde) for every message, for the web API. Off by default so
+# sbx-init, which links this crate into the guest, carries none of it.
+json = ["dep:pbjson", "dep:serde"]
+# A client for the local daemon's socket (sbx, sbx-web).
+client = ["dep:hyper-util", "dep:tokio", "dep:tower"]
+
 [dependencies]
+hyper-util = { workspace = true, optional = true }
+pbjson = { workspace = true, optional = true }
 prost.workspace = true
+serde = { workspace = true, optional = true }
 tonic.workspace = true
+tokio = { workspace = true, optional = true }
 tonic-prost.workspace = true
+tower = { workspace = true, optional = true }
 
 [build-dependencies]
+pbjson-build.workspace = true
+prost.workspace = true
 protox.workspace = true
 tonic-prost-build.workspace = true
 

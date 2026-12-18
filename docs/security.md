@@ -19,6 +19,20 @@ What stands between an agent and your machine, and the trade-offs we made. The f
   `.gnupg`, `.kube`, `Library`, …) and socket directories. Mount targets cannot
   land on or above guest system paths. `:ro` is set on the VZ share itself as
   well as on the guest mount.
+- **Web UI** (`sbx web`, [web-api.md](web-api.md)): binds loopback only
+  unless told otherwise with `--i-know-this-is-exposed`. Each run makes a
+  256-bit token, hands it to the browser through a `0600` file (never argv),
+  and trades it once for an `HttpOnly; SameSite=Strict` session cookie
+  (compared in constant time, never logged). Every request must name an
+  allowed `Host` (DNS rebinding); every non-GET request must carry
+  `X-SBX-Request: 1` and, with an `Origin`, our own; the terminal WebSocket
+  must carry our `Origin`. Pages are served with `default-src 'self'`,
+  `script-src 'self'`, `frame-ancestors 'none'`, `nosniff`, `no-referrer`;
+  `style-src` allows inline styles because the terminal (xterm.js) sets them.
+  API responses are `no-store`; bodies are capped at 1 MiB; the JSON decoder
+  rejects unknown fields; only an allowlisted set of unary calls is reachable
+  (`Exec` only through the terminal). Secret values are write-only. Mutating
+  calls are logged with a request id and the target, never the values.
 - **No host environment crosses into the guest**: exec forwards only `TERM`,
   plus sbxd's own CA-bundle variables and secret placeholders.
 - **Secrets**: stored values never reach the guest (env, disk, logs or the

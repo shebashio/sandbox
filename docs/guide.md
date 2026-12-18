@@ -194,6 +194,45 @@ would give you. When that session ends, the dashboard comes back.
 CPU and memory come from the guest. Sandboxes made before this guest version
 show `—` until their template is rebuilt.
 
+## Web UI
+
+`sbx web` serves the same views in a browser and opens it:
+
+```bash
+sbx web                       # 127.0.0.1 on a free port, opens your browser
+sbx web --no-open             # print the URL instead
+sbx web --listen 127.0.0.1:7070
+```
+
+It has the dashboard's tabs (Sandboxes, Network, Activity, Policies,
+Secrets) plus a System page, and a sandbox page with its details, a
+**terminal** (attach to the agent, or a shell), its live logs and activity,
+ports, checkpoints and idle stop. Everything updates live; nothing needs a
+reload. Stop it with `ctrl-c`. sbxd must be running, as for any other `sbx`
+command.
+
+How it keeps your sandboxes to you:
+
+- It listens on loopback only. `--listen` on any other address is refused
+  unless you add `--i-know-this-is-exposed`; even then, put it behind
+  something that authenticates people (the hosted service does that).
+- Each run makes a new 256-bit token and opens the browser through a page
+  readable only by you (the token is never on a command line). The page
+  trades the token once for a session cookie (`HttpOnly`,
+  `SameSite=Strict`) that lasts until `sbx web` stops. Another browser, or a
+  restart, needs a new link: run `sbx web` again (with `--no-open` it prints
+  the link instead).
+- Requests from other sites, other host names (DNS rebinding) or without the
+  UI's own header are refused, and pages carry a strict Content Security
+  Policy. [security.md](security.md) has the detail.
+- Secret values can be stored from the UI but are never sent back to it.
+
+`SBX_LOG` sets its log level (default `sbx_web=info,warn`); every request
+gets an `x-request-id`. The HTTP API is in [web-api.md](web-api.md).
+
+A binary built without the UI (plain `cargo build`, without `make web`
+first) serves a page saying so; release packages always carry it.
+
 ## Workspaces
 
 The primary workspace (first path, default `.`) is shared into the VM with

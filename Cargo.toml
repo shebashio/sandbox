@@ -13,6 +13,7 @@ members = [
   "crates/sbx-policy",
   "crates/sbx-gateway",
   "crates/sbx-audit",
+  "crates/sbx-web",
 ]
 # Coverage-guided fuzzing needs nightly; its own crate and lockfile (see fuzz/).
 exclude = ["fuzz"]
@@ -83,6 +84,22 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["log
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["logs"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["logs", "http-proto", "reqwest-blocking-client"] }
 
+# The web UI (sbx-web). Vetted with Sonatype on 2026-12-18, all
+# policy-compliant and MIT. axum and tower-http were already in the tree
+# (through tonic and reqwest); pbjson gives the protobuf types their proto3
+# JSON form, so the HTTP API is the gRPC API's messages; include_dir embeds
+# the built Vue app in the binary. getrandom (session tokens) and subtle
+# (comparing them in constant time) were in the tree already.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+getrandom = "0.4.4"
+include_dir = "0.7.4"
+pbjson = "0.9.0"
+pbjson-build = "0.9.0"
+subtle = "2.6.1"
+# Tests only: a WebSocket client (the version axum's server side uses).
+tokio-tungstenite = "0.29.0"
+tower-http = { version = "0.6.11", features = ["set-header", "limit", "trace", "request-id"] }
+
 sbx-proto = { path = "crates/sbx-proto" }
 sbx-driver = { path = "crates/sbx-driver" }
 sbx-image = { path = "crates/sbx-image" }
@@ -90,6 +107,7 @@ sbx-policy = { path = "crates/sbx-policy" }
 sbx-monitor = { path = "crates/sbx-monitor" }
 sbx-gateway = { path = "crates/sbx-gateway" }
 sbx-audit = { path = "crates/sbx-audit" }
+sbx-web = { path = "crates/sbx-web" }
 driver-vz = { path = "crates/driver-vz" }
 driver-kvm = { path = "crates/driver-kvm" }
 

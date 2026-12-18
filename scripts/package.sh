@@ -35,7 +35,8 @@ if [[ -n "${SBX_NOTARY_PROFILE:-}" && -z "${SBX_INSTALLER_IDENTITY:-}" ]]; then
 fi
 
 echo "==> building ${name}"
-cargo build --release --locked -p sbx -p sbxd
+# A package always carries the browser UI: no web/dist (make web) is an error.
+SBX_WEB_REQUIRE_UI=1 cargo build --release --locked -p sbx -p sbxd
 
 rm -rf "${dist}"
 prefix="${stage}/usr/local"

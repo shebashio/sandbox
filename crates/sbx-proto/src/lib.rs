@@ -8,6 +8,8 @@
 pub mod v1 {
     #![allow(missing_debug_implementations, clippy::all)]
     tonic::include_proto!("sbx.v1");
+    #[cfg(feature = "json")]
+    include!(concat!(env!("OUT_DIR"), "/sbx.v1.serde.rs"));
 }
 
 /// vsock port `sbx-init` listens on inside the guest.
@@ -172,6 +174,85 @@ pub mod local {
     /// The daemon's API socket inside a home directory.
     pub fn socket_path(home: &Path) -> PathBuf {
         home.join("sbxd.sock")
+    }
+
+    #[cfg(feature = "client")]
+    pub use client::{Client, ConnectError, connect};
+
+    #[cfg(feature = "client")]
+    mod client {
+        use std::path::Path;
+
+        use hyper_util::rt::TokioIo;
+        use tokio::net::UnixStream;
+        use tonic::transport::{Channel, Endpoint};
+
+        use crate::v1::{
+            policies_client::PoliciesClient, sandboxes_client::SandboxesClient,
+            secrets_client::SecretsClient, system_client::SystemClient,
+        };
+
+        /// Clients for one daemon, sharing one connection.
+        #[derive(Debug, Clone)]
+        pub struct Client {
+            pub sandboxes: SandboxesClient<Channel>,
+            pub policies: PoliciesClient<Channel>,
+            pub secrets: SecretsClient<Channel>,
+            pub system: SystemClient<Channel>,
+        }
+
+        /// Why a daemon could not be reached.
+        #[derive(Debug)]
+        pub enum ConnectError {
+            /// Nothing listens there: sbxd is not running.
+            NoSocket(std::path::PathBuf),
+            Transport(std::path::PathBuf, tonic::transport::Error),
+        }
+
+        impl std::fmt::Display for ConnectError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::NoSocket(p) => write!(
+                        f,
+                        "sbxd is not running (no socket at {}). Start it with `sbxd`.",
+                        p.display()
+                    ),
+                    Self::Transport(p, e) => {
+                        write!(f, "connecting to sbxd at {}: {e}", p.display())
+                    }
+                }
+            }
+        }
+
+        impl std::error::Error for ConnectError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                match self {
+                    Self::NoSocket(_) => None,
+                    Self::Transport(_, e) => Some(e),
+                }
+            }
+        }
+
+        /// Connects to the daemon listening on `socket`.
+        pub async fn connect(socket: &Path) -> Result<Client, ConnectError> {
+            if !socket.exists() {
+                return Err(ConnectError::NoSocket(socket.to_owned()));
+            }
+            let path = socket.to_owned();
+            let channel = Endpoint::from_static("http://sbxd.local.invalid")
+                .connect_with_connector(tower::service_fn(move |_| {
+                    let path = path.clone();
+                    async move { UnixStream::connect(path).await.map(TokioIo::new) }
+                }))
+                .await
+                .map_err(|e| ConnectError::Transport(socket.to_owned(), e))?;
+            Ok(Client {
+                sandboxes: SandboxesClient::new(channel.clone()),
+                policies: PoliciesClient::new(channel.clone()),
+                secrets: SecretsClient::new(channel.clone()),
+                system: SystemClient::new(channel),
+            })
+        }
     }
 }
 

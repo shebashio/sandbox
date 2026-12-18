@@ -74,8 +74,31 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The browser UI, built once and embedded into every sbx binary below.
+  # SBX_WEB_REQUIRE_UI makes a build without it fail rather than ship the
+  # "UI not built" stub.
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=high
+      - run: npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 7
+
   package:
-    needs: guest
+    needs: [guest, web]
     runs-on: macos-15
     environment: release
     permissions:
@@ -85,6 +108,7 @@ jobs:
       artifact-metadata: write
     env:
       HAS_SIGNING: ${{ secrets.MACOS_SIGN_P12 != '' }}
+      SBX_WEB_REQUIRE_UI: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
@@ -92,6 +116,10 @@ jobs:
         with:
           name: guest-arm64
           path: target/guest
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
       - name: Tag matches the workspace version
         if: github.ref_type == 'tag'
         run: |
@@ -166,7 +194,7 @@ jobs:
   # `guest-x86_64` / `guest-arm64` artifact: kernel (vmlinux or Image),
   # kernel.config, builder.img and sbx-init.
   linux-package:
-    needs: guest
+    needs: [guest, web]
     strategy:
       matrix:
         include:
@@ -183,6 +211,7 @@ jobs:
       attestations: write
       artifact-metadata: write
     env:
+      SBX_WEB_REQUIRE_UI: "1"
       # Vetted with Sonatype on 2026-12-17 (MIT, policy-compliant).
       CARGO_DEB_VERSION: 3.8.0
       CARGO_GENERATE_RPM_VERSION: 0.21.1
@@ -202,6 +231,10 @@ jobs:
         with:
           name: ${{ matrix.guest }}
           path: target/guest
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
       - name: Tag matches the workspace version
         if: github.ref_type == 'tag'
         run: |
