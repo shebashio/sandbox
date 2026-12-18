@@ -58,7 +58,7 @@ demo: build ## Record the README's demo GIF on a real VM (needs `make guest`, vh
 
 FUZZ_TIME ?= 60
 FUZZ_TOOLCHAIN ?= nightly
-FUZZ_TARGETS := frame sni dns policy_resource policy_check
+FUZZ_TARGETS := frame sni dns policy_resource policy_check audit_record
 fuzz: ## Coverage-guided fuzzing, FUZZ_TIME seconds per target (needs nightly and cargo-fuzz)
 	@for t in $(FUZZ_TARGETS); do \
 	  echo "==> fuzz $$t ($(FUZZ_TIME)s)"; \

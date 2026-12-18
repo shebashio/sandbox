@@ -7,7 +7,7 @@ use futures::Stream;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use sbx_proto::v1::{
-    ExecInput, ExecOutput, ExecStarted, GuestStats, HealthRequest, HealthResponse,
+    ActivityRequest, ExecInput, ExecOutput, ExecStarted, GuestStats, HealthRequest, HealthResponse,
     PrepareWorkspacesRequest, PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse,
     StatsRequest, SyncClockRequest, SyncClockResponse, SyncDisksRequest, SyncDisksResponse,
     exec_input::Input,
@@ -21,7 +21,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::info;
 
 use super::process::{self, Control, Spec};
-use super::{docker, system, workspace};
+use super::{docker, monitor, system, workspace};
 
 fn only_host(req: Request<()>) -> Result<Request<()>, Status> {
     let cid = req
@@ -93,6 +93,7 @@ impl Guest for GuestSvc {
             tty: start.tty,
             rows: to_u16(size.rows),
             cols: to_u16(size.cols),
+            session: start.session,
         };
 
         let (out_tx, out_rx) = mpsc::channel(64);
@@ -129,6 +130,16 @@ impl Guest for GuestSvc {
         });
         tokio::spawn(proc.supervise(ctl_rx, out_tx));
         Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+    }
+
+    type ActivityStream = monitor::ActivityStream;
+
+    async fn activity(
+        &self,
+        req: Request<ActivityRequest>,
+    ) -> Result<Response<Self::ActivityStream>, Status> {
+        let req = req.into_inner();
+        monitor::subscribe(req.after_seq, &req.boot_id).map(Response::new)
     }
 
     async fn stats(&self, _req: Request<StatsRequest>) -> Result<Response<GuestStats>, Status> {

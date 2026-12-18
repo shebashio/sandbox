@@ -93,6 +93,13 @@ pub trait Templates: Send + Sync + fmt::Debug {
     fn validate(&self, template: &str) -> Result<()>;
     /// Returns the template's disk, making it first if needed.
     async fn disk(&self, template: &str) -> Result<TemplateDisk>;
+    /// Returns the disk of the image `digest` from `template`'s repository,
+    /// as a sandbox made from it then would get now (with the current guest
+    /// init), making it first if needed. For `sbx upgrade`.
+    async fn disk_for_image(&self, template: &str, digest: &str) -> Result<TemplateDisk> {
+        let _ = digest;
+        self.disk(template).await
+    }
     /// Returns the empty state disk new sandboxes clone, making it first if
     /// needed.
     async fn state_disk(&self) -> Result<PathBuf>;
@@ -427,6 +434,18 @@ impl OciTemplates {
 impl Templates for OciTemplates {
     fn validate(&self, template: &str) -> Result<()> {
         resolve(template, &self.aliases).map(|_| ())
+    }
+
+    async fn disk_for_image(&self, template: &str, digest: &str) -> Result<TemplateDisk> {
+        if sbx_image::sha256_hex(digest).is_err() {
+            return Err(Error::Precondition(format!(
+                "it was not made from an image digest ({digest:?}); recreate it"
+            )));
+        }
+        let reference = resolve(template, &self.aliases)?;
+        let parsed =
+            sbx_image::parse_reference(&reference).map_err(|e| Error::Invalid(e.to_string()))?;
+        self.disk(&format!("{}@{digest}", parsed.repository)).await
     }
 
     async fn disk(&self, template: &str) -> Result<TemplateDisk> {

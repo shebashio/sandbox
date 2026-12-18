@@ -9,9 +9,10 @@ use sbx_driver::VmStatus;
 use sbx_proto::v1::SetIdleStopRequest;
 use sbx_proto::v1::{
     Check, CreateRequest, ExecInput, ExecOutput, GetRequest, InfoRequest, InfoResponse,
-    ListRequest, ListResponse, PortsRequest, PortsResponse, PublishedPort, RemoveRequest,
-    RemoveResponse, Sandbox, SandboxStats, SandboxStatsRequest, SandboxStatsResponse, StartRequest,
-    State, StopRequest, exec_input, sandboxes_server::Sandboxes, system_server::System,
+    ListRequest, ListResponse, PortsRequest, PortsResponse, ProcessEvent, PublishedPort,
+    RemoveRequest, RemoveResponse, Sandbox, SandboxActivityRequest, SandboxStats,
+    SandboxStatsRequest, SandboxStatsResponse, StartRequest, State, StopRequest, UpgradeRequest,
+    exec_input, sandboxes_server::Sandboxes, system_server::System,
 };
 use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
@@ -113,6 +114,7 @@ fn to_proto(v: View) -> Sandbox {
         git_clone: r.git_clone,
         ports: v.ports.into_iter().map(port_proto).collect(),
         policy: String::new(),
+        monitor: String::new(),
         // Filled in by `Api::sandbox`, which knows the daemon's default.
         idle_stop: String::new(),
         idle_stop_secs: 0,
@@ -152,12 +154,21 @@ impl Api {
         let mut s = to_proto(v);
         s.driver = self.d.driver.name().to_owned();
         s.policy = self.d.policy.policy_of(Some(&s.id)).unwrap_or_default();
+        if s.state == i32::from(State::Running) {
+            s.monitor = self
+                .d
+                .activity
+                .monitor(&s.id)
+                .map(|m| m.as_str().to_owned())
+                .unwrap_or_default();
+        }
         idle.apply(&mut s);
         s
     }
 }
 
 type ExecStream = Pin<Box<dyn Stream<Item = Result<ExecOutput, Status>> + Send>>;
+type ActivityStream = Pin<Box<dyn Stream<Item = Result<ProcessEvent, Status>> + Send>>;
 
 #[tonic::async_trait]
 impl Sandboxes for Api {
@@ -204,6 +215,24 @@ impl Sandboxes for Api {
         req: Request<GetRequest>,
     ) -> Result<Response<PortsResponse>, Status> {
         Ok(ports_response(self.d.ports(&req.into_inner().sandbox)?))
+    }
+
+    type ActivityStream = ActivityStream;
+
+    async fn activity(
+        &self,
+        req: Request<SandboxActivityRequest>,
+    ) -> Result<Response<Self::ActivityStream>, Status> {
+        let req = req.into_inner();
+        let scope = self.scope(&req.sandbox)?;
+        let limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
+        let events = self.d.activity.events(scope, limit, req.follow).map(Ok);
+        Ok(Response::new(Box::pin(events)))
+    }
+
+    async fn upgrade(&self, req: Request<UpgradeRequest>) -> Result<Response<Sandbox>, Status> {
+        let v = self.d.upgrade(&req.into_inner().sandbox).await?;
+        Ok(Response::new(self.sandbox(v)))
     }
 
     async fn stats(
@@ -292,12 +321,20 @@ impl Sandboxes for Api {
         if start.cwd.is_empty() {
             start.cwd = rec.workspace.to_string_lossy().into_owned();
         }
+        // What the command monitor calls this session; never the client's.
+        start.session = if start.argv.is_empty() {
+            "shell"
+        } else {
+            "exec"
+        }
+        .to_owned();
         // `sbx run` on an agent template starts the agent; argv are its
         // arguments. The guest never sees the flag.
         if std::mem::take(&mut start.agent)
             && let Some(agent) = crate::agents::find(&rec.template)
         {
             start.argv = crate::agents::argv(agent, &start.argv);
+            start.session = "agent".to_owned();
             info!(event = "sandbox.agent", sandbox = %rec.id, agent = agent.name);
         }
         // The sandbox CA and secret placeholders, unless the caller set

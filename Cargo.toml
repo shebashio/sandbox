@@ -7,6 +7,7 @@ members = [
   "crates/sbx-driver",
   "crates/driver-vz",
   "crates/sbx-init",
+  "crates/sbx-monitor",
   "crates/sbx-image",
   "crates/sbx-policy",
   "crates/sbx-gateway",
@@ -85,6 +86,7 @@ sbx-proto = { path = "crates/sbx-proto" }
 sbx-driver = { path = "crates/sbx-driver" }
 sbx-image = { path = "crates/sbx-image" }
 sbx-policy = { path = "crates/sbx-policy" }
+sbx-monitor = { path = "crates/sbx-monitor" }
 sbx-gateway = { path = "crates/sbx-gateway" }
 sbx-audit = { path = "crates/sbx-audit" }
 driver-vz = { path = "crates/driver-vz" }

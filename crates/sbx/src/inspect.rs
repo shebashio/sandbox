@@ -208,6 +208,7 @@ pub fn sections(i: &Inspection, now: i64) -> Vec<Section> {
             row("Template", dash(&s.template)),
             row("Image", short_digest(&s.image)),
             row("Driver", dash(&s.driver)),
+            row("Monitor", monitor(s)),
             row(
                 "Created",
                 if s.created_at_unix > 0 {
@@ -404,6 +405,21 @@ fn rule_json(r: &PolicyRule) -> serde_json::Value {
 }
 
 /// `sbx inspect --json`.
+/// Whether the command monitor records it, and what to do when it cannot.
+fn monitor(s: &Sandbox) -> String {
+    match s.monitor.as_str() {
+        "on" => format!("on (sbx activity {})", s.name),
+        "unsupported" => format!(
+            "off: its guest predates the monitor (sbx stop {0}; sbx upgrade {0})",
+            s.name
+        ),
+        "unavailable" => "off: the guest could not start it (see sbxd's log)".into(),
+        "" if s.state == i32::from(sbx_proto::v1::State::Running) => "starting".into(),
+        "" => "when running".into(),
+        other => other.to_owned(),
+    }
+}
+
 pub fn json(i: &Inspection) -> serde_json::Value {
     let s = &i.sandbox;
     serde_json::json!({
@@ -414,6 +430,7 @@ pub fn json(i: &Inspection) -> serde_json::Value {
         "template": s.template,
         "image": null_if_empty(&s.image),
         "driver": s.driver,
+        "monitor": null_if_empty(&s.monitor),
         "created_at_unix": s.created_at_unix,
         "cpus": s.cpus,
         "memory_mib": s.memory_mib,

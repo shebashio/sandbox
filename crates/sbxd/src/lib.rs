@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod agents;
 pub mod api;
 pub mod connlog;
@@ -50,12 +51,13 @@ pub async fn serve(
     listener: UnixListener,
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> Result<()> {
-    // Followers of the connection log never finish on their own; end them
+    // Followers of the connection and activity logs never finish on their own; end them
     // so that the server's graceful shutdown does not wait on them forever.
-    let connlog = daemon.connlog.clone();
+    let (connlog, activity) = (daemon.connlog.clone(), daemon.activity.clone());
     let shutdown = async move {
         shutdown.await;
         connlog.close();
+        activity.close();
     };
     let api = api::Api::new(daemon);
     tonic::transport::Server::builder()

@@ -3961,6 +3961,7 @@ dependencies = [
  "futures",
  "libc",
  "nix 0.32.0",
+ "sbx-monitor",
  "sbx-proto",
  "tempfile",
  "tokio",
@@ -3970,6 +3971,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "sbx-monitor"
+version = "0.1.0"
 
 [[package]]
 name = "sbx-policy"
