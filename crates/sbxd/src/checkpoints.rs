@@ -6,10 +6,11 @@
 //! `root.img`, `state.img` and, when the sandbox was stopped with a saved VM,
 //! `vm.state` and `vm.state.spec`, plus `checkpoint.json` (id, label, time).
 //!
-//! Every copy is made with `std::fs::copy` to a name that does not exist
-//! yet. On APFS that is `fclonefileat`: a copy-on-write clone, instant
-//! whatever the disk's size, that costs space only as the two copies
-//! diverge. (Elsewhere it falls back to a real copy.)
+//! Every copy is made with [`crate::disk::copy`] to a name that does not
+//! exist yet. On APFS that is `fclonefileat`, and on btrfs or XFS a reflink:
+//! a copy-on-write clone, instant whatever the disk's size, that costs space
+//! only as the two copies diverge. Elsewhere only the disk's data is copied;
+//! its holes stay holes.
 //!
 //! Nothing is ever left half made: a checkpoint is built under a temporary
 //! name and renamed into place, and a restore clones every file to a
@@ -213,8 +214,7 @@ pub fn create(dir: &Path, label: &str, now: Duration) -> Result<Checkpoint> {
             if (saved_vm && !vm_state) || !dir.join(f).is_file() {
                 continue;
             }
-            // A clone on APFS: the target never exists yet.
-            std::fs::copy(dir.join(f), tmp.join(f)).map_err(io(format!("copying {f}")))?;
+            crate::disk::copy(&dir.join(f), &tmp.join(f)).map_err(io(format!("copying {f}")))?;
         }
         let meta = serde_json::to_vec_pretty(&cp).map_err(|e| Error::Io {
             context: "recording the checkpoint".into(),
@@ -350,9 +350,7 @@ pub fn restore(dir: &Path, cp: &Checkpoint) -> Result<()> {
         let tmp = dir.join(format!("{STAGE_PREFIX}{f}"));
         remove_if_exists(&tmp).map_err(io(format!("clearing {}", tmp.display())))?;
         staged.push((tmp.clone(), dir.join(f)));
-        // A clone on APFS: the target never exists yet.
-        std::fs::copy(src.join(f), &tmp)
-            .map(drop)
+        crate::disk::copy(&src.join(f), &tmp)
             .map_err(io(format!("copying {f} from the checkpoint")))
     });
     if let Err(e) = cloned {

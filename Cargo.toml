@@ -50,7 +50,7 @@ rustls-platform-verifier = "0.7.1"
 security-framework = "3.7.0"
 tokio-rustls = "0.26.6"
 libc = "0.2.191"
-nix = { version = "0.32.0", features = ["fs", "ioctl", "mount", "process", "reboot", "signal", "socket", "term", "hostname", "time", "user"] }
+nix = { version = "0.32.0", features = ["fs", "ioctl", "mount", "process", "reboot", "signal", "socket", "term", "hostname", "time", "user", "zerocopy"] }
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-virtualization = "0.3.2"

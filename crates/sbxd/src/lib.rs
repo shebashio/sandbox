@@ -10,6 +10,7 @@ pub mod checkpoints;
 pub mod connlog;
 pub mod custom_secrets;
 pub mod daemon;
+pub mod disk;
 pub mod guest;
 pub mod idle;
 pub mod logs;

@@ -672,6 +672,13 @@ the licence allowlist (no GPL/AGPL/SSPL in host binaries).
   `actions/attest` over every file, `gh attestation verify` pinned to the
   workflow, then a draft release. SLSA Build Level 2 (no isolated reusable
   build workflow).
+- **Linux (LAB-25)**: `sbx daemon install|uninstall|status` writes a systemd
+  user unit (`~/.config/systemd/user/sbxd.service`, `Restart=on-failure`,
+  `KillMode=mixed`, `TimeoutStopSec=300` so sbxd can stop its VMs) and
+  drives it with `systemctl --user`. Disk images are copied with
+  `sbxd::disk::copy`: a clone on APFS, a reflink on btrfs/XFS, and elsewhere
+  a copy of the data extents only (`SEEK_DATA`/`SEEK_HOLE`), so a sparse
+  20 GiB state disk stays sparse on ext4.
 - **CI caveat**: GitHub-hosted macOS runners cannot run nested VMs, so VM
   integration tests run on a self-hosted Apple Silicon runner; unit tests,
   `clippy`, `cargo-deny` and fuzz smoke runs everywhere.
