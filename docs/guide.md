@@ -17,7 +17,12 @@ sbx doctor
 
 `sbx daemon install --print` shows the agent's plist without installing it;
 `sbx daemon uninstall` stops and removes it (`brew services start sbx` is the
-Homebrew equivalent). The agent runs only in your logged-in GUI session,
+Homebrew equivalent). Running `sbx daemon install` again replaces a running
+sbxd, for example with a new build: it waits for the old one to save its
+running sandboxes and exit (launchd allows it 5 minutes), loads the new one,
+and returns once it answers, so the next `sbx` command finds it up. Sandboxes
+that were running come back stopped; `sbx start` resumes them from where they
+were. The agent runs only in your logged-in GUI session,
 where sbxd can use your keychain and resume saved VMs. To remove the `.pkg`:
 `sbx daemon uninstall`, then `sudo rm /usr/local/bin/sbx /usr/local/bin/sbxd /usr/local/bin/git-remote-sbx`,
 `sudo rm -r /usr/local/share/sbx` and `sudo pkgutil --forget io.shebash.sbx`.

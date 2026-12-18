@@ -75,14 +75,20 @@ async fn harness() -> Harness {
     harness_with(FakeDriver::new()).await
 }
 
-async fn harness_with(driver: FakeDriver) -> Harness {
-    let home = tempfile::tempdir().unwrap();
-    let paths = sbxd::paths::Paths::new(home.path().join("h"), Some(home.path().join("guest")));
+/// A daemon home in `dir`, with stand-in guest assets.
+fn paths_in(dir: &std::path::Path) -> sbxd::paths::Paths {
+    let paths = sbxd::paths::Paths::new(dir.join("h"), Some(dir.join("guest")));
     paths.ensure().unwrap();
     std::fs::create_dir_all(&paths.guest).unwrap();
     for asset in [paths.kernel(), paths.builder_disk(), paths.guest_init()] {
         std::fs::write(asset, b"asset").unwrap();
     }
+    paths
+}
+
+async fn harness_with(driver: FakeDriver) -> Harness {
+    let home = tempfile::tempdir().unwrap();
+    let paths = paths_in(home.path());
 
     let driver = Arc::new(driver);
     let daemon = Arc::new(daemon_with(&paths, driver.clone()));
@@ -2211,6 +2217,31 @@ async fn stop_saves_the_vm_and_start_resumes_it_once() {
     c.stop(stop(&s.id, true)).await.unwrap();
     assert!(!state.exists());
     h.shutdown().await;
+}
+
+/// `sbx daemon install` returns only once sbxd answers: the socket is bound
+/// before the daemon serves, and a client must wait through that gap.
+#[tokio::test]
+async fn wait_ready_waits_for_a_daemon_that_binds_before_it_serves() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = paths_in(home.path());
+    let daemon = Arc::new(daemon(&paths));
+    let listener = sbxd::bind_socket(&paths.socket).await.unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        // As sbxd does while it registers its sandboxes.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        sbxd::serve(daemon, listener, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    let info = sbx::launchd::wait_ready(&paths.socket, std::time::Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert!(!info.version.is_empty());
+    let _ = tx.send(());
+    server.await.unwrap().unwrap();
 }
 
 /// Waits until sbxd reports `monitor` for a running sandbox.
