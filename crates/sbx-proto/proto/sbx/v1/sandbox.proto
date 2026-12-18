@@ -27,6 +27,13 @@ service Sandboxes {
   // answers in time. Sandboxes that are stopped, or whose guest is too old
   // to report them, are left out.
   rpc Stats(SandboxStatsRequest) returns (SandboxStatsResponse);
+  // What programs ran in sandboxes (the command monitor): the most recent
+  // first held in memory, oldest first, then live ones with `follow`.
+  rpc Activity(SandboxActivityRequest) returns (stream ProcessEvent);
+  // Rebuild a stopped sandbox's root disk from the image it was made from,
+  // with the current guest init. Its state disk (/root, /home,
+  // /var/lib/docker), settings, ports, policy and secrets are kept.
+  rpc Upgrade(UpgradeRequest) returns (Sandbox);
 }
 
 service System {
@@ -68,6 +75,24 @@ message Sandbox {
   string image = 14;
   // The egress policy it uses now; empty when there is none.
   string policy = 15;
+  // The command monitor: "on" while it records this sandbox, "unsupported"
+  // when its guest predates it (`sbx upgrade`), "unavailable" when the guest
+  // has it but its kernel refused it, empty when not running or not yet
+  // connected.
+  string monitor = 16;
+}
+
+message SandboxActivityRequest {
+  // Sandbox id or name; empty for every sandbox.
+  string sandbox = 1;
+  // How many of the most recent events to send first; 0 for all held.
+  uint32 limit = 2;
+  // Keep the stream open and send events as they happen.
+  bool follow = 3;
+}
+
+message UpgradeRequest {
+  string sandbox = 1;
 }
 
 // A host TCP port forwarded to a port in the sandbox.

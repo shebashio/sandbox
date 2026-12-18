@@ -32,6 +32,7 @@ sbx inspect myproject-base                    # how it was made, what can change
 sbx exec myproject-base -- uname -a
 sbx exec -u root myproject-base -- id
 sbx shell myproject-base
+sbx activity myproject-base -f                # every program it runs, live
 sbx stop myproject-base                       # saves the VM; sbx start resumes it
 sbx rm myproject-base                         # deletes its disks; --force if running
 # extra workspaces: PATH[:TARGET][:ro]
@@ -54,6 +55,7 @@ Each section says whether it can change:
 | Ports | published ports and their state | yes: `sbx port` |
 | Network | the policy it uses (built-in or custom, and what a custom one was copied from), that policy's rule count, this sandbox's own rules | yes: `sbx policy use NAME --sandbox NAME`, and `sbx policy allow\|deny --sandbox` for its own rules |
 | Secrets | services stored for it or for all sandboxes; a global one it overrides is marked | yes: `sbx secret` |
+| Monitor | whether the [command monitor](#command-monitor) records what it runs | yes: `sbx upgrade` for a sandbox whose guest predates it |
 
 Secret values are never shown. `--json` prints the same as JSON.
 
@@ -63,12 +65,16 @@ Secret values are never shown. `--json` prints the same as JSON.
 It works like k9s. A banner at the top shows how many sandboxes run, their CPU
 and memory, the default policy and how many custom ones there are, and the
 version (it gives its room to the lists
-on a terminal under 26 rows). Below it, `tab` moves between four tabs, and
+on a terminal under 26 rows). Below it, `tab` moves between five tabs, and
 each tab starts as a list:
 
 - **Sandboxes**: name, state, agent, vCPUs, CPU and memory now, published
   ports, workspace and age.
 - **Network**: the network log as it happens.
+- **Activity**: every program the sandboxes ran, the latest first, from the
+  [command monitor](#command-monitor): time, sandbox, session, user, exit,
+  how long it took and the command line. `enter` opens one: its full argv,
+  working directory, executable, pids and how it ended.
 - **Policy**: the [egress policies](#egress-policy): the built-ins, then
   yours, with what each was copied from, its rule count, the sandboxes that
   use it and which is the default (`*`). `enter` lists a policy's rules (id,
@@ -85,24 +91,28 @@ what is open. `/` filters the list: rows narrow as you type
 (any field, any case), `enter` keeps the filter and `esc` clears it. Each tab
 keeps its own filter, and keys only ever act on a row the filter shows.
 
-| Key | Sandboxes | Network | Policy | Secrets |
-|---|---|---|---|---|
-| `↑↓` / `jk`, `home` / `end` | select a sandbox | select a connection | select a policy, or a rule | select a secret |
-| `enter` | open its details | open the connection | open the policy's rules, then a rule | open the secret |
-| `esc` | back to the list, then clear the filter | same | same, then back to the policies | same |
-| `/` | filter | filter | filter | filter |
-| `a` | attach to its agent (starts it if needed) | allow that host (see below) | in a custom policy: allow hosts you type | |
-| `b` | | block that host (see below) | in a custom policy: block hosts you type | |
-| `x` | open a shell (starts it if needed) | | | |
-| `s` | start or stop it | | | |
-| `c` | create a sandbox (agent, workspace, name, policy, clone), then attach | | | |
-| `n` | | | new policy, a copy of the selected one | store a secret |
-| `d` | | | make the selected policy the default, after a yes | |
-| `e` | | | | replace its value |
-| `r` | remove it, after a yes (stops it first) | | delete the policy, or remove the rule, after a yes | remove it, after a yes |
-| `tab` | next tab | next tab | next tab | next tab |
-| `?` | every key | every key | every key | every key |
-| `q`, `ctrl-c` | quit after a yes; sandboxes keep running | | | |
+| Key | Sandboxes | Network | Activity | Policy | Secrets |
+|---|---|---|---|---|---|
+| `↑↓` / `jk`, `home` / `end` | select a sandbox | select a connection | select a program | select a policy, or a rule | select a secret |
+| `enter` | open its details | open the connection | open the program | open the policy's rules, then a rule | open the secret |
+| `esc` | back to the list, then clear the filter | same | same | same, then back to the policies | same |
+| `/` | filter | filter | filter | filter | filter |
+| `a` | attach to its agent (starts it if needed) | allow that host (see below) | | in a custom policy: allow hosts you type | |
+| `b` | | block that host (see below) | | in a custom policy: block hosts you type | |
+| `x` | open a shell (starts it if needed) | | | | |
+| `s` | start or stop it | | | | |
+| `c` | create a sandbox (agent, workspace, name, policy, clone), then attach | | | | |
+| `n` | | | | new policy, a copy of the selected one | store a secret |
+| `d` | | | | make the selected policy the default, after a yes | |
+| `e` | | | | | replace its value |
+| `r` | remove it, after a yes (stops it first) | | | delete the policy, or remove the rule, after a yes | remove it, after a yes |
+| `tab` | next tab | next tab | next tab | next tab | next tab |
+| `?` | every key | every key | every key | every key | every key |
+| `q`, `ctrl-c` | quit after a yes; sandboxes keep running | | | | |
+
+On the Activity tab, `/` matches the sandbox, session, user, command and
+working directory, and also `running` or `failed`, so `/failed` lists only
+what exited non-zero or was killed. The tab holds the last 2000 programs.
 
 On the Policy tab, `n` asks for a name (lowercase letters, digits and dashes)
 and, with ←→, the policy to copy; it starts at the one selected. In a custom
@@ -136,7 +146,8 @@ placeholder the sandbox already has.
 `sbx inspect` shows, plus its CPU and memory right now. Each section says
 whether it is fixed at creation or changeable, and where to change it. There,
 `a`, `x`, `s` and `r` act on that sandbox as on the list, ↑↓ selects a
-published port, `p` publishes a new one (`8080:3000`, or `3000` to let the OS
+published port, `A` lists what it ran (the Activity tab, filtered to it),
+`p` publishes a new one (`8080:3000`, or `3000` to let the OS
 pick the host port) and `u` unpublishes the selected one after a yes. `P`
 picks another egress policy for it; after a yes, its new connections follow
 that policy at once (open ones are not re-checked). Every
@@ -493,10 +504,83 @@ The CA's key is `$SBX_HOME/sandboxes/<id>/ca.key` (0600) and never leaves the
 host. Not covered yet: responses that echo the real value back, and HTTP/2 to intercepted hosts (ALPN offers
 HTTP/1.1 only, which every listed API accepts).
 
+## Command monitor
+
+Every program started inside a sandbox is recorded: what ran, from where, by
+whom and how it ended. That covers the agent and every tool it calls, `sbx
+exec` and `sbx shell`, and Docker containers too, down to a one-millisecond
+`true`.
+
+```bash
+sbx activity myapp-claude            # the last 200 programs
+sbx activity myapp-claude -f         # and follow
+sbx activity --failed                # every sandbox: only what failed
+sbx activity myapp-claude --session agent --json -n 1000
+```
+
+```text
+TIME       SANDBOX       SESSION    USER   EXIT  TOOK  COMMAND
+14:02:11Z  myapp-claude  agent:412  agent  0     0.3s  git status --short
+14:02:12Z  myapp-claude  agent:412  agent  1     2.1s  npm test
+14:02:20Z  myapp-claude  exec:907   root   -     -     sh -c 'tail -f /var/log/app.log'
+```
+
+The **session** says what started it: `agent` is the agent and everything it
+runs, `exec` an `sbx exec`, `shell` an `sbx shell`, each with the pid of the
+program that began it. `system` is everything else in the guest, such as
+`dockerd` and the programs in your containers. **USER** is `agent` for the
+agent's own user, `root`, or a uid. An exit of `-` means still running; a
+program killed by a signal shows the signal (`SIGKILL`).
+
+`--json` prints one object per program with every field: the full argv, the
+working directory, the executable, pid and parent pid. `-f` prints each
+program as it starts, then again when it ends.
+
+**How it works.** The guest's init (PID 1) asks the Linux kernel's audit
+subsystem for every `execve`, so the arguments are captured by the kernel at
+the moment of the exec, not read back later. It then locks the audit
+configuration until the next boot: root inside the sandbox (the agent has
+`sudo`) can neither remove the rule nor switch auditing off. Fork and exit
+events from the kernel give each program its session and its exit status.
+
+**Secrets stay in the guest.** Environment variables are never recorded.
+Before an argument leaves the guest, the values of options and `key=value`
+pairs named like a password, token, secret or API key are replaced with
+`[redacted]`, and so are `Bearer` credentials and values in known token
+formats (`sk-…`, `ghp_…`, `github_pat_…`, `glpat-…`, `xox?-…`, `AKIA…`). Very
+long command lines are cut at 4 KiB, with a count of what was cut.
+
+**Where it goes.** sbxd keeps the last 4096 programs across sandboxes in
+memory, for `sbx activity` and the dashboard, and writes each start and end
+to the [audit log](#audit-log) as `guest.exec` and `guest.exit`, so the trail
+is hash-chained and goes out over OpenTelemetry with the rest. If programs
+start faster than they can be read, the guest says how many were lost
+(`guest.activity_lost`, shown as a row of its own): nothing is dropped
+silently.
+
+**Sandboxes made before the monitor** have an older guest on their root disk.
+`sbx inspect` says so in its Monitor row (`off: its guest predates the
+monitor`). Upgrade them:
+
+```bash
+sbx stop myapp-claude
+sbx upgrade myapp-claude
+sbx start myapp-claude
+```
+
+`sbx upgrade` rebuilds the sandbox's root disk from the same template image
+(the same digest) with the current guest, and keeps everything else: the
+state disk (`/root`, `/home` and `/var/lib/docker`), the workspace, ports,
+policy and secrets. Changes made outside the state disk, such as packages
+installed into `/usr`, are lost, and the next start is a fresh boot rather
+than a resume. It refuses a running sandbox.
+
 ## Audit log
 
 sbxd appends every security-relevant event to `$SBX_HOME/audit/audit.jsonl`:
-sandbox lifecycle and `exec` (program, user), secret and policy changes,
+sandbox lifecycle and `exec` (program, user), every program a sandbox ran
+(`guest.exec`, `guest.exit`, from the [command monitor](#command-monitor)),
+`sbx upgrade`, secret and policy changes,
 template verification, published ports, and every connection, lookup and
 credential injection the gateway allowed or refused. Each line carries the
 SHA-256 of the line before it, so editing, removing or reordering lines is
