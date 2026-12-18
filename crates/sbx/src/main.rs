@@ -126,6 +126,13 @@ enum Cmd {
         session: SessionArgs,
         sandbox: String,
     },
+    /// What programs ran in sandboxes: every program each one started, who
+    /// started it, and how it ended (the command monitor).
+    Activity(sbx::activity::ActivityArgs),
+    /// Rebuild a stopped sandbox's root disk with the current guest (for
+    /// example, to get the command monitor). /root, /home and
+    /// /var/lib/docker, settings, ports, policy and secrets are kept.
+    Upgrade { sandbox: String },
     /// Host ports published into a sandbox.
     Port {
         #[command(subcommand)]
@@ -380,6 +387,21 @@ async fn run(cli: Cli) -> Result<i32> {
                 .into_inner();
             let s = ensure_running(&mut c, s).await?;
             println!("{} running", s.name);
+            Ok(0)
+        }
+        Cmd::Activity(args) => sbx::activity::run(&mut c, args).await,
+        Cmd::Upgrade { sandbox } => {
+            eprintln!("Upgrading {sandbox}… (a template disk may be built first)");
+            let s = c
+                .sandboxes
+                .upgrade(sbx_proto::v1::UpgradeRequest { sandbox })
+                .await
+                .map_err(status_error)?
+                .into_inner();
+            println!(
+                "{} upgraded; its next start boots the current guest (`sbx start {}`)",
+                s.name, s.name
+            );
             Ok(0)
         }
         Cmd::Stop { sandbox, force } => {

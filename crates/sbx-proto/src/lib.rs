@@ -174,3 +174,42 @@ pub mod local {
         home.join("sbxd.sock")
     }
 }
+
+/// Writing a command line the way a shell would read it back.
+pub mod shell {
+    use std::borrow::Cow;
+
+    /// `arg`, quoted for a POSIX shell when it needs to be.
+    pub fn quote(arg: &str) -> Cow<'_, str> {
+        let plain = !arg.is_empty()
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@%+,".contains(&b));
+        if plain {
+            Cow::Borrowed(arg)
+        } else {
+            Cow::Owned(format!("'{}'", arg.replace('\'', r"'\''")))
+        }
+    }
+
+    /// `argv` as one shell command line.
+    pub fn join(argv: &[String]) -> String {
+        argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn quotes_only_what_a_shell_would_split_or_expand() {
+            let argv: Vec<String> = ["git", "commit", "-m", "it's done", "", "a=b", "$HOME"]
+                .map(String::from)
+                .into();
+            assert_eq!(
+                join(&argv),
+                r#"git commit -m 'it'\''s done' '' a=b '$HOME'"#
+            );
+        }
+    }
+}

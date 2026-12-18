@@ -24,6 +24,10 @@ message ExecStart {
   // (claude, codex, gemini), start that agent, installing it first if
   // needed, with argv as its arguments. No effect on other templates.
   bool agent = 8;
+  // Guest channel only, set by sbxd: what the command monitor calls the
+  // session this starts ("agent", "exec" or "shell"). sbxd overwrites
+  // whatever a client sends.
+  string session = 9;
 }
 
 message WindowSize {
