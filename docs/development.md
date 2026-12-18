@@ -54,7 +54,23 @@ make guest-install  # copy them into ~/Library/Application Support/sbx/guest
 make build          # build sbx and sbxd; sign sbxd with the virtualization entitlement
 ```
 
-Run the daemon in one terminal:
+To use your build day to day, install it at a stable path and run sbxd from
+there under launchd:
+
+```bash
+make install-daemon   # make install, then `sbx daemon install` from ~/.local/bin
+make install          # only copy sbx, sbxd and git-remote-sbx into ~/.local/bin
+make install PREFIX=/opt/sbx PROFILE=release
+```
+
+The LaunchAgent then runs `~/.local/bin/sbxd`, a copy, so building or
+switching branches in a checkout no longer changes the daemon you use; run
+`make install-daemon` again to update it. Each binary is copied to a new name
+and renamed into place, so a running sbxd is never overwritten, and a
+symlink from an older setup is replaced rather than followed. Restarting sbxd
+saves running sandboxes; the next start resumes them.
+
+Or run the daemon in one terminal:
 
 ```bash
 target/debug/sbxd --log-pretty
