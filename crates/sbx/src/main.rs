@@ -106,6 +106,11 @@ enum Cmd {
         #[arg(long, short)]
         force: bool,
     },
+    /// Snapshot a stopped sandbox's disks (and saved VM): `sbx checkpoint
+    /// NAME [LABEL]`; `ls` and `rm` manage them.
+    Checkpoint(sbx::checkpoint::CheckpointArgs),
+    /// Roll a stopped sandbox back to a checkpoint.
+    Restore(sbx::checkpoint::RestoreArgs),
     /// Run a command in a running sandbox.
     Exec {
         /// Allocate a terminal (default: when stdin and stdout are terminals).
@@ -435,6 +440,8 @@ async fn run(cli: Cli) -> Result<i32> {
             let session = session.session(Vec::new(), auto_tty());
             Ok(exec::run(&mut c.sandboxes, &sandbox, session).await?.code)
         }
+        Cmd::Checkpoint(args) => sbx::checkpoint::run(&mut c, args).await,
+        Cmd::Restore(args) => sbx::checkpoint::restore(&mut c, args).await,
         Cmd::Port { cmd } => sbx::ports::run(&mut c, cmd).await,
         Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
         Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
