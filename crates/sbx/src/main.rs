@@ -263,7 +263,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Audit { cmd } => {
             return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
         }
-        Cmd::Daemon { cmd } => return sbx::launchd::run(cli.home.as_deref(), cmd),
+        Cmd::Daemon { cmd } => return sbx::launchd::run(cli.home.as_deref(), cmd).await,
         _ => {}
     }
     let socket = socket_for(cli.home.as_deref())?;
