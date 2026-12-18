@@ -709,8 +709,8 @@ SC-7, SC-13, SC-39, SI-7, CM-7.
 | `security-framework` | macOS Keychain | MIT / Apache-2.0 |
 | `clap`, `serde`, `tracing`, `opentelemetry` | CLI, config, logs | MIT / Apache-2.0 |
 | Moby (dockerd) | private engine in guest | Apache-2.0 |
-| Cloud Hypervisor | Linux VMM, a separate process | Apache-2.0 / BSD-3-Clause |
-| virtiofsd | Linux workspace sharing, a separate process | Apache-2.0 / BSD-3-Clause |
+| Cloud Hypervisor (static release binary) | Linux VMM, a separate process per sandbox; bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
+| virtiofsd (built from source) | Linux workspace sharing, a separate process per share; bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
 | `vhost`, `vhost-user-backend`, `virtio-queue`, `vm-memory`, `vmm-sys-util` | vhost-user-net backend in sbxd | Apache-2.0 / BSD-3-Clause |
 | `virtio-bindings` | virtio constants for it | Apache-2.0 / BSD-3-Clause (generated from Linux UAPI headers, which carry the syscall-note exception; Sonatype labels it BSD-3-Clause-GPL-2.0) |
 | `landlock` | confining virtiofsd | MIT / Apache-2.0 |
@@ -720,6 +720,11 @@ SC-7, SC-13, SC-39, SI-7, CM-7.
 
 Every crate is checked with Sonatype before it is added; `cargo-deny` enforces
 the licence allowlist (no GPL/AGPL/SSPL in host binaries).
+
+The bundled Linux helpers are pinned with their sha256s (and virtiofsd's tag
+commit) in `packaging/linux/versions.env`; `scripts/fetch-vmm.sh` fails
+closed on any mismatch. Their licence texts ship in
+`share/doc/sbx/third-party/`. See [linux.md](linux.md).
 
 ## 14. Packaging and release (macOS v1)
 
