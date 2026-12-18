@@ -148,7 +148,7 @@ jobs:
   # pinned cloud-hypervisor and virtiofsd (scripts/fetch-vmm.sh). Built
   # natively on Ubuntu 22.04 so the binaries need glibc 2.34 at most (the
   # script checks). Takes the guest for its arch from the guest job's
-  # `guest-<x86_64|aarch64>` artifact: kernel (vmlinux or Image),
+  # `guest-x86_64` / `guest-arm64` artifact: kernel (vmlinux or Image),
   # kernel.config, builder.img and sbx-init.
   linux-package:
     needs: guest
@@ -157,8 +157,10 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-22.04
+            guest: guest-x86_64
           - arch: aarch64
             runner: ubuntu-22.04-arm
+            guest: guest-arm64
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -183,7 +185,7 @@ jobs:
           cargo install --locked cargo-generate-rpm --version "${CARGO_GENERATE_RPM_VERSION}"
       - uses: actions/download-artifact@v8
         with:
-          name: guest-${{ matrix.arch }}
+          name: ${{ matrix.guest }}
           path: target/guest
       - name: Tag matches the workspace version
         if: github.ref_type == 'tag'
