@@ -55,15 +55,20 @@ RUN ${KMAKE} -j"$(nproc)" "${KTARGET}" \
 # The builder VM: formats template disks (e2fsprogs) and extracts the
 # flattened image onto them (busybox tar). It boots with its root read-only.
 # Its root is the guest platform's wolfi-base plus e2fsprogs, which apk
-# installs into it from a container on the build host (--root, --arch):
-# nothing executes inside the guest-arch tree, so no emulation.
+# installs into it from a container on the build host (--root, --arch), so
+# a build host of the other architecture needs no emulation. apk then runs
+# the package hooks in the tree (`busybox --install -s`, `ldconfig`), which
+# it can only do natively. Cross, they are skipped: e2fsprogs adds no
+# busybox applet, and the dynamic loader finds its libraries in /usr/lib,
+# its default directory, without an ld.so.cache entry.
 FROM ${WOLFI} AS builder-base
 
 FROM --platform=$BUILDPLATFORM ${WOLFI} AS disk
-ARG APK_ARCH
+ARG APK_ARCH BUILDARCH TARGETARCH
 RUN apk add --no-cache e2fsprogs
 COPY --from=builder-base / /rootfs
-RUN apk add --no-cache --root /rootfs --arch "${APK_ARCH}" e2fsprogs
+RUN if [ "${BUILDARCH}" = "${TARGETARCH}" ]; then hooks=""; else hooks="--no-scripts --no-commit-hooks"; fi \
+ && apk add --no-cache --root /rootfs --arch "${APK_ARCH}" ${hooks} e2fsprogs
 COPY --chmod=0755 sbx-init /rootfs/.sbx/sbx-init
 ARG BUILDER_DISK_SIZE=512M
 RUN mkfs.ext4 -q -L sbx-builder -d /rootfs /builder.img "${BUILDER_DISK_SIZE}" \
