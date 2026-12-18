@@ -64,6 +64,23 @@ struct Args {
     /// unless a sandbox has its own setting (`sbx idle`). Default: off.
     #[arg(long, env = "SBX_IDLE_STOP", value_name = "PERIOD", value_parser = sbxd::idle::parse_period)]
     idle_stop: Option<std::time::Duration>,
+    /// The API socket (default: `sbxd.sock` in the state directory).
+    #[arg(long, env = "SBX_SOCKET", value_name = "PATH")]
+    socket: Option<PathBuf>,
+    /// Hosted: also serve this uid, the control plane (sbx-api) that serves
+    /// this user through the browser. The socket is then made reachable by
+    /// it; its directory must not be reachable by other users. Off by default.
+    #[arg(
+        long,
+        env = "SBX_CONTROL_UID",
+        value_name = "UID",
+        requires = "workspace_root"
+    )]
+    control_uid: Option<u32>,
+    /// Hosted: make every workspace in this directory, and refuse host
+    /// paths, extra workspaces, host-repository clones and published ports.
+    #[arg(long, env = "SBX_WORKSPACE_ROOT", value_name = "DIR")]
+    workspace_root: Option<PathBuf>,
 }
 
 /// Opens the audit log, with an OTLP exporter when one is configured.
@@ -137,10 +154,21 @@ async fn run() -> Result<()> {
         Some(h) => h,
         None => paths::default_home()?,
     };
-    let paths = paths::Paths::new(home, args.guest_dir);
+    let mut paths = paths::Paths::new(home, args.guest_dir);
+    if let Some(socket) = args.socket {
+        paths.socket = socket;
+    }
     paths.ensure()?;
     // One sbxd per home: claim the socket before writing to the audit log.
-    let listener = sbxd::bind_socket(&paths.socket).await?;
+    let access = sbxd::api::Access {
+        control: args.control_uid,
+        ..sbxd::api::Access::owner_only()
+    };
+    let listener = if access.control.is_some() {
+        sbxd::bind_shared_socket(&paths.socket).await?
+    } else {
+        sbxd::bind_socket(&paths.socket).await?
+    };
     let audit = open_audit(&paths, args.otlp_endpoint).await?;
 
     let console = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
@@ -176,7 +204,11 @@ async fn run() -> Result<()> {
         .with_insecure_registries(args.insecure_registries),
     );
     let daemon = Arc::new(
-        Daemon::new(paths.clone(), driver, templates)?.with_idle_stop_default(args.idle_stop),
+        match args.workspace_root.clone() {
+            Some(root) => Daemon::new(paths.clone(), driver, templates)?.with_workspace_root(root),
+            None => Daemon::new(paths.clone(), driver, templates)?,
+        }
+        .with_idle_stop_default(args.idle_stop),
     );
     daemon.restore().await?;
     let idle = sbxd::idle::spawn(daemon.clone());
@@ -186,7 +218,10 @@ async fn run() -> Result<()> {
 
     info!(event = "daemon.start", socket = %paths.socket.display(), driver = %args.driver, version = env!("CARGO_PKG_VERSION"));
 
-    let result = sbxd::serve(daemon.clone(), listener, shutdown_signal()).await;
+    if let Some(uid) = access.control {
+        info!(event = "daemon.control_uid", uid, workspace_root = ?args.workspace_root, "also serving the control plane's uid");
+    }
+    let result = sbxd::serve_with(daemon.clone(), listener, access, shutdown_signal()).await;
     info!(event = "daemon.stopping");
     idle.shutdown().await;
     daemon.stop_all().await;

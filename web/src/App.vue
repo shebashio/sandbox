@@ -4,12 +4,14 @@ import { RouterView, useRoute } from 'vue-router'
 import { sessionEnded } from './api/session'
 import AppSidebar from './components/AppSidebar.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import NoTenant from './components/NoTenant.vue'
 import SessionEnded from './components/SessionEnded.vue'
+import SuspendedBanner from './components/SuspendedBanner.vue'
 import Toasts from './components/Toasts.vue'
 import TopBar from './components/TopBar.vue'
 import { useMe } from './composables/useMe'
 
-useMe()
+const { noTenant } = useMe()
 const menuOpen = ref(false)
 const route = useRoute()
 watch(
@@ -26,9 +28,12 @@ watch(
     <div v-if="menuOpen" class="scrim" aria-hidden="true" @click="menuOpen = false" />
     <div class="frame">
       <TopBar :menu-open="menuOpen" @toggle-menu="menuOpen = !menuOpen" />
+      <SuspendedBanner />
       <main id="main" class="main" tabindex="-1">
-        <RouterView v-slot="{ Component }">
-          <component :is="Component" />
+        <RouterView v-slot="{ Component, route: current }">
+          <!-- An admin without a tenant: tenant pages would only answer 403. -->
+          <NoTenant v-if="noTenant && current.meta.tenant" />
+          <component :is="Component" v-else />
         </RouterView>
       </main>
     </div>

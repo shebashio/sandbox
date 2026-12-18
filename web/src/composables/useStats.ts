@@ -2,6 +2,7 @@ import { computed, ref, shallowRef } from 'vue'
 import { EventStream } from '../api/sse'
 import type { GuestStats, Sandbox, StatsSnapshot } from '../api/types'
 import { computeUsage, type Usage } from '../lib/cpu'
+import { whenTenantReady } from './useMe'
 
 /** CPU samples kept per sandbox for sparklines (one a second). */
 export const HISTORY = 60
@@ -44,8 +45,9 @@ export function resetStats(): void {
  */
 export function useStats() {
   if (!stream) {
-    stream = new EventStream({ snapshot: (d) => applySnapshot(d as StatsSnapshot) })
-    stream.open('/api/v1/stream/stats')
+    const created = new EventStream({ snapshot: (d) => applySnapshot(d as StatsSnapshot) })
+    stream = created
+    whenTenantReady(() => created.open('/api/v1/stream/stats'))
   }
   const s = stream
   const running = computed(() => sandboxes.value.filter((x) => x.state === 'STATE_RUNNING'))

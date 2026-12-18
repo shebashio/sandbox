@@ -12,7 +12,7 @@ const emit = defineEmits<{ toggleMenu: [] }>()
 
 const { summary, status, loaded } = useStats()
 const { policies, defaultPolicy, loaded: policiesLoaded } = usePolicies()
-const { me } = useMe()
+const { me, noTenant } = useMe()
 
 const policyText = computed(() => {
   if (!policiesLoaded.value) return '—'
@@ -53,7 +53,8 @@ const facts = computed(() => [
         <dd class="num">{{ f.v }}</dd>
       </div>
     </dl>
-    <LiveDot :status="status" class="live" />
+    <!-- No tenant (hosted admin): there is no stream to be live. -->
+    <LiveDot v-if="!noTenant" :status="status" class="live" />
   </header>
 </template>
 

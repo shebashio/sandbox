@@ -400,6 +400,8 @@ export interface Me {
   email?: string
   tenant?: string
   admin?: boolean
+  /** Hosted: the tenant is suspended, and every call but this one is refused. */
+  suspended?: boolean
   version?: string
 }
 
@@ -414,6 +416,70 @@ export type TerminalServerMessage =
   | { type: 'started'; pid?: number }
   | { type: 'exit'; code?: number; signal?: number }
   | { type: 'error'; message?: string }
+
+// ---- admin API (hosted) ----------------------------------------------------
+
+export type TenantState = 'active' | 'suspended'
+
+/** A tenant's limits; 0 (or absent) means none. */
+export interface Quota {
+  maxSandboxes?: number
+  maxRunning?: number
+  maxCpus?: number
+  maxMemoryMib?: Int64
+}
+
+/** The body of `PUT /api/v1/admin/tenants/{id}/quota`: the whole quota, every field set. */
+export interface QuotaRequest {
+  maxSandboxes: number
+  maxRunning: number
+  maxCpus: number
+  maxMemoryMib: Int64
+}
+
+/** What the meter saw last (every 15 s). */
+export interface TenantNow {
+  sandboxes?: number
+  running?: number
+  cpus?: number
+  memoryMib?: Int64
+  seenUnix?: Int64
+}
+
+/** Metered use, summed over a tenant's sandboxes. */
+export interface TenantUsage {
+  runningSeconds?: Int64
+  cpuSeconds?: Int64
+  mibSeconds?: Int64
+}
+
+export interface Tenant {
+  id?: string
+  email?: string
+  state?: TenantState
+  createdUnix?: Int64
+  quota?: Quota
+  /** Absent until the meter has run. */
+  now?: TenantNow
+  usage30d?: TenantUsage
+}
+
+/** GET /api/v1/admin/tenants */
+export interface ListTenantsResponse {
+  tenants?: Tenant[]
+}
+
+export interface TenantUsageRow extends TenantUsage {
+  tenant?: string
+  email?: string
+}
+
+/** GET /api/v1/admin/usage?days=N */
+export interface UsageResponse {
+  from?: Int64
+  to?: Int64
+  usage?: TenantUsageRow[]
+}
 
 // Empty replies.
 export type RemoveResponse = Record<string, never>

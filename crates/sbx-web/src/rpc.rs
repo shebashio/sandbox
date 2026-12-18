@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::Extension;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -17,7 +17,7 @@ use tracing::info;
 
 use crate::AppState;
 use crate::auth::Principal;
-use crate::backend::Call;
+use crate::backend::{Call, Mode, Params};
 use crate::error::ApiError;
 
 /// Decodes a request body: empty means the message's defaults.
@@ -56,13 +56,16 @@ macro_rules! table {
             p: &Principal,
             mut c: Client,
             call: Call,
+            params: &Params,
             body: &[u8],
         ) -> Result<Vec<u8>, ApiError> {
             match (call.service, call.method) {
                 $(($svc, $m) => {
                     let mut req: $req = decode(body)?;
-                    backend.prepare(p, call, &mut req).await?;
+                    let hold = backend.prepare(p, call, params, &mut req).await?;
                     let resp = c.$client.$call(req).await?.into_inner();
+                    drop(hold);
+                    backend.complete(p, call, params, &resp).await;
                     encode(&resp)
                 })*
                 _ => Err(ApiError::not_found(format!("no method {call}"))),
@@ -111,21 +114,34 @@ fn lookup(service: &str, method: &str) -> Option<(Call, bool)> {
     METHODS
         .iter()
         .find(|(s, m, _)| *s == service && *m == method)
-        .map(|&(service, method, mutates)| (Call { service, method }, mutates))
+        .map(|&(service, method, mutates)| {
+            (
+                Call {
+                    service,
+                    method,
+                    mutates,
+                },
+                mutates,
+            )
+        })
 }
 
 pub(crate) async fn handle(
     State(app): State<Arc<AppState>>,
     Extension(p): Extension<Principal>,
     Path((service, method)): Path<(String, String)>,
+    Query(params): Query<Params>,
     body: Bytes,
 ) -> Response {
     let Some((call, mutates)) = lookup(&service, &method) else {
         return ApiError::not_found(format!("no method {service}.{method}")).into_response();
     };
+    if let Err(e) = check_params(app.backend.mode(), call, &params) {
+        return e.into_response();
+    }
     let result = async {
         let c = app.backend.client(&p).await?;
-        dispatch(app.backend.as_ref(), &p, c, call, &body).await
+        dispatch(app.backend.as_ref(), &p, c, call, &params, &body).await
     }
     .await;
     if mutates {
@@ -143,6 +159,23 @@ pub(crate) async fn handle(
     match result {
         Ok(json) => ([(CONTENT_TYPE, "application/json")], json).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+/// Query parameters are refused except `repository` on a hosted
+/// `Sandboxes.Create`; the backend checks its value.
+fn check_params(mode: Mode, call: Call, params: &Params) -> Result<(), ApiError> {
+    let allowed = |k: &str| {
+        mode == Mode::Hosted
+            && call.service == "Sandboxes"
+            && call.method == "Create"
+            && k == "repository"
+    };
+    match params.keys().find(|k| !allowed(k)) {
+        Some(k) => Err(ApiError::bad_request(format!(
+            "{call} takes no {k:?} parameter here"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -205,5 +238,18 @@ mod tests {
         let body = br#"{"service":"anthropic","value":"sk-ant-secret"}"#;
         assert_eq!(target(body), "anthropic");
         assert!(!target(br#"{"value":"sk-ant-secret"}"#).contains("sk-"));
+    }
+
+    #[test]
+    fn query_parameters_only_for_a_hosted_create() {
+        let (create, _) = lookup("Sandboxes", "Create").unwrap();
+        let (list, _) = lookup("Sandboxes", "List").unwrap();
+        let repo: Params = [("repository".to_owned(), "https://x/y.git".to_owned())].into();
+        let other: Params = [("debug".to_owned(), "1".to_owned())].into();
+        assert!(check_params(Mode::Hosted, create, &repo).is_ok());
+        assert!(check_params(Mode::Local, create, &repo).is_err());
+        assert!(check_params(Mode::Hosted, list, &repo).is_err());
+        assert!(check_params(Mode::Hosted, create, &other).is_err());
+        assert!(check_params(Mode::Local, list, &Params::new()).is_ok());
     }
 }

@@ -26,6 +26,8 @@ pub struct Principal {
     pub tenant: Option<String>,
     /// May use the admin pages (hosted only).
     pub admin: bool,
+    /// Its tenant is suspended: every call but `/me` is refused.
+    pub suspended: bool,
 }
 
 impl Principal {
@@ -36,6 +38,7 @@ impl Principal {
             email: None,
             tenant: None,
             admin: false,
+            suspended: false,
         }
     }
 }

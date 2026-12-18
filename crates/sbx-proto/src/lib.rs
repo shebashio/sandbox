@@ -177,7 +177,7 @@ pub mod local {
     }
 
     #[cfg(feature = "client")]
-    pub use client::{Client, ConnectError, connect};
+    pub use client::{Client, ConnectError, connect, connect_as};
 
     #[cfg(feature = "client")]
     mod client {
@@ -235,6 +235,17 @@ pub mod local {
 
         /// Connects to the daemon listening on `socket`.
         pub async fn connect(socket: &Path) -> Result<Client, ConnectError> {
+            connect_checked(socket, None).await
+        }
+
+        /// Connects to the daemon on `socket` only if it runs as `uid`,
+        /// checked on every connection (reconnects too): a hosted tenant's
+        /// requests reach that tenant's own sbxd or nothing.
+        pub async fn connect_as(socket: &Path, uid: u32) -> Result<Client, ConnectError> {
+            connect_checked(socket, Some(uid)).await
+        }
+
+        async fn connect_checked(socket: &Path, uid: Option<u32>) -> Result<Client, ConnectError> {
             if !socket.exists() {
                 return Err(ConnectError::NoSocket(socket.to_owned()));
             }
@@ -242,7 +253,19 @@ pub mod local {
             let channel = Endpoint::from_static("http://sbxd.local.invalid")
                 .connect_with_connector(tower::service_fn(move |_| {
                     let path = path.clone();
-                    async move { UnixStream::connect(path).await.map(TokioIo::new) }
+                    async move {
+                        let stream = UnixStream::connect(path).await?;
+                        if let Some(want) = uid {
+                            let got = stream.peer_cred()?.uid();
+                            if got != want {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    format!("the socket is served by uid {got}, not {want}"),
+                                ));
+                            }
+                        }
+                        Ok(TokioIo::new(stream))
+                    }
                 }))
                 .await
                 .map_err(|e| ConnectError::Transport(socket.to_owned(), e))?;

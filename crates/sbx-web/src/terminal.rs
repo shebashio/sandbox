@@ -23,7 +23,7 @@ use tracing::info;
 
 use crate::AppState;
 use crate::auth::Principal;
-use crate::backend::Call;
+use crate::backend::{self, Call};
 use crate::error::ApiError;
 
 /// Largest frame accepted from the browser (a big paste).
@@ -104,6 +104,7 @@ pub(crate) async fn open(
     let call = Call {
         service: "Sandboxes",
         method: "Exec",
+        mutates: true,
     };
     // Everything that can fail does so before the upgrade, as an HTTP error
     // the browser can show.
@@ -119,12 +120,22 @@ pub(crate) async fn open(
         let s = if s.state() == SbxState::Running {
             s
         } else {
-            c.sandboxes
-                .start(StartRequest {
-                    sandbox: s.id.clone(),
-                })
-                .await?
-                .into_inner()
+            // The same checks as a Start from the API (quotas, when hosted).
+            let start = Call {
+                service: "Sandboxes",
+                method: "Start",
+                mutates: true,
+            };
+            let mut req = StartRequest {
+                sandbox: s.id.clone(),
+            };
+            let hold = app
+                .backend
+                .prepare(&p, start, &backend::Params::new(), &mut req)
+                .await?;
+            let started = c.sandboxes.start(req).await?.into_inner();
+            drop(hold);
+            started
         };
         Ok::<_, ApiError>((c, s.id, (permit, global)))
     }

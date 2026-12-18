@@ -35,13 +35,24 @@ impl Mode {
 pub struct Call {
     pub service: &'static str,
     pub method: &'static str,
+    /// Whether it changes anything (and so is audited).
+    pub mutates: bool,
 }
+
+/// The query parameters a call may carry besides its body: only
+/// `repository` on a hosted `Sandboxes.Create` (docs/web-api.md).
+pub type Params = std::collections::BTreeMap<String, String>;
 
 impl std::fmt::Display for Call {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}", self.service, self.method)
     }
 }
+
+/// Something a backend hands out and the caller keeps for as long as it
+/// needs what it stands for: a terminal slot, a stream slot, or a lock held
+/// from a request's check until sbxd has answered it.
+pub type Hold = Box<dyn Send + Sync>;
 
 /// Resolves principals to daemons, and checks requests on the way.
 #[async_trait]
@@ -53,19 +64,39 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
 
     /// Checks, and may rewrite, a request before it is sent. `req` is the
     /// decoded request message (`CreateRequest` for `Sandboxes.Create`, and
-    /// so on). The default lets everything through unchanged.
+    /// so on). The caller keeps what it returns until sbxd has answered, so
+    /// that a check (a quota) still holds when the call is made. The
+    /// default lets everything through unchanged.
     async fn prepare(
         &self,
         _p: &Principal,
         _call: Call,
+        _params: &Params,
         _req: &mut (dyn Any + Send),
-    ) -> Result<(), ApiError> {
-        Ok(())
+    ) -> Result<Hold, ApiError> {
+        Ok(Box::new(()))
+    }
+
+    /// Runs after `call` succeeded, with its response message (`Sandbox`
+    /// for `Sandboxes.Create`, and so on). The default does nothing.
+    async fn complete(
+        &self,
+        _p: &Principal,
+        _call: Call,
+        _params: &Params,
+        _resp: &(dyn Any + Send + Sync),
+    ) {
     }
 
     /// Whether `p` may open one more terminal session; the guard it returns
     /// is held for the session's life.
-    fn terminal_permit(&self, _p: &Principal) -> Result<Box<dyn Send + Sync>, ApiError> {
+    fn terminal_permit(&self, _p: &Principal) -> Result<Hold, ApiError> {
+        Ok(Box::new(()))
+    }
+
+    /// Whether `p` may open one more live stream (stats, activity, network,
+    /// logs); the guard it returns is held for the stream's life.
+    fn stream_permit(&self, _p: &Principal) -> Result<Hold, ApiError> {
         Ok(Box::new(()))
     }
 

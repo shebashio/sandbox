@@ -74,6 +74,13 @@ export function absolute(when: Date | null): string {
   return when ? absFmt.format(when) : ''
 }
 
+const dayFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
+
+/** A calendar day, short: `Dec 18`. */
+export function day(when: Date | null): string {
+  return when ? dayFmt.format(when) : '—'
+}
+
 const clockFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 
 /** Local time of day, `14:03:22`. */

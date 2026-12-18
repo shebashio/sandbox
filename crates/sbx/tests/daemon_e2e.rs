@@ -2897,3 +2897,214 @@ async fn stopping_sbxd_ends_log_followers() {
         .expect("sbxd waited on a log follower");
     assert!(matches!(live.message().await, Ok(None) | Err(_)));
 }
+
+/// Hosted sbxd: it picks workspaces itself and refuses anything that names
+/// the host. A control-plane uid is admitted; any other uid is not.
+mod hosted {
+    use super::*;
+    use sbx_proto::v1::PortsRequest;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A hosted daemon on a shared socket, serving `access`.
+    async fn serve(
+        dir: &std::path::Path,
+        access: sbxd::api::Access,
+    ) -> (
+        sbxd::paths::Paths,
+        std::path::PathBuf,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let mut paths = paths_in(dir);
+        let run = dir.join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o750)).unwrap();
+        paths.socket = run.join("sbxd.sock");
+        let root = dir.join("workspaces");
+        let daemon = Arc::new(
+            daemon_with(&paths, Arc::new(FakeDriver::new())).with_workspace_root(root.clone()),
+        );
+        daemon.restore().await.unwrap();
+        let listener = sbxd::bind_shared_socket(&paths.socket).await.unwrap();
+        let (tx, rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(sbxd::serve_with(daemon, listener, access, async {
+            let _ = rx.await;
+        }));
+        (paths, root, tx, server)
+    }
+
+    /// The test's own uid, from a file it just made.
+    fn me() -> u32 {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        f.as_file().metadata().unwrap().uid()
+    }
+
+    #[tokio::test]
+    async fn workspaces_are_made_by_the_daemon_and_host_paths_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let access = sbxd::api::Access {
+            owner: me(),
+            control: None,
+        };
+        let (paths, root, stop, server) = serve(dir.path(), access).await;
+        let mut c = sbx::connect(&paths.socket).await.unwrap();
+        let mode = std::fs::metadata(&paths.socket)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o666);
+
+        let s = c
+            .sandboxes
+            .create(CreateRequest {
+                name: "demo".into(),
+                template: "base".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        // sbxd records the resolved path (/var is /private/var on macOS).
+        let ws = root.join("demo").canonicalize().unwrap();
+        assert_eq!(s.workspace, ws.to_string_lossy());
+        assert_eq!(
+            std::fs::metadata(&ws).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let host = tempfile::tempdir().unwrap();
+        for (why, req) in [
+            (
+                "host workspace",
+                CreateRequest {
+                    name: "a".into(),
+                    workspace: host.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "mounts",
+                CreateRequest {
+                    name: "b".into(),
+                    mounts: vec![Mount {
+                        host_path: host.path().to_string_lossy().into_owned(),
+                        target: String::new(),
+                        read_only: true,
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "git clone",
+                CreateRequest {
+                    name: "c".into(),
+                    git_clone: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "publish",
+                CreateRequest {
+                    name: "d".into(),
+                    publish: vec!["8080".into()],
+                    ..Default::default()
+                },
+            ),
+            ("no name", CreateRequest::default()),
+            (
+                "path in the name",
+                CreateRequest {
+                    name: "../escape".into(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let e = c.sandboxes.create(req).await.unwrap_err();
+            assert_eq!(e.code(), Code::InvalidArgument, "{why}: {e:?}");
+        }
+        assert!(!dir.path().join("escape").exists());
+
+        let e = c
+            .sandboxes
+            .publish_ports(PortsRequest {
+                sandbox: "demo".into(),
+                specs: vec!["8080".into()],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::InvalidArgument);
+
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_and_the_control_uid_are_served() {
+        // Another uid owns this daemon; the test is its control plane.
+        let dir = tempfile::tempdir().unwrap();
+        let other = me().wrapping_add(1);
+        let (paths, _, stop, server) = serve(
+            dir.path(),
+            sbxd::api::Access {
+                owner: other,
+                control: Some(me()),
+            },
+        )
+        .await;
+        let mut c = sbx::connect(&paths.socket).await.unwrap();
+        c.sandboxes.list(ListRequest {}).await.unwrap();
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+
+        // Neither its owner nor its control plane: refused.
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _, stop, server) = serve(
+            dir.path(),
+            sbxd::api::Access {
+                owner: other,
+                control: Some(other.wrapping_add(1)),
+            },
+        )
+        .await;
+        let mut c = sbx::connect(&paths.socket).await.unwrap();
+        let e = c.sandboxes.list(ListRequest {}).await.unwrap_err();
+        assert_eq!(e.code(), Code::PermissionDenied);
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shared_socket_needs_a_private_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = sbxd::bind_shared_socket(&open.join("sbxd.sock"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("reachable by other users"), "{e}");
+
+        // Group-writable: the control plane's group could swap the socket.
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let e = sbxd::bind_shared_socket(&open.join("sbxd.sock"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("reachable by other users"), "{e}");
+
+        // A link to a private directory is not the directory.
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        let e = sbxd::bind_shared_socket(&link.join("sbxd.sock"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("not a link"), "{e}");
+        assert!(
+            sbxd::bind_shared_socket(&private.join("sbxd.sock"))
+                .await
+                .is_ok()
+        );
+    }
+}

@@ -208,6 +208,9 @@ pub struct Daemon {
     upstream_tls: Arc<rustls::ClientConfig>,
     /// Serialises lifecycle operations per sandbox id.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Hosted: the directory this daemon makes every workspace in. When
+    /// set, callers name no host paths and publish no host ports.
+    workspace_root: Option<PathBuf>,
 }
 
 /// Stable sandbox id: the same workspace and template always map to the same
@@ -324,7 +327,61 @@ impl Daemon {
             custom_secrets,
             upstream_tls,
             locks: Mutex::new(HashMap::new()),
+            workspace_root: None,
         })
+    }
+
+    /// Hosted: makes every sandbox's workspace in `root` (as
+    /// `root/<name>`), and refuses host paths, extra workspaces, clones of a
+    /// host repository and published ports. The caller is one of several
+    /// tenants on a shared host, so none of those may name the host.
+    pub fn with_workspace_root(mut self, root: PathBuf) -> Self {
+        self.workspace_root = Some(root);
+        self
+    }
+
+    /// The hosted workspace root, if this daemon has one.
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+
+    /// Hosted: checks `req` names nothing on the host, and points its
+    /// workspace at `root/<name>`, made private (0700) if new.
+    fn hosted_spec(&self, mut req: CreateSpec) -> Result<CreateSpec> {
+        use std::os::unix::fs::DirBuilderExt;
+        let Some(root) = &self.workspace_root else {
+            return Ok(req);
+        };
+        let refuse = |what: &str| {
+            Err(Error::Invalid(format!(
+                "this daemon is hosted: {what} are not available"
+            )))
+        };
+        if !req.workspace.is_empty() {
+            return refuse("host workspaces (leave workspace empty)");
+        }
+        if !req.mounts.is_empty() {
+            return refuse("extra workspaces");
+        }
+        if req.git_clone {
+            return refuse("clones of a host repository");
+        }
+        if !req.publish.is_empty() {
+            return refuse("published ports");
+        }
+        if !valid_name(&req.name) {
+            return Err(Error::Invalid(format!(
+                "name {:?} must be 1-63 letters, digits or '-', not starting or ending with '-'",
+                req.name
+            )));
+        }
+        let dir = root.join(&req.name);
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(&dir)
+            .map_err(io_err(format!("making workspace {}", dir.display())))?;
+        req.workspace = dir.to_string_lossy().into_owned();
+        Ok(req)
     }
 
     /// Uses another secret store (tests).
@@ -527,6 +584,11 @@ impl Daemon {
     /// Publishes more ports. While the sandbox runs they are listened on at
     /// once, all or none; otherwise from its next start.
     pub async fn publish(&self, query: &str, specs: &[String]) -> Result<Vec<PortView>> {
+        if self.workspace_root.is_some() {
+            return Err(Error::Invalid(
+                "this daemon is hosted: published ports are not available".into(),
+            ));
+        }
         let new = parse_ports(specs)?;
         let mut rec = self.store.resolve(query)?;
         let lock = self.lock_for(&rec.id);
@@ -684,6 +746,7 @@ impl Daemon {
     /// Creates a sandbox, or returns the existing one for the same
     /// workspace and template.
     pub async fn create(&self, req: CreateSpec) -> Result<View> {
+        let req = self.hosted_spec(req)?;
         let template = if req.template.is_empty() {
             "base".to_owned()
         } else {

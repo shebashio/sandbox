@@ -100,7 +100,7 @@ flowchart TD
 | `sbx-policy` | lib | Policy file parse/merge/evaluate. No I/O, fuzzed. |
 | `sbx-audit` | lib | Event schema, hash chain, sinks (file, OTel). |
 | `sbx-web` | lib | Browser UI server (`axum`): JSON over HTTP for the unary calls (proto3 JSON via `pbjson`), Server-Sent Events for streams, a WebSocket terminal bridged to `Exec`, and the Vue app from `web/` embedded at build time. `Authenticator` and `Backend` traits keep one server for `sbx web` (local token, one socket) and `sbx-api` (Cloudflare Access, a socket per tenant). |
-| `sbx-api` | bin | Hosted control plane (v2): tenants, OIDC, quotas, metering. |
+| `sbx-api` | bin | Hosted control plane: verifies Cloudflare Access sign-ins, maps each email to a tenant (SQLite), routes to that tenant's sbxd socket, enforces quotas and rate limits, meters usage, serves the admin API and `/metrics`, and provisions tenants from the CLI (as root). |
 
 ### 4.2 Driver trait
 
@@ -690,12 +690,51 @@ Sandbox identity = hash(workspace path, template) by default, so
   `sbx-gateway` is the only egress path (pod NetworkPolicy denies all else).
 - Delivered through Flux per standard `ops-gitops`; exposed only behind
   Cloudflare Access per `ops-ingress`.
-- **First hosted step (LAB-30)**: before EKS, one KVM host runs one sbxd per
-  tenant, each as its own Linux user (`sbxd@<tenant>.service`), and `sbx-api`
-  serves the `sbx-web` UI behind Cloudflare Access, mapping each verified
-  email to that tenant's socket and enforcing quotas. The HTTP API is the one
-  `sbx web` serves ([web-api.md](web-api.md)), so the browser UI is the same
-  locally and hosted.
+- **First hosted step (LAB-32, built)**: one KVM host runs one sbxd per
+  tenant, each as its own Linux user `sbxt-<n>` (`sbxd@<n>.service`), with
+  `SBX_HOME=/var/lib/sbx/tenants/<n>` and its socket at
+  `/run/sbx/tenants/<n>/sbxd.sock`. `sbx-api` serves the `sbx-web` UI and
+  API on loopback behind cloudflared and Cloudflare Access:
+  - **Sign-in**: every request carries `Cf-Access-Jwt-Assertion`, verified
+    (RS256) against the team's JWKS for `aud`, `iss`, `exp` and `nbf`; the
+    email comes only from the verified claims. An email with no tenant gets
+    `NOT_PROVISIONED`; admins are a configured email list.
+  - **Reaching a tenant's sbxd**: sbxd takes `--control-uid` /
+    `SBX_CONTROL_UID` (the sbx-api user). Its socket is then `0666` inside a
+    `0750` directory owned by the tenant with group `sbx-api`, so only the
+    tenant and sbx-api can reach it, and the peer check admits exactly those
+    two uids. sbxd refuses a shared socket whose directory others can enter.
+  - **Hosted rules in sbxd**: `--workspace-root` / `SBX_WORKSPACE_ROOT`
+    makes sbxd create each workspace itself under that root and refuse host
+    paths, extra mounts, `--clone` and published ports. sbx-api refuses the
+    same first; sbxd's check is the backstop. A repository (`https://` only)
+    is cloned inside the sandbox after it starts, so the tenant's egress
+    policy governs the fetch and the host never fetches a URL.
+  - **Quotas** (sandboxes, running, vCPUs, memory; 0 is no limit) are
+    checked against the tenant's own `List` before `Create` and `Start`,
+    including the terminal's start and the repository clone's, and the
+    call is made under a per-tenant lock taken before the check. Mutating
+    calls are rate limited per person (30 burst, 1/s); each tenant may hold
+    8 terminals and 16 live views (`--max-terminals` caps the whole server).
+  - **Metering**: every 15 s the running sandboxes' allocated vCPU- and
+    MiB-seconds are written to SQLite, keyed by interval so a restart never
+    counts twice. `sbx-api usage export` writes CSV.
+  - **Administration**: `sbx-api tenant add|ls|quota|suspend|resume|rm`,
+    run as root, creates the user, enables `sbxd@<n>` and records the
+    tenant; the server itself refuses to run as root. The command splits
+    itself: root answers only host requests named by tenant number, and a
+    copy running as the service user (`--service-user`, default `sbx-api`)
+    does the rest, so root never opens a file in the service user's
+    directories. Admins also have
+    `/api/v1/admin` and the Admin page (list, quotas, suspend, usage).
+    Suspending stops what runs and refuses every call.
+  - **Audit and metrics**: mutating calls and admin actions go to a
+    hash-chained audit log (the CLI keeps its own chain); Prometheus
+    `/metrics` is served on a separate loopback listener.
+
+  The HTTP API is the one `sbx web` serves ([web-api.md](web-api.md)), so
+  the browser UI is the same locally and hosted. Disk is limited with a host
+  filesystem quota on the tenant root, not from sbxd.
 - **GovCloud / FIPS build**: `rustls` on the `aws-lc-rs` FIPS provider
   (FIPS 140-3 validated module) behind a `fips` Cargo feature; Chainguard FIPS
   bases; audit events shipped to the customer's SIEM; STIG/ASD evaluation
@@ -715,6 +754,7 @@ Sandbox identity = hash(workspace path, template) by default, so
 | Malformed guest traffic | Policy and packet parsing in safe Rust; `sbx-policy` and gateway parsers fuzzed (`cargo-fuzz`). |
 | Supply chain | Crates vetted (Sonatype, `cargo-deny`, `cargo-audit`), `Cargo.lock` committed, SBOM, attested releases (`sec-provenance`). |
 | Tampered audit | Append-only, hash-chained local log; hosted ships off-box. |
+| One hosted tenant reaches another | One Linux user and one sbxd per tenant; the tenant socket admits only its owner and sbx-api; sbx-api routes by the email in a verified Access JWT; hosted sbxd refuses host paths, mounts and published ports. |
 
 Controls mapped later for the gov package: AC-4, AC-6, AU-2, AU-9, AU-12,
 SC-7, SC-13, SC-39, SI-7, CM-7.

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { useMe } from '../composables/useMe'
 import Icon from './Icon.vue'
@@ -6,13 +7,15 @@ import type { IconName } from './icons'
 
 defineProps<{ open: boolean }>()
 const emit = defineEmits<{ navigate: [] }>()
-const { me, mode } = useMe()
+const { me, mode, admin } = useMe()
 const route = useRoute()
-// A section stays lit on its detail pages (/policies/x, /sandboxes/x).
-const isActive = (n: { to: string; also?: string }) =>
-  route.path === n.to || (n.to !== '/' && route.path.startsWith(`${n.to}/`)) || (!!n.also && route.path.startsWith(n.also))
-
-const NAV: { to: string; label: string; icon: IconName; also?: string }[] = [
+interface NavItem {
+  to: string
+  label: string
+  icon: IconName
+  also?: string
+}
+const NAV: readonly NavItem[] = [
   { to: '/', label: 'Sandboxes', icon: 'sandboxes', also: '/sandboxes/' },
   { to: '/network', label: 'Network', icon: 'network' },
   { to: '/activity', label: 'Activity', icon: 'activity' },
@@ -20,6 +23,13 @@ const NAV: { to: string; label: string; icon: IconName; also?: string }[] = [
   { to: '/secrets', label: 'Secrets', icon: 'secrets' },
   { to: '/system', label: 'System', icon: 'system' },
 ]
+const ADMIN: NavItem = { to: '/admin', label: 'Admin', icon: 'tenants' }
+// Admin is for hosted admins only; the server refuses everybody else.
+const nav = computed(() => (admin.value && mode.value === 'hosted' ? [...NAV, ADMIN] : NAV))
+
+// A section stays lit on its detail pages (/policies/x, /sandboxes/x).
+const isActive = (n: NavItem) =>
+  route.path === n.to || (n.to !== '/' && route.path.startsWith(`${n.to}/`)) || (!!n.also && route.path.startsWith(n.also))
 </script>
 
 <template>
@@ -32,7 +42,7 @@ const NAV: { to: string; label: string; icon: IconName; also?: string }[] = [
     </div>
     <nav>
       <ul>
-        <li v-for="n in NAV" :key="n.to">
+        <li v-for="n in nav" :key="n.to">
           <RouterLink
             :to="n.to"
             class="nav-link"

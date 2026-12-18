@@ -66,12 +66,21 @@ fn failed(e: ApiError) -> Events {
     stream::once(async move { error_event(&e) }).boxed()
 }
 
-/// Wraps `events` so it ends when the server shuts down.
-fn respond(app: &AppState, events: Events) -> Response {
+/// Wraps `events` so it ends when the server shuts down, holding one of
+/// `p`'s stream slots while it lasts.
+fn respond(app: &AppState, p: &Principal, events: Events) -> Response {
+    let slot = match app.backend.stream_permit(p) {
+        Ok(slot) => slot,
+        Err(e) => return e.into_response(),
+    };
     let mut down = app.shutdown.clone();
     let events = events
         .take_until(async move {
             let _ = down.wait_for(|stop| *stop).await;
+        })
+        .map(move |e| {
+            let _held = &slot;
+            e
         })
         .boxed();
     Sse::new(events)
@@ -106,9 +115,10 @@ pub(crate) async fn stats(
     }
     let backend = app.backend.clone();
     let tick = tokio::time::interval(STATS_EVERY);
+    let who = p.clone();
     let events = stream::unfold(tick, move |mut tick| {
         let backend = backend.clone();
-        let p = p.clone();
+        let p = who.clone();
         async move {
             tick.tick().await;
             let snap = async {
@@ -137,7 +147,7 @@ pub(crate) async fn stats(
         }
     })
     .boxed();
-    respond(&app, events)
+    respond(&app, &p, events)
 }
 
 /// `GET /api/v1/stream/activity`: programs the sandboxes ran, held ones
@@ -159,7 +169,7 @@ pub(crate) async fn activity(
         },
         Err(e) => failed(e),
     };
-    respond(&app, events)
+    respond(&app, &p, events)
 }
 
 /// `GET /api/v1/stream/network`: a `snapshot` of the connection log, then
@@ -196,7 +206,7 @@ pub(crate) async fn network(
     }
     .await
     .unwrap_or_else(failed);
-    respond(&app, events)
+    respond(&app, &p, events)
 }
 
 /// `GET /api/v1/stream/logs/{sandbox}`: what a sandbox logged, then live.
@@ -219,5 +229,5 @@ pub(crate) async fn logs(
         },
         Err(e) => failed(e),
     };
-    respond(&app, events)
+    respond(&app, &p, events)
 }
