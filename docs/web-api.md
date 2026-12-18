@@ -37,7 +37,7 @@ checks `Origin` on those requests and on the WebSocket upgrade.
 `GET /api/v1/me` returns:
 
 ```json
-{"mode": "local" | "hosted", "email": "…", "tenant": "…", "admin": false, "version": "0.2.0"}
+{"mode": "local" | "hosted", "email": "…", "tenant": "…", "admin": false, "version": "0.3.0"}
 ```
 
 `email` and `tenant` are present only in hosted mode.
