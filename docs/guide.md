@@ -36,6 +36,14 @@ on a server, or to keep sandboxes running after you log out, run `sudo
 loginctl enable-linger $USER` (`install` reminds you when lingering is off).
 State lives in `~/.local/share/sbx`.
 
+Linux sandboxes run on Cloud Hypervisor with KVM: you need access to
+`/dev/kvm` (`sudo usermod -aG kvm $USER`, then log in again) and the
+`cloud-hypervisor` and `virtiofsd` helpers, which the Linux packages put in
+`<prefix>/libexec/sbx` (`SBX_CH` and `SBX_VIRTIOFSD` point at others).
+`sbx doctor` checks all of it and names the fix. Everything runs as you, never
+root: the VMM is confined with Landlock to its own sandbox's files, and
+virtiofsd to the shared folder.
+
 ## Everyday commands
 
 ```bash
@@ -335,8 +343,13 @@ digest is recorded on the sandbox (`image`).
 `sbx stop` saves the running VM (memory and devices) next to its disks and
 `sbx start` resumes it where it was, in well under a second: processes,
 `/tmp` and running containers carry on. The saved state is about the size of
-the guest memory in use, owner-only, encrypted by Virtualization.framework
-with a key held in this Mac's Secure Enclave, and used once. sbxd boots from
+the guest memory in use, owner-only, and used once. On macOS
+Virtualization.framework encrypts it with a key held in this Mac's Secure
+Enclave. On Linux it needs a virtiofsd that can hand its state over (the one
+the packages ship; `sbx doctor` says under `resume`): programs with files
+open in the workspace carry on too, and a file you deleted on the host
+meanwhile just fails for the guest. Without it, `sbx stop` shuts the guest
+down cleanly and `sbx start` boots. sbxd boots from
 the disks instead when the VM changed since the save (new sbxd, kernel or
 resources), when the restore fails, or when the screen is locked (the
 Secure Enclave key is usable only while you are logged in and unlocked).

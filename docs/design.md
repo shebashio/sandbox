@@ -15,7 +15,7 @@ One CLI, one API, three places to run:
 | Backend | Where | VMM | Phase |
 |---|---|---|---|
 | `vz` | macOS (Apple Silicon) | Apple Virtualization.framework | **v1** |
-| `kvm` | Linux host / bare metal / nested-virt VM | Firecracker or Cloud Hypervisor (both Rust) | v2 |
+| `kvm` | Linux host / bare metal / nested-virt VM | Cloud Hypervisor (Rust) | **built** (LAB-28, §4.3) |
 | `cloud` | SHE BASH hosted (EKS commercial, GovCloud) | Kata Containers + Firecracker, RuntimeClass | v2 |
 | `hyperv` | Windows | Hyper-V / WHP | later |
 
@@ -94,7 +94,7 @@ flowchart TD
 | `sbx-proto` | lib | Protobuf API (`prost` + `tonic`): one definition for the local socket, the hosted API and the guest channel. |
 | `sbx-driver` | lib | The `Driver` trait and shared VM types. |
 | `driver-vz` | lib, macOS | Virtualization.framework via `objc2-virtualization`. |
-| `driver-kvm` | lib, Linux | Firecracker / Cloud Hypervisor via their HTTP APIs (v2). |
+| `driver-kvm` | lib, Linux | Cloud Hypervisor as a child process (its REST API on a unix socket), virtiofsd per share, an in-process vhost-user-net backend (§4.3). |
 | `sbx-image` | lib | OCI pull, verify (cosign), convert to disk, CoW clone. |
 | `sbx-gateway` | lib + bin | Userspace network stack (`smoltcp`), DNS, policy, TLS credential swap (`rustls`), connection log. Library inside `sbxd`; standalone bin for hosted. |
 | `sbx-policy` | lib | Policy file parse/merge/evaluate. No I/O, fuzzed. |
@@ -141,6 +141,70 @@ state with a Secure Enclave key that works only while the user's session is
 unlocked, so a start while the screen is locked boots instead. The gateway
 starts fresh on resume: fake-IP DNS answers are reissued, open TCP
 connections through the gateway are reset.
+
+### 4.3 The Linux driver (`kvm`, as built: LAB-28)
+
+Cloud Hypervisor, not Firecracker: Firecracker has no virtio-fs, and the
+workspace is a virtio-fs share (§6). Each VM is its own processes, started
+by sbxd as the user (never root) in their own process group, with every
+socket in a private run directory (`$XDG_RUNTIME_DIR/sbx-<hash>/<id>`, short
+because unix socket paths are limited to 107 bytes):
+
+| `VmSpec` | Cloud Hypervisor |
+|---|---|
+| kernel | `--kernel` (arm64 `Image`, x86_64 `vmlinux`) |
+| disks | `--disk path=…,image_type=raw[,readonly=on]`, in order (`/dev/vda…`) |
+| console log | `--console socket=`; sbxd copies it to the log with `O_APPEND`, so truncating the log stays safe. `--serial off` |
+| vsock | hybrid vsock (`--vsock cid=3,socket=`): dial the socket, send `CONNECT <port>\n`, read `OK …\n`, hand back the stream |
+| shares | one `virtiofsd` per share, `--fs tag=,socket=`; `--memory shared=on` so vhost-user devices can map guest memory |
+| network | `--net vhost_user=true` on a **vhost-user-net backend inside sbxd** (`driver_kvm::net`, rust-vmm crates) that moves each frame between the virtqueues and the VM end of `frame_socketpair()`. No tap, bridge, `CAP_NET_ADMIN` or user namespace: the gateway contract is the same raw frame pipe as on macOS |
+| save / restore | pause, `vm.snapshot`, shut down / `--restore source_url=` (below) |
+
+**Confinement.** Cloud Hypervisor runs with its default seccomp filter and
+`--landlock`: it may open only its run directory, the kernel, its disks, its
+save directory and `/dev/urandom`. virtiofsd runs `--sandbox=namespace` where
+unprivileged user namespaces work; where they do not (Ubuntu 24.04 restricts
+them through AppArmor unless a profile allows it), sbxd re-executes itself as
+a Landlock launcher (`sbxd __sbx-landlock`) that limits virtiofsd to the
+share (read-only for `:ro` shares) and its socket, then runs it with
+`--sandbox=none`. Namespaces and Landlock cannot be combined (pivot_root and
+mount are refused under Landlock). virtiofsd always runs with
+`--inode-file-handles=never`: handles need `CAP_DAC_READ_SEARCH`, and looking
+them up opens the filesystem's mount point, outside the Landlock rules.
+
+**Lifecycle.** A boot waits until `vm.info` says `Running`, failing at once if
+Cloud Hypervisor or a virtiofsd exits. `stop` asks the guest to power off (an
+ACPI power button with `StopMode::Request`), then `vmm.shutdown`, and kills
+after 10 s. When the guest powers itself off, the next `status` reaps
+virtiofsd and removes the run directory. A new sbxd kills helpers an old one
+left (found by their command lines naming its run directory) and clears it.
+The REST client reads each answer to its `Content-Length`: Cloud Hypervisor
+keeps the connection open whatever `Connection: close` says.
+
+**Fast resume.** `Caps.save_state` is on only when the virtiofsd found can
+hand its state over (`--migration-mode`; the packaged 1.15 can, distro 1.10
+cannot): without that a restored guest's open files and cached lookups in the
+workspace are dead (`EBADF`). `save` pauses the VM, has it write a snapshot
+into `<SBX_HOME>/vmm-saves/<id>/snapshot` (the one place Landlock lets it
+write, fixed when it started), shuts it down and renames the directory to
+`sandboxes/<id>/vm.state`; so a saved VM is a file (vz) or a directory (kvm),
+and sbxd and checkpoints handle both. `restore` renames it back into the save
+directory (the restored VMM takes its Landlock rules from the snapshot, and
+they do not cover the sandbox's directory) and starts Cloud Hypervisor with
+`--restore`. virtiofsd runs `--migration-mode=find-paths
+--migration-on-error=guest-error`: open files are found again by path, and a
+file deleted on the host meanwhile fails for the guest alone. On restore
+Cloud Hypervisor sets each queue's base to the guest's *available* index; the
+network backend completes every buffer as soon as it takes one, so it puts
+each queue back on the guest's used index (`net::resync`), or the receive
+queue would see no buffers ever. A saved VM that the current driver cannot
+restore is deleted before the boot, which changes the disks under it. Measured
+on nested KVM (arm64): save 0.2–0.4 s, resume about 120 ms, 2 GiB guest
+written sparse (about 80 MB).
+
+**Doctor.** `sbx doctor` checks `/dev/kvm` (with the `usermod -aG kvm` fix),
+both helpers and their versions, whether resume is available, Landlock and
+the architecture.
 
 ## 5. Guest image and templates
 
@@ -654,9 +718,11 @@ SC-7, SC-13, SC-39, SI-7, CM-7.
 | `security-framework` | macOS Keychain | MIT / Apache-2.0 |
 | `clap`, `serde`, `tracing`, `opentelemetry` | CLI, config, logs | MIT / Apache-2.0 |
 | Moby (dockerd) | private engine in guest | Apache-2.0 |
-| Firecracker / Cloud Hypervisor | Linux VMM (v2) | Apache-2.0 (CH: Apache-2.0 / BSD-3) |
-| Cloud Hypervisor (static release binary) | Linux VMM, bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
-| virtiofsd (built from source) | shared folders on Linux, bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
+| Cloud Hypervisor (static release binary) | Linux VMM, a separate process per sandbox; bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
+| virtiofsd (built from source) | Linux workspace sharing, a separate process per share; bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
+| `vhost`, `vhost-user-backend`, `virtio-queue`, `vm-memory`, `vmm-sys-util` | vhost-user-net backend in sbxd | Apache-2.0 / BSD-3-Clause |
+| `virtio-bindings` | virtio constants for it | Apache-2.0 / BSD-3-Clause (generated from Linux UAPI headers, which carry the syscall-note exception; Sonatype labels it BSD-3-Clause-GPL-2.0) |
+| `landlock` | confining virtiofsd | MIT / Apache-2.0 |
 | Kata Containers | hosted RuntimeClass (v2) | Apache-2.0 |
 | apko / melange / Wolfi | guest + template images | Apache-2.0 (packages vary) |
 | Linux kernel, e2fsprogs | guest only | GPL-2.0 — shipped as guest binaries with source offer |

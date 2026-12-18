@@ -8,7 +8,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 /// File names of the guest assets inside the guest directory.
-pub const KERNEL_FILE: &str = "Image";
+pub const KERNEL_FILE: &str = if cfg!(target_arch = "x86_64") {
+    // Cloud Hypervisor boots x86_64 from the ELF image (PVH entry).
+    "vmlinux"
+} else {
+    "Image"
+};
 /// Root disk of the builder VM that turns template images into disks.
 pub const BUILDER_DISK_FILE: &str = "builder.img";
 /// The guest init binary injected into every template disk.
@@ -82,6 +87,13 @@ impl Paths {
         }
     }
 
+    /// A short, private directory for the VMs' sockets (unix socket paths
+    /// are limited to 107 bytes): `$XDG_RUNTIME_DIR/sbx-<hash of home>`, a
+    /// per-user tmpfs on systemd hosts, else `<home>/run`.
+    pub fn run_dir(&self) -> PathBuf {
+        run_dir_for(&self.home, std::env::var_os("XDG_RUNTIME_DIR"))
+    }
+
     /// Creates the directories with owner-only permissions, and refuses a
     /// home another user can read or write.
     pub fn ensure(&self) -> Result<()> {
@@ -113,6 +125,13 @@ impl Paths {
             );
         }
         Ok(())
+    }
+
+    /// Where a VMM that cannot write the daemon's own paths (Cloud
+    /// Hypervisor, under Landlock) stages a saved VM. Beside the sandboxes,
+    /// so the snapshot moves into a sandbox's directory by a rename.
+    pub fn vmm_saves(&self) -> PathBuf {
+        self.home.join("vmm-saves")
     }
 
     pub fn sandbox_dir(&self, id: &str) -> PathBuf {
@@ -173,5 +192,40 @@ mod tests {
         fs::create_dir(&home).unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(Paths::new(home, None).ensure().is_err());
+    }
+}
+
+fn run_dir_for(home: &Path, runtime: Option<std::ffi::OsString>) -> PathBuf {
+    use sha2::Digest as _;
+    match runtime.filter(|r| !r.is_empty()).map(PathBuf::from) {
+        Some(r) if r.is_absolute() => {
+            let h = sha2::Sha256::digest(home.as_os_str().as_encoded_bytes());
+            r.join(format!("sbx-{}", hex::encode(&h[..4])))
+        }
+        _ => home.join("run"),
+    }
+}
+
+#[cfg(test)]
+mod run_dir_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn run_dir_is_per_home_under_the_runtime_dir() {
+        let a = run_dir_for(
+            Path::new("/home/a/.local/share/sbx"),
+            Some("/run/user/1000".into()),
+        );
+        let b = run_dir_for(Path::new("/tmp/other"), Some("/run/user/1000".into()));
+        assert!(a.starts_with("/run/user/1000"));
+        assert_ne!(a, b);
+        assert_eq!(a.file_name().unwrap().len(), "sbx-".len() + 8);
+        assert_eq!(run_dir_for(Path::new("/h"), None), PathBuf::from("/h/run"));
+        assert_eq!(
+            run_dir_for(Path::new("/h"), Some("rel".into())),
+            PathBuf::from("/h/run")
+        );
     }
 }

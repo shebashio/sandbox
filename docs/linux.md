@@ -98,6 +98,11 @@ sbx doctor
 shows the daemon's log. `sbx daemon install` writes and starts the same user
 service, if you prefer it to `systemctl`.
 
+`sbx stop` saves a running sandbox's VM and `sbx start` resumes it where it
+was, processes and all, in well under a second. That needs a virtiofsd that
+can hand its state over (one with `--migration-mode`, as the bundled one
+has). With an older one the sandbox boots afresh, and `sbx doctor` says so.
+
 A user service stops when you log out. On a headless host or a server you
 reach over SSH, keep it running:
 
@@ -110,6 +115,7 @@ sudo loginctl enable-linger $USER
 | What | Where |
 |---|---|
 | Sandboxes, templates, disks, audit log | `~/.local/share/sbx` |
+| A stopped sandbox's saved VM (memory and device state) | `~/.local/share/sbx/sandboxes/<id>/vm.state` |
 | Daemon log | the journal: `journalctl --user -u sbxd` |
 
 `SBX_CH` and

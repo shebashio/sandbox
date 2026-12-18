@@ -2444,6 +2444,30 @@ async fn upgrade_replaces_only_the_root_disk_of_a_stopped_sandbox() {
     h.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_saved_vm_is_dropped_when_the_driver_cannot_restore_it() {
+    // Saved by an earlier daemon whose driver could restore it (here as Cloud
+    // Hypervisor saves one: a directory). This driver cannot, and the boot
+    // that follows changes the disks, so the memory must never be resumed
+    // after it, even by a daemon that could.
+    let mut h = harness_with(FakeDriver::new()).await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    let dir = h.paths.sandbox_dir(&s.id);
+    std::fs::create_dir(dir.join("vm.state")).unwrap();
+    std::fs::write(dir.join("vm.state").join("memory-ranges"), b"old memory").unwrap();
+    std::fs::write(dir.join("vm.state.spec"), b"fp").unwrap();
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(!dir.join("vm.state").exists(), "stale saved VM kept");
+    assert!(!dir.join("vm.state.spec").exists());
+    h.shutdown().await;
+}
+
 const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
 const YEAR: std::time::Duration = std::time::Duration::from_secs(365 * 86_400);
 
