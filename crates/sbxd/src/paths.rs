@@ -34,6 +34,9 @@ pub struct Paths {
     /// Secrets, when they are kept in a file rather than the keychain
     /// (mode 0600).
     pub secrets_file: PathBuf,
+    /// Custom secrets' records: hosts, variable, headers, placeholder;
+    /// never their values (mode 0600).
+    pub custom_secrets_file: PathBuf,
     /// Hash-chained audit log (`sbx-audit`).
     pub audit: PathBuf,
 }
@@ -71,6 +74,7 @@ impl Paths {
             trust_file: home.join("trust.json"),
             policy_file: home.join("policy.json"),
             secrets_file: home.join("secrets.json"),
+            custom_secrets_file: home.join("custom-secrets.json"),
             audit: home.join("audit"),
             guest: guest
                 .unwrap_or_else(|| default_guest(&home, std::env::current_exe().ok().as_deref())),

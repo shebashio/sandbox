@@ -61,7 +61,7 @@ pub mod fuzzing;
 
 pub use dns::FAKE_POOL;
 pub use events::{ConnEvent, EventSink, NoEvents, RuleRef};
-pub use intercept::{Binding, Credentials, HTTPS_PORT, Interception, swap};
+pub use intercept::{Binding, Credentials, HTTPS_PORT, Interception, injectable, swap};
 pub use upstream::{Conn, HostNetwork, Upstream};
 
 /// The guest's address.

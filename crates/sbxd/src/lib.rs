@@ -6,6 +6,7 @@
 pub mod agents;
 pub mod api;
 pub mod connlog;
+pub mod custom_secrets;
 pub mod daemon;
 pub mod guest;
 pub mod paths;

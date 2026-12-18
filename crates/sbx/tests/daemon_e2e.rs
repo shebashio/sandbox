@@ -10,7 +10,8 @@ use sbx_driver::fake::FakeDriver;
 
 use sbx_proto::v1::{
     CreateRequest, ExecInput, ExecStart, GetRequest, InfoRequest, ListRequest, Mount,
-    RemoveRequest, StartRequest, State, StopRequest, exec_input::Input, exec_output::Output,
+    RemoveRequest, SandboxStatsRequest, StartRequest, State, StopRequest, exec_input::Input,
+    exec_output::Output,
 };
 use tokio::sync::oneshot;
 use tonic::Code;
@@ -61,6 +62,7 @@ fn daemon_with(paths: &sbxd::paths::Paths, driver: Arc<FakeDriver>) -> sbxd::dae
 
 struct Harness {
     client: sbx::Client,
+    daemon: Arc<sbxd::daemon::Daemon>,
     driver: Arc<FakeDriver>,
     paths: sbxd::paths::Paths,
     workspace: tempfile::TempDir,
@@ -87,12 +89,13 @@ async fn harness_with(driver: FakeDriver) -> Harness {
     daemon.restore().await.unwrap();
     let listener = sbxd::bind_socket(&paths.socket).await.unwrap();
     let (tx, rx) = oneshot::channel::<()>();
-    let server = tokio::spawn(sbxd::serve(daemon, listener, async {
+    let server = tokio::spawn(sbxd::serve(daemon.clone(), listener, async {
         let _ = rx.await;
     }));
     let client = sbx::connect(&paths.socket).await.unwrap();
     Harness {
         client,
+        daemon,
         driver,
         paths,
         workspace: tempfile::tempdir().unwrap(),
@@ -223,6 +226,105 @@ async fn lifecycle_and_exec() {
 }
 
 /// Runs `start` to completion; returns its stdout and exit code.
+#[tokio::test]
+async fn stats_come_only_from_running_guests() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+
+    let stopped = c.stats(SandboxStatsRequest {}).await.unwrap().into_inner();
+    assert!(stopped.sandboxes.is_empty(), "{stopped:?}");
+
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    let running = c.stats(SandboxStatsRequest {}).await.unwrap().into_inner();
+    assert_eq!(running.sandboxes.len(), 1);
+    assert_eq!(running.sandboxes[0].sandbox_id, s.id);
+    let g = running.sandboxes[0].stats.unwrap();
+    assert_eq!(g.mem_total_bytes, 1 << 30);
+    assert_eq!(g.cpu_total_ticks, 1000);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn inspect_shows_how_a_sandbox_was_made_and_what_applies_to_it() {
+    use sbx_proto::v1::{
+        AddRulesRequest, Decision, GetRequest, InitPolicyRequest, SetSecretRequest,
+    };
+    let mut h = harness().await;
+    let req = h.create_req();
+    let s = h.client.sandboxes.create(req).await.unwrap().into_inner();
+    let got = h
+        .client
+        .sandboxes
+        .get(GetRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        got.image, "sha256:test",
+        "the record's image reaches the client"
+    );
+
+    h.client
+        .policies
+        .init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+    h.client
+        .policies
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["internal.example".into()],
+            sandbox: s.id.clone(),
+            policy: String::new(),
+        })
+        .await
+        .unwrap();
+    for sandbox in ["", s.id.as_str()] {
+        h.client
+            .secrets
+            .set(SetSecretRequest {
+                service: "github".into(),
+                sandbox: sandbox.into(),
+                value: "gho_never_shown_0001".into(),
+                force: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    assert_eq!(i.sandbox.id, s.id);
+    assert_eq!((i.policy.as_str(), i.builtin), ("balanced", true));
+    assert_eq!(i.own_rules.len(), 1);
+    assert_eq!(i.own_rules[0].resource, "internal.example");
+    assert!(!i.policy_rules.is_empty());
+    assert!(
+        i.policy_rules
+            .iter()
+            .all(|r| r.sandbox_id.is_empty() && r.policy == "balanced")
+    );
+    let scopes: Vec<&str> = i.secrets.iter().map(|x| x.scope()).collect();
+    assert_eq!(scopes, ["this sandbox", "global (overridden)"]);
+
+    let text = sbx::inspect::table(&i, sbx::unix_now());
+    let json = sbx::inspect::json(&i).to_string();
+    for out in [&text, &json] {
+        assert!(!out.contains("gho_never_shown"), "{out}");
+    }
+    assert!(text.contains("internal.example"), "{text}");
+    h.shutdown().await;
+}
+
 async fn exec_once(
     c: &mut sbx_proto::v1::sandboxes_client::SandboxesClient<tonic::transport::Channel>,
     start: ExecStart,
@@ -410,8 +512,9 @@ async fn clone_shares_the_repository_read_only() {
 #[tokio::test]
 async fn egress_policy_lifecycle() {
     use sbx_proto::v1::{
-        AddRulesRequest, CheckPolicyRequest, Decision, GetPolicyRequest, InitPolicyRequest,
-        RemoveRulesRequest, ResetPolicyRequest, remove_rules_request::By,
+        AddRulesRequest, CheckPolicyRequest, CreatePolicyRequest, Decision, GetPolicyRequest,
+        InitPolicyRequest, RemoveRulesRequest, ResetPolicyRequest, UsePolicyRequest,
+        remove_rules_request::By, use_policy_request::Target,
     };
     let mut h = harness().await;
     let req = h.create_req();
@@ -424,7 +527,7 @@ async fn egress_policy_lifecycle() {
         .await
         .unwrap()
         .into_inner();
-    assert!(pol.preset.is_empty());
+    assert!(pol.name.is_empty());
     let check = |target: &str, sandbox: &str| CheckPolicyRequest {
         target: target.into(),
         sandbox: sandbox.into(),
@@ -440,6 +543,7 @@ async fn egress_policy_lifecycle() {
         decision: d.into(),
         resources: res.iter().map(|r| (*r).to_owned()).collect(),
         sandbox: sandbox.into(),
+        policy: String::new(),
     };
     let err = p
         .add_rules(add(Decision::Allow, &["a.com"], ""))
@@ -462,8 +566,16 @@ async fn egress_policy_lifecycle() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(pol.preset, "balanced");
+    assert_eq!((pol.name.as_str(), pol.builtin), ("balanced", true));
+    assert_eq!(pol.default, "balanced");
     assert!(pol.rules.iter().all(|r| r.origin == "default"));
+    // A built-in default is read-only: copy it to edit.
+    let err = p
+        .add_rules(add(Decision::Allow, &["a.com"], ""))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("built-in"), "{}", err.message());
     let err = p
         .init(InitPolicyRequest {
             preset: "deny-all".into(),
@@ -518,11 +630,34 @@ async fn egress_policy_lifecycle() {
     let scoped = p
         .get(GetPolicyRequest {
             sandbox: s.name.clone(),
+            policy: String::new(),
         })
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(scoped.name, "balanced");
     assert_eq!(scoped.rules.len(), pol.rules.len() + 2);
+
+    // An editable copy, made the default: plain `allow` edits it.
+    let mine = p
+        .create_policy(CreatePolicyRequest {
+            name: "mine".into(),
+            from: "balanced".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(mine.rule_count as usize, pol.rules.len());
+    let was = p
+        .use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Default(true)),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .previous;
+    assert_eq!(was, "balanced");
 
     // Deny beats allow; a contradiction in one scope is refused.
     p.add_rules(add(Decision::Deny, &["github.com:22"], ""))
@@ -556,6 +691,7 @@ async fn egress_policy_lifecycle() {
         .remove_rules(RemoveRulesRequest {
             by: Some(By::Resource("github.com:22".into())),
             sandbox: String::new(),
+            policy: String::new(),
         })
         .await
         .unwrap()
@@ -565,6 +701,7 @@ async fn egress_policy_lifecycle() {
         .remove_rules(RemoveRulesRequest {
             by: Some(By::Id(added.rules[1].id.clone())),
             sandbox: String::new(),
+            policy: String::new(),
         })
         .await
         .unwrap()
@@ -602,6 +739,190 @@ async fn egress_policy_lifecycle() {
             .allowed
     );
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_policies_per_sandbox() {
+    use sbx_proto::v1::{
+        AddRulesRequest, CheckPolicyRequest, CreatePolicyRequest, Decision, DeletePolicyRequest,
+        GetPolicyRequest, InitPolicyRequest, ListPoliciesRequest, UsePolicyRequest,
+        use_policy_request::Target,
+    };
+    let mut h = harness().await;
+    h.client
+        .policies
+        .init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+
+    // An unknown policy is refused before anything is made.
+    let err = h
+        .client
+        .sandboxes
+        .create(CreateRequest {
+            policy: "nope".into(),
+            ..h.create_req()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("nope"), "{}", err.message());
+    let none = h.client.sandboxes.list(ListRequest {}).await.unwrap();
+    assert!(none.into_inner().sandboxes.is_empty());
+
+    // Given a policy at create; the list shows it.
+    let s = h
+        .client
+        .sandboxes
+        .create(CreateRequest {
+            policy: "deny-all".into(),
+            ..h.create_req()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(s.policy, "deny-all");
+    let listed = h.client.sandboxes.list(ListRequest {}).await.unwrap();
+    assert_eq!(listed.into_inner().sandboxes[0].policy, "deny-all");
+
+    let p = &mut h.client.policies;
+    let check = |target: &str, sandbox: &str| CheckPolicyRequest {
+        target: target.into(),
+        sandbox: sandbox.into(),
+    };
+    assert!(
+        !p.check(check("github.com", &s.name))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    // The default still allows it, by a built-in rule with a stable id.
+    let v = p.check(check("github.com", "")).await.unwrap().into_inner();
+    assert!(v.allowed, "{}", v.reason);
+    let builtin_id = v.rule.unwrap().id;
+    assert!(builtin_id.starts_with("balanced:"), "{builtin_id}");
+
+    // A copy, swapped in live, with a rule of its own.
+    p.create_policy(CreatePolicyRequest {
+        name: "mine".into(),
+        from: "balanced".into(),
+    })
+    .await
+    .unwrap();
+    let was = p
+        .use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Sandbox(s.name.clone())),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .previous;
+    assert_eq!(was, "deny-all");
+    assert!(
+        p.check(check("github.com", &s.name))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    let added = p
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["example.org".into()],
+            sandbox: String::new(),
+            policy: "mine".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(added.rules[0].policy, "mine");
+    let v = p
+        .check(check("example.org", &s.name))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(v.allowed, "{}", v.reason);
+    assert_eq!(v.rule.unwrap().id, added.rules[0].id);
+    assert!(
+        !p.check(check("example.org", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed,
+        "only for sandboxes using mine"
+    );
+    let rules = p
+        .get(GetPolicyRequest {
+            sandbox: String::new(),
+            policy: "mine".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (rules.name.as_str(), rules.from.as_str()),
+        ("mine", "balanced")
+    );
+    assert!(rules.rules.iter().any(|r| r.resource == "example.org"));
+
+    // Built-ins cannot be written to by name either.
+    let err = p
+        .add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["x.org".into()],
+            sandbox: String::new(),
+            policy: "balanced".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Listed with its user; not deleted while used.
+    let list = p
+        .list_policies(ListPoliciesRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .policies;
+    let names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["allow-all", "balanced", "deny-all", "mine"]);
+    let mine = &list[3];
+    assert_eq!(mine.sandboxes, std::slice::from_ref(&s.name));
+    assert!(!mine.builtin && !mine.default);
+    assert!(list[1].default);
+    let err = p
+        .delete_policy(DeletePolicyRequest {
+            name: "mine".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains(&s.name), "{}", err.message());
+
+    // Inspect names it.
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    assert_eq!((i.policy.as_str(), i.from.as_str()), ("mine", "balanced"));
+
+    // Removing the sandbox frees the policy.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let p = &mut h.client.policies;
+    p.delete_policy(DeletePolicyRequest {
+        name: "mine".into(),
+    })
+    .await
+    .unwrap();
     h.shutdown().await;
 }
 
@@ -1346,6 +1667,432 @@ async fn secrets_stay_on_the_host() {
         .unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
     assert_eq!(err.message(), "no anthropic secret is stored globally");
+
+    h.shutdown().await;
+}
+
+/// Every file under `dir`, read as bytes.
+fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push((p.clone(), std::fs::read(&p).unwrap()));
+        }
+    }
+    out
+}
+
+/// What the gateway would send upstream for one request from `sandbox` to
+/// `host`, with the daemon's own credentials: the headers after the swap,
+/// or why the request was refused.
+fn through_gateway(
+    d: &sbxd::daemon::Daemon,
+    sandbox: &str,
+    host: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> Result<Vec<(String, String)>, String> {
+    use tonic::codegen::http;
+    let bindings = d.credentials().bindings(sandbox, host);
+    let mut b = http::Request::builder().uri(uri);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let mut parts = b.body(()).unwrap().into_parts().0;
+    sbx_gateway::swap(&mut parts, &bindings)?;
+    Ok(parts
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+        .collect())
+}
+
+#[tokio::test]
+async fn custom_secrets_go_only_to_their_hosts_and_headers() {
+    use sbx_proto::v1::{
+        ListSecretsRequest, RemoveSecretRequest, SetCustomSecretRequest, SetSecretRequest,
+    };
+    const VALUE: &str = "real-custom-value-0001";
+    const MINE: &str = "real-sandbox-value-0002";
+    let mut h = harness().await;
+    let custom = |hosts: &[&str], env: &str, headers: &[&str], sandbox: &str, value: &str| {
+        SetCustomSecretRequest {
+            hosts: hosts.iter().map(|s| (*s).to_owned()).collect(),
+            env: env.into(),
+            headers: headers.iter().map(|s| (*s).to_owned()).collect(),
+            sandbox: sandbox.into(),
+            value: value.into(),
+            force: false,
+        }
+    };
+    let sec = &mut h.client.secrets;
+
+    // Bad requests are refused before anything is stored.
+    for (req, want) in [
+        (custom(&["**"], "API_KEY", &[], "", VALUE), "every host"),
+        (custom(&["**.com"], "API_KEY", &[], "", VALUE), "top-level"),
+        (
+            custom(&["10.0.0.0/8"], "API_KEY", &[], "", VALUE),
+            "address",
+        ),
+        (
+            custom(&["api.example.com:80"], "API_KEY", &[], "", VALUE),
+            "HTTPS",
+        ),
+        (custom(&[], "API_KEY", &[], "", VALUE), "--host"),
+        (
+            custom(&["api.example.com"], "GH_TOKEN", &[], "", VALUE),
+            "github",
+        ),
+        (
+            custom(&["api.example.com"], "NODE_EXTRA_CA_CERTS", &[], "", VALUE),
+            "CA",
+        ),
+        (
+            custom(&["api.example.com"], "1BAD", &[], "", VALUE),
+            "variable name",
+        ),
+        (
+            custom(&["api.example.com"], "API_KEY", &["Host"], "", VALUE),
+            "controls",
+        ),
+        (
+            custom(&["api.example.com"], "API_KEY", &[], "", "short"),
+            "at least 8",
+        ),
+    ] {
+        let err = sec.set_custom(req).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{}", err.message());
+        assert!(err.message().contains(want), "{want}: {}", err.message());
+    }
+    let err = sec
+        .set(SetSecretRequest {
+            service: "custom:API_KEY".into(),
+            value: VALUE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("set-custom"), "{}", err.message());
+    assert!(
+        sec.list(ListSecretsRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
+
+    // Stored once; replaced only with force, keeping the placeholder.
+    let r = sec
+        .set_custom(custom(
+            &["API.example.com", "**.svc.example.org"],
+            "EXAMPLE_KEY",
+            &["X-Api-Key"],
+            "",
+            VALUE,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!r.replaced);
+    assert_eq!(r.name, "custom:EXAMPLE_KEY");
+    assert_eq!(r.hosts, ["api.example.com", "**.svc.example.org"]);
+    // No policy yet: a secret never opens a host, so both are reported.
+    assert_eq!(r.blocked, ["api.example.com", "**.svc.example.org"]);
+    assert_eq!(r.headers, ["x-api-key"]);
+    let placeholder = r.placeholder.clone();
+    assert!(placeholder.starts_with("sbx-cs-"), "{placeholder}");
+    let again = custom(
+        &["api.example.com", "**.svc.example.org"],
+        "EXAMPLE_KEY",
+        &["X-Api-Key"],
+        "",
+        VALUE,
+    );
+    let err = sec.set_custom(again.clone()).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("--force"), "{}", err.message());
+    let r = sec
+        .set_custom(SetCustomSecretRequest {
+            force: true,
+            ..again.clone()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r.replaced);
+    assert_eq!(r.placeholder, placeholder);
+
+    // Allowing one host takes it off the blocked list; the wildcard is
+    // still blocked under `balanced`.
+    {
+        use sbx_proto::v1::{
+            AddRulesRequest, CreatePolicyRequest, Decision, InitPolicyRequest, UsePolicyRequest,
+            use_policy_request::Target,
+        };
+        let p = &mut h.client.policies;
+        p.init(InitPolicyRequest {
+            preset: "balanced".into(),
+        })
+        .await
+        .unwrap();
+        p.create_policy(CreatePolicyRequest {
+            name: "mine".into(),
+            from: "balanced".into(),
+        })
+        .await
+        .unwrap();
+        p.use_policy(UsePolicyRequest {
+            name: "mine".into(),
+            target: Some(Target::Default(true)),
+        })
+        .await
+        .unwrap();
+        p.add_rules(AddRulesRequest {
+            decision: Decision::Allow.into(),
+            resources: vec!["api.example.com".into()],
+            sandbox: String::new(),
+            policy: String::new(),
+        })
+        .await
+        .unwrap();
+    }
+    let sec = &mut h.client.secrets;
+    let r = sec
+        .set_custom(SetCustomSecretRequest {
+            force: true,
+            ..again.clone()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(r.blocked, ["**.svc.example.org"]);
+
+    // The sandbox sees the placeholder in the variable, never the value.
+    let s = h
+        .client
+        .sandboxes
+        .create(h.create_req())
+        .await
+        .unwrap()
+        .into_inner();
+    h.client
+        .sandboxes
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap();
+    let (out, code) = exec_once(
+        &mut h.client.sandboxes,
+        ExecStart {
+            sandbox: s.name.clone(),
+            argv: vec!["env".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+    assert!(
+        out.contains(&format!("EXAMPLE_KEY={placeholder}\n")),
+        "{out}"
+    );
+    assert!(!out.contains(VALUE), "{out}");
+    let prepared = h.driver.prepared(&s.id).unwrap();
+    assert!(!format!("{prepared:?}").contains(VALUE));
+    for (path, bytes) in files_under(&h.paths.sandbox_dir(&s.id)) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(VALUE),
+            "{}",
+            path.display()
+        );
+    }
+    // The record file holds no value; the host's store does.
+    let records = std::fs::read_to_string(&h.paths.custom_secrets_file).unwrap();
+    assert!(records.contains(&placeholder) && !records.contains(VALUE));
+    assert!(
+        std::fs::read_to_string(&h.paths.secrets_file)
+            .unwrap()
+            .contains(VALUE)
+    );
+
+    // The gateway sends it to the bound hosts, in the bound header only.
+    let d = h.daemon.clone();
+    for host in ["api.example.com", "a.b.svc.example.org"] {
+        let sent = through_gateway(
+            &d,
+            &s.id,
+            host,
+            "/v1/things",
+            &[("x-api-key", &placeholder), ("user-agent", "test")],
+        )
+        .unwrap();
+        assert!(
+            sent.contains(&("x-api-key".to_owned(), VALUE.to_owned())),
+            "{host}: {sent:?}"
+        );
+        assert!(sent.contains(&("user-agent".to_owned(), "test".to_owned())));
+    }
+    for host in ["example.com", "svc.example.org", "api.example.com.evil.net"] {
+        let sent = through_gateway(&d, &s.id, host, "/", &[("x-api-key", &placeholder)]).unwrap();
+        assert!(
+            sent.contains(&("x-api-key".to_owned(), placeholder.clone())),
+            "{host}: {sent:?}"
+        );
+        assert!(d.credentials().bindings(&s.id, host).is_empty(), "{host}");
+    }
+    let bearer = format!("Bearer {placeholder}");
+    let err = through_gateway(
+        &d,
+        &s.id,
+        "api.example.com",
+        "/",
+        &[("authorization", &bearer)],
+    )
+    .unwrap_err();
+    assert!(err.contains("custom:EXAMPLE_KEY"), "{err}");
+    assert!(err.contains("authorization header"), "{err}");
+    let err = through_gateway(
+        &d,
+        &s.id,
+        "api.example.com",
+        &format!("/?key={placeholder}"),
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.contains("URL"), "{err}");
+
+    // One for this sandbox alone, with the default headers.
+    let sec = &mut h.client.secrets;
+    sec.set_custom(custom(
+        &["other.example.net"],
+        "OTHER_TOKEN",
+        &[],
+        &s.name,
+        MINE,
+    ))
+    .await
+    .unwrap();
+    let mine = sec
+        .list(ListSecretsRequest {
+            sandbox: s.name.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].service, "custom:OTHER_TOKEN");
+    assert_eq!(mine[0].sandbox_name, s.name);
+    assert!(mine[0].custom && mine[0].default_headers);
+    assert!(mine[0].headers.contains(&"authorization".to_owned()));
+    let other = mine[0].placeholder.clone();
+    let sent = through_gateway(
+        &d,
+        &s.id,
+        "other.example.net",
+        "/",
+        &[("authorization", &format!("Bearer {other}"))],
+    )
+    .unwrap();
+    assert!(
+        sent.contains(&("authorization".to_owned(), format!("Bearer {MINE}"))),
+        "{sent:?}"
+    );
+
+    // ls shows both, never a value; --host and --env-name filter.
+    let list = |host: &str, env_name: &str| ListSecretsRequest {
+        host: host.into(),
+        env_name: env_name.into(),
+        ..Default::default()
+    };
+    let all = sec.list(list("", "")).await.unwrap().into_inner().secrets;
+    let names: Vec<(&str, &str)> = all
+        .iter()
+        .map(|x| (x.sandbox_name.as_str(), x.service.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("", "custom:EXAMPLE_KEY"),
+            (s.name.as_str(), "custom:OTHER_TOKEN")
+        ]
+    );
+    assert!(!format!("{all:?}").contains(VALUE) && !format!("{all:?}").contains(MINE));
+    assert_eq!(all[0].hosts, ["api.example.com", "**.svc.example.org"]);
+    assert_eq!(all[0].headers, ["x-api-key"]);
+    assert_eq!(all[0].placeholder, placeholder);
+    let by_host = sec
+        .list(list("deep.svc.example.org", ""))
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(by_host.len(), 1);
+    assert_eq!(by_host[0].service, "custom:EXAMPLE_KEY");
+    let by_env = sec
+        .list(list("", "OTHER_TOKEN"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secrets;
+    assert_eq!(by_env.len(), 1);
+    assert_eq!(by_env[0].service, "custom:OTHER_TOKEN");
+    assert!(
+        sec.list(list("api.github.com", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
+
+    // Removing the sandbox removes its own, not the global one.
+    h.client
+        .sandboxes
+        .remove(RemoveRequest {
+            sandbox: s.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    let stored = std::fs::read_to_string(&h.paths.secrets_file).unwrap();
+    assert!(!stored.contains(MINE) && stored.contains(VALUE), "{stored}");
+    let records = std::fs::read_to_string(&h.paths.custom_secrets_file).unwrap();
+    assert!(!records.contains("OTHER_TOKEN") && records.contains("EXAMPLE_KEY"));
+
+    // Removed by the name ls shows.
+    let sec = &mut h.client.secrets;
+    let rm = || RemoveSecretRequest {
+        service: "custom:EXAMPLE_KEY".into(),
+        sandbox: String::new(),
+    };
+    sec.remove(rm()).await.unwrap();
+    let err = sec.remove(rm()).await.unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(
+        err.message(),
+        "no custom:EXAMPLE_KEY secret is stored globally"
+    );
+    assert!(
+        !std::fs::read_to_string(&h.paths.secrets_file)
+            .unwrap()
+            .contains(VALUE)
+    );
+    assert!(
+        sec.list(ListSecretsRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .secrets
+            .is_empty()
+    );
 
     h.shutdown().await;
 }

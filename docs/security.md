@@ -23,7 +23,8 @@ What stands between an agent and your machine, and the trade-offs we made. The f
   plus sbxd's own CA-bundle variables and secret placeholders.
 - **Secrets**: stored values never reach the guest (env, disk, logs or the
   API); only placeholders do. The gateway swaps them in only for HTTPS to the
-  service's own hosts, after verifying the real server, and logs the service
+  service's own hosts (a custom secret's: the hosts and headers it was stored
+  for, never every host), after verifying the real server, and logs the service
   name, never the value. Each sandbox has its own CA, valid only for it; the
   private key stays on the host.
 - **Logs**: structured JSON to stderr with `event`, `sandbox` fields; exec logs

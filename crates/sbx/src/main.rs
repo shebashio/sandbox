@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use sbx::{connect, ensure_running, exec, socket_for, status_error};
+use sbx::{connect, ensure_running, exec, socket_for, state_name, status_error, unix_now};
 use sbx_proto::v1::{
-    CreateRequest, GetRequest, InfoRequest, ListRequest, RemoveRequest, Sandbox, State, StopRequest,
+    CreateRequest, GetRequest, InfoRequest, ListRequest, RemoveRequest, Sandbox, StopRequest,
 };
 
 #[derive(Debug, Parser)]
@@ -22,8 +22,9 @@ struct Cli {
     /// Daemon state directory (default: $SBX_HOME or the platform data dir + /sbx).
     #[arg(long, global = true)]
     home: Option<PathBuf>,
+    /// Without a command, opens the dashboard (`sbx tui`) in a terminal.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -59,6 +60,11 @@ enum Cmd {
         /// when re-attaching (use `sbx port publish`).
         #[arg(short = 'p', long = "publish", value_name = "SPEC")]
         publish: Vec<String>,
+        /// Egress policy (see `sbx policy show`; default: the default
+        /// policy). Applied when the sandbox is created; ignored when
+        /// re-attaching (use `sbx policy use NAME --sandbox NAME`).
+        #[arg(long)]
+        policy: Option<String>,
         /// Working directory in the sandbox (default: the primary workspace).
         #[arg(short = 'w', long)]
         workdir: Option<String>,
@@ -67,8 +73,24 @@ enum Cmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Live dashboard of every sandbox and the network log.
+    Tui,
+    /// Attach to a sandbox's agent session, starting the sandbox if needed.
+    Attach {
+        sandbox: String,
+        /// Arguments for the agent (`sbx attach NAME -- --continue`).
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// List sandboxes.
     Ls,
+    /// Show how a sandbox was made (template, image, resources, workspace)
+    /// and what can still change (ports, network rules, secrets).
+    Inspect {
+        sandbox: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start a sandbox.
     Start { sandbox: String },
     /// Stop a sandbox (clean guest shutdown unless --force).
@@ -156,18 +178,6 @@ impl SessionArgs {
     }
 }
 
-fn state_name(s: i32) -> &'static str {
-    match State::try_from(s).unwrap_or(State::Unspecified) {
-        State::Unspecified => "unknown",
-        State::Created => "created",
-        State::Starting => "starting",
-        State::Running => "running",
-        State::Stopping => "stopping",
-        State::Stopped => "stopped",
-        State::Error => "error",
-    }
-}
-
 fn auto_tty() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
@@ -187,13 +197,19 @@ fn ports_cell(s: &Sandbox) -> String {
 fn print_table(sandboxes: &[Sandbox]) {
     let ports: Vec<String> = sandboxes.iter().map(ports_cell).collect();
     let pw = ports.iter().map(String::len).max().unwrap_or(0).max(5);
+    let polw = sandboxes
+        .iter()
+        .map(|s| s.policy.len())
+        .max()
+        .unwrap_or(0)
+        .max(6);
     println!(
-        "{:<28} {:<12} {:<9} {:<10} {:>4} {:>7}  {:<pw$}  WORKSPACE",
-        "NAME", "ID", "STATE", "TEMPLATE", "CPUS", "MEM", "PORTS"
+        "{:<28} {:<12} {:<9} {:<10} {:>4} {:>7}  {:<pw$}  {:<polw$}  WORKSPACE",
+        "NAME", "ID", "STATE", "TEMPLATE", "CPUS", "MEM", "PORTS", "POLICY"
     );
     for (s, ports) in sandboxes.iter().zip(&ports) {
         println!(
-            "{:<28} {:<12} {:<9} {:<10} {:>4} {:>6}M  {:<pw$}  {}",
+            "{:<28} {:<12} {:<9} {:<10} {:>4} {:>6}M  {:<pw$}  {:<polw$}  {}",
             s.name,
             s.id,
             state_name(s.state),
@@ -201,6 +217,7 @@ fn print_table(sandboxes: &[Sandbox]) {
             s.cpus,
             s.memory_mib,
             ports,
+            if s.policy.is_empty() { "-" } else { &s.policy },
             s.workspace
         );
         if !s.error.is_empty() {
@@ -233,7 +250,16 @@ fn unlink_clone(s: &Sandbox) {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
-    match cli.cmd {
+    let cmd = match cli.cmd {
+        Some(cmd) => cmd,
+        None if auto_tty() => Cmd::Tui,
+        None => {
+            use clap::CommandFactory;
+            Cli::command().print_help()?;
+            return Ok(2);
+        }
+    };
+    match cmd {
         Cmd::Audit { cmd } => {
             return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
         }
@@ -241,11 +267,34 @@ async fn run(cli: Cli) -> Result<i32> {
         _ => {}
     }
     let socket = socket_for(cli.home.as_deref())?;
-    if let Cmd::Doctor = cli.cmd {
+    if let Cmd::Doctor = cmd {
         return doctor(&socket).await;
     }
     let mut c = connect(&socket).await?;
-    match cli.cmd {
+    match cmd {
+        Cmd::Tui => {
+            if !auto_tty() {
+                anyhow::bail!("the dashboard needs a terminal; use `sbx ls` in scripts");
+            }
+            sbx::tui::run(c, cli.home).await
+        }
+        Cmd::Attach { sandbox, args } => {
+            let s = c
+                .sandboxes
+                .get(GetRequest { sandbox })
+                .await
+                .map_err(status_error)?
+                .into_inner();
+            let s = ensure_running(&mut c, s).await?;
+            let session = exec::Session {
+                argv: args,
+                tty: auto_tty(),
+                user: String::new(),
+                cwd: String::new(),
+                agent: true,
+            };
+            Ok(exec::run(&mut c.sandboxes, &s.id, session).await?.code)
+        }
         Cmd::Run {
             template,
             paths,
@@ -254,11 +303,15 @@ async fn run(cli: Cli) -> Result<i32> {
             cpus,
             memory,
             publish,
+            policy,
             workdir,
             command,
         } => {
             let (workspace, mounts) = sbx::mounts::resolve(&paths)?;
-            sbx::policy::ensure_initialised(&mut c).await?;
+            // A sandbox given a policy needs no default.
+            if policy.is_none() {
+                sbx::policy::ensure_initialised(&mut c).await?;
+            }
             let s = c
                 .sandboxes
                 .create(CreateRequest {
@@ -270,6 +323,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     mounts,
                     git_clone: clone,
                     publish: publish.clone(),
+                    policy: policy.unwrap_or_default(),
                 })
                 .await
                 .map_err(status_error)?
@@ -306,6 +360,15 @@ async fn run(cli: Cli) -> Result<i32> {
                 .map_err(status_error)?
                 .into_inner();
             print_table(&list.sandboxes);
+            Ok(0)
+        }
+        Cmd::Inspect { sandbox, json } => {
+            let i = sbx::inspect::gather(&mut c, &sandbox).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sbx::inspect::json(&i))?);
+            } else {
+                print!("{}", sbx::inspect::table(&i, unix_now()));
+            }
             Ok(0)
         }
         Cmd::Start { sandbox } => {

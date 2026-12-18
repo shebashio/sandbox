@@ -3,6 +3,7 @@ syntax = "proto3";
 package sbx.v1;
 
 import "sbx/v1/exec.proto";
+import "sbx/v1/guest.proto";
 
 // Host API: served by sbxd on a local unix socket, and later by the hosted
 // control plane over HTTPS. The CLI speaks only this API.
@@ -22,6 +23,10 @@ service Sandboxes {
   // Stop publishing every port the specs match; returns those removed.
   rpc UnpublishPorts(PortsRequest) returns (PortsResponse);
   rpc ListPorts(GetRequest) returns (PortsResponse);
+  // Live CPU and memory counters of every running sandbox whose guest
+  // answers in time. Sandboxes that are stopped, or whose guest is too old
+  // to report them, are left out.
+  rpc Stats(SandboxStatsRequest) returns (SandboxStatsResponse);
 }
 
 service System {
@@ -57,6 +62,12 @@ message Sandbox {
   // fetched back with `git fetch sandbox-<name>`, not a live mount.
   bool git_clone = 12;
   repeated PublishedPort ports = 13;
+  // What the template resolved to when the sandbox was made: an image
+  // manifest digest, or a description for templates that are not OCI
+  // images. Empty for sandboxes made before templates were images.
+  string image = 14;
+  // The egress policy it uses now; empty when there is none.
+  string policy = 15;
 }
 
 // A host TCP port forwarded to a port in the sandbox.
@@ -114,6 +125,9 @@ message CreateRequest {
   // Ports to publish (see PortsRequest.specs). Applied when the sandbox is
   // created; ignored when it already exists (use PublishPorts).
   repeated string publish = 8;
+  // The egress policy it uses; empty for the default. Ignored when it
+  // already exists (use Policies.UsePolicy).
+  string policy = 9;
 }
 
 message GetRequest {
@@ -122,6 +136,17 @@ message GetRequest {
 }
 
 message ListRequest {}
+
+message SandboxStatsRequest {}
+
+message SandboxStatsResponse {
+  repeated SandboxStats sandboxes = 1;
+}
+
+message SandboxStats {
+  string sandbox_id = 1;
+  GuestStats stats = 2;
+}
 
 message ListResponse {
   repeated Sandbox sandboxes = 1;

@@ -7,9 +7,9 @@ use futures::Stream;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use sbx_proto::v1::{
-    ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse, PrepareWorkspacesRequest,
-    PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse, SyncClockRequest,
-    SyncClockResponse, SyncDisksRequest, SyncDisksResponse,
+    ExecInput, ExecOutput, ExecStarted, GuestStats, HealthRequest, HealthResponse,
+    PrepareWorkspacesRequest, PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse,
+    StatsRequest, SyncClockRequest, SyncClockResponse, SyncDisksRequest, SyncDisksResponse,
     exec_input::Input,
     exec_output::Output,
     guest_server::{Guest, GuestServer},
@@ -129,6 +129,12 @@ impl Guest for GuestSvc {
         });
         tokio::spawn(proc.supervise(ctl_rx, out_tx));
         Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+    }
+
+    async fn stats(&self, _req: Request<StatsRequest>) -> Result<Response<GuestStats>, Status> {
+        system::stats()
+            .map(Response::new)
+            .ok_or_else(|| Status::unavailable("cannot read /proc/stat or /proc/meminfo"))
     }
 
     async fn sync_clock(

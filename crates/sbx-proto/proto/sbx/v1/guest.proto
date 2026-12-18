@@ -20,6 +20,9 @@ service Guest {
   // Write every dirty page to disk and return. sbxd calls it before saving
   // the VM, so the disks are whole even if the saved state is never resumed.
   rpc SyncDisks(SyncDisksRequest) returns (SyncDisksResponse);
+  // Raw CPU and memory counters, for live usage. Stateless: the caller
+  // takes the CPU share from the change between two samples.
+  rpc Stats(StatsRequest) returns (GuestStats);
 }
 
 message HealthRequest {}
@@ -28,6 +31,18 @@ message HealthResponse {
   string version = 1;
   string kernel = 2;
   uint64 uptime_ms = 3;
+}
+
+message StatsRequest {}
+
+message GuestStats {
+  // From the aggregate `cpu` line of /proc/stat, in clock ticks since boot:
+  // time spent doing anything but idle and iowait, and all time.
+  uint64 cpu_busy_ticks = 1;
+  uint64 cpu_total_ticks = 2;
+  // From /proc/meminfo: MemTotal and MemAvailable.
+  uint64 mem_total_bytes = 3;
+  uint64 mem_available_bytes = 4;
 }
 
 message ShutdownRequest {}

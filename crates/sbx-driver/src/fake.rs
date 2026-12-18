@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex};
 
 use futures::Stream;
 use sbx_proto::v1::{
-    ExecExited, ExecInput, ExecOutput, ExecStarted, HealthRequest, HealthResponse,
+    ExecExited, ExecInput, ExecOutput, ExecStarted, GuestStats, HealthRequest, HealthResponse,
     PrepareWorkspacesRequest, PrepareWorkspacesResponse, ShutdownRequest, ShutdownResponse,
-    SyncClockRequest, SyncClockResponse, SyncDisksRequest, SyncDisksResponse, exec_input,
-    exec_output,
+    StatsRequest, SyncClockRequest, SyncClockResponse, SyncDisksRequest, SyncDisksResponse,
+    exec_input, exec_output,
     guest_server::{Guest, GuestServer},
 };
 use tokio::sync::mpsc;
@@ -300,6 +300,19 @@ impl Guest for FakeGuest {
             version: "fake".into(),
             kernel: "none".into(),
             uptime_ms: 0,
+        }))
+    }
+
+    /// Fixed counters: 1 GiB of memory, half of it in use.
+    async fn stats(
+        &self,
+        _req: Request<StatsRequest>,
+    ) -> std::result::Result<Response<GuestStats>, Status> {
+        Ok(Response::new(GuestStats {
+            cpu_busy_ticks: 250,
+            cpu_total_ticks: 1000,
+            mem_total_bytes: 1 << 30,
+            mem_available_bytes: 1 << 29,
         }))
     }
 

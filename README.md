@@ -142,15 +142,21 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | Do this | With |
 |---|---|
 | Start or reattach | `sbx run claude .` |
+| Dashboard: every sandbox, live CPU/memory, network log | `sbx` |
+| Reattach to an agent by name | `sbx attach myapp-claude` |
 | See what's running | `sbx ls` |
+| See how a sandbox was made | `sbx inspect myapp-claude` |
 | Run a command inside | `sbx exec myapp-claude -- npm test` |
 | Open a shell | `sbx shell myapp-claude` |
 | Pause and resume | `sbx stop myapp-claude` · `sbx start myapp-claude` |
 | Throw it away | `sbx rm --force myapp-claude` |
 | Open a dev server port | `sbx port publish myapp-claude 3000` |
-| Allow a host | `sbx policy allow network api.example.com` |
+| Copy a policy to edit, make it the default | `sbx policy create mine --from balanced` · `sbx policy use mine --default` |
+| Allow a host | `sbx policy allow network --policy mine api.example.com` |
+| Start a sandbox on another policy | `sbx run claude . --policy deny-all` |
 | Watch the network | `sbx policy log -f` |
 | Store a key | `sbx secret set github` (or `gh auth token \| sbx secret set github`) |
+| Store a key for any API | `sbx secret set-custom --host api.example.com --env API_KEY` |
 | Check the audit trail | `sbx audit verify` |
 | Check the machine | `sbx doctor` |
 
