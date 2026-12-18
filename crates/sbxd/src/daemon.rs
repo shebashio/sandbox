@@ -35,8 +35,8 @@ const MIN_MEMORY_MIB: u64 = 256;
 const MAX_MEMORY_MIB: u64 = 64 * 1024;
 
 /// Per-sandbox disk files, inside the sandbox's directory.
-const ROOT_DISK: &str = "root.img";
-const STATE_DISK: &str = "state.img";
+pub(crate) const ROOT_DISK: &str = "root.img";
+pub(crate) const STATE_DISK: &str = "state.img";
 /// The sandbox's own CA (see `secrets`), inside its directory. The key
 /// never leaves the host.
 const CA_CERT: &str = "ca.pem";
@@ -59,10 +59,10 @@ pub const CA_ENV: [(&str, &str); 5] = [
 
 /// A stopped sandbox's saved VM (memory and devices, for fast resume), and
 /// the fingerprint of the VM spec it was saved with.
-const VM_STATE: &str = "vm.state";
+pub(crate) const VM_STATE: &str = "vm.state";
 /// The VM's platform identity (see `VmSpec::machine_id`).
 const MACHINE_ID: &str = "machine-id";
-const VM_STATE_SPEC: &str = "vm.state.spec";
+pub(crate) const VM_STATE_SPEC: &str = "vm.state.spec";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -605,7 +605,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
         locks.entry(id.to_owned()).or_default().clone()
     }
@@ -1374,7 +1374,7 @@ fn vm_fingerprint(spec: &VmSpec) -> Result<String> {
 }
 
 /// Deletes a saved VM, if any.
-fn discard_saved(dir: &Path) {
+pub(crate) fn discard_saved(dir: &Path) {
     for f in [VM_STATE, VM_STATE_SPEC] {
         let _ = std::fs::remove_file(dir.join(f));
     }

@@ -333,6 +333,44 @@ Before saving, the guest flushes its disks, so nothing on disk depends on the
 saved state. `sbx stop --force` pulls the plug and saves nothing. After a
 resume, connections that went through the gateway are reset.
 
+## Checkpoints
+
+A checkpoint is a snapshot of a stopped sandbox you can roll it back to:
+before you let an agent loose on a big refactor, say.
+
+```bash
+sbx stop myproject-claude
+sbx checkpoint myproject-claude "before refactor"   # label optional
+sbx checkpoint ls myproject-claude                  # id, age, size, saved VM, label
+sbx restore myproject-claude "before refactor"      # id, unique id prefix, or label
+sbx checkpoint rm myproject-claude 3f9a             # same
+```
+
+A checkpoint holds the sandbox's root disk and [state disk](#state-disk)
+(so `/root`, `/home` and Docker's images and containers too) and, if the
+sandbox was stopped with a [saved VM](#stop-and-fast-resume), that as well.
+`sbx restore` puts all of it back, and the next start resumes where the
+checkpoint was taken; a checkpoint without a saved VM throws away the one the
+sandbox has (it belongs to the disks being replaced) and the next start boots.
+A restored saved VM is checked like any other: if sbxd, the kernel or the
+sandbox's resources changed since, it boots instead. The checkpoint itself
+stays, so you can restore it again.
+
+Both commands refuse a running sandbox: stop it first. The disks are cloned
+(APFS copy-on-write), so a checkpoint is instant whatever the disk's size and
+takes space only as the sandbox and the checkpoint drift apart; `SIZE` in
+`sbx checkpoint ls` counts the blocks the clone shares with the sandbox, so
+the space it really costs is at most that. Checkpoints live in the sandbox's
+directory (`sandboxes/<id>/checkpoints/`) and `sbx rm` deletes them with it.
+
+Not in a checkpoint: the workspace (a mounted folder is your files on the
+host; a `--clone` workspace lives on the state disk, so it is), the
+sandbox's settings (ports, policy, secrets), and anything outside the VM.
+Ids are made by sbxd; a label is free text (up to 200 characters, no control
+characters) and is only ever data. Creating, restoring and removing one are
+audited (`sandbox.checkpoint`, `sandbox.restore`,
+`sandbox.checkpoint_remove`).
+
 ## Egress policy
 
 Sandboxes are deny-by-default on the network, as in Docker Sandboxes. Rules

@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod audit;
+pub mod checkpoint;
 pub mod exec;
 pub mod git;
 pub mod inspect;
