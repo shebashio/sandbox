@@ -416,6 +416,11 @@ fn sandboxes(f: &mut Frame, app: &App, area: Rect) {
             Line::from(cpu),
             Line::from(mem),
             Line::from(ports(s)).style(Style::new().fg(MUTED)),
+            Line::from(if s.policy.is_empty() {
+                Span::styled("none", Style::new().fg(RED))
+            } else {
+                Span::raw(s.policy.clone())
+            }),
             Line::from(home_relative(&s.workspace)),
             Line::from(age(s.created_at_unix, now)).style(Style::new().fg(MUTED)),
         ])
@@ -430,6 +435,7 @@ fn sandboxes(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(5),
             Constraint::Length(13),
             Constraint::Min(16),
+            Constraint::Length(12),
             Constraint::Min(16),
             Constraint::Length(5),
         ],
@@ -443,6 +449,7 @@ fn sandboxes(f: &mut Frame, app: &App, area: Rect) {
             "CPU",
             "MEMORY",
             "PORTS",
+            "POLICY",
             "WORKSPACE",
             "AGE",
         ])
@@ -1327,9 +1334,18 @@ fn details(f: &mut Frame, app: &App, area: Rect, v: &DetailsView) {
     let mut lines: Vec<Line> = Vec::new();
     match (app.inspection(), app.details_error()) {
         (Some(i), _) => {
-            let label_w = 14;
+            let all = sections(i, crate::unix_now());
+            // Wide enough for the longest label (a secret's service name
+            // can be long) and two spaces before its value.
+            let label_w = all
+                .iter()
+                .flat_map(|s| s.rows.iter().map(|(k, _)| k.chars().count()))
+                .max()
+                .unwrap_or(0)
+                .max(12)
+                + 2;
             let picked = app.port_selected();
-            for (n, sec) in sections(i, crate::unix_now()).into_iter().enumerate() {
+            for (n, sec) in all.into_iter().enumerate() {
                 if n > 0 {
                     lines.push(Line::raw(""));
                 }
@@ -1973,10 +1989,9 @@ mod tests {
     #[test]
     fn the_sandbox_list_shows_state_usage_and_a_dash_without_stats() {
         let mut app = App::new("/".into());
-        app.set_sandboxes(vec![
-            sandbox("1", "app-claude", State::Running),
-            sandbox("2", "old-codex", State::Stopped),
-        ]);
+        let mut with_policy = sandbox("1", "app-claude", State::Running);
+        with_policy.policy = "balanced".into();
+        app.set_sandboxes(vec![with_policy, sandbox("2", "old-codex", State::Stopped)]);
         let g = |busy, total| GuestStats {
             cpu_busy_ticks: busy,
             cpu_total_ticks: total,
@@ -1994,6 +2009,13 @@ mod tests {
         assert!(out.contains("stopped"), "{out}");
         assert!(out.contains("— / 2.0G"), "{out}");
         assert!(out.contains("NAME") && out.contains("WORKSPACE"), "{out}");
+        assert!(out.contains("POLICY"), "{out}");
+        let row = |name: &str| out.lines().find(|l| l.contains(name)).unwrap().to_owned();
+        assert!(row("app-claude").contains("balanced"), "{out}");
+        assert!(
+            row("old-codex").contains("none"),
+            "no policy, no network: {out}"
+        );
         assert!(out.contains("1 running · 2 total"), "{out}");
     }
 
@@ -2441,14 +2463,24 @@ mod tests {
         let mut app = App::new("/".into());
         app.set_sandboxes(vec![sandbox("1", "app-claude", State::Running)]);
         app.set_secrets(sbx_proto::v1::ListSecretsResponse {
-            secrets: vec![StoredSecret {
-                sandbox_id: "1".into(),
-                sandbox_name: "app-claude".into(),
-                service: "github".into(),
-                hosts: vec!["api.github.com".into()],
-                env: vec!["GH_TOKEN".into()],
-                ..Default::default()
-            }],
+            secrets: vec![
+                StoredSecret {
+                    sandbox_id: "1".into(),
+                    sandbox_name: "app-claude".into(),
+                    service: "github".into(),
+                    hosts: vec!["api.github.com".into()],
+                    env: vec!["GH_TOKEN".into()],
+                    ..Default::default()
+                },
+                StoredSecret {
+                    sandbox_id: "1".into(),
+                    sandbox_name: "app-claude".into(),
+                    service: "custom:DIGIN_API_TOKEN".into(),
+                    hosts: vec!["digin.test".into()],
+                    env: vec!["DIGIN_API_TOKEN".into()],
+                    ..Default::default()
+                },
+            ],
             services: Vec::new(),
         });
         app.modal = Modal::Details(DetailsView {
@@ -2481,6 +2513,8 @@ mod tests {
             "Secrets   changeable: Secrets tab",
             "balanced (built-in)",
             "this sandbox, env GH_TOKEN",
+            // A long service name keeps a gap before its value.
+            "custom:DIGIN_API_TOKEN  this sandbox, env DIGIN_API_TOKEN",
             "CPU now",
             "p publish",
         ] {

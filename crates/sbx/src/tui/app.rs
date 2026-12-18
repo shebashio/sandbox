@@ -665,6 +665,7 @@ impl App {
                 &s.template,
                 &s.workspace,
                 &ports.join(" "),
+                &s.policy,
             ],
         )
     }
@@ -3901,6 +3902,27 @@ mod tests {
         a.on_key(key(KeyCode::Esc), now);
         assert_eq!(a.filter(), "");
         assert!(a.selected().is_some());
+    }
+
+    #[test]
+    fn the_sandbox_filter_matches_the_policy() {
+        let now = Instant::now();
+        let mut strict = sb("1", "web", State::Stopped);
+        strict.policy = "strict".into();
+        let mut open = sb("2", "api", State::Stopped);
+        open.policy = "balanced".into();
+        let mut a = app_with(vec![strict, open]);
+        a.on_key(key(KeyCode::Char('/')), now);
+        for c in "strict".chars() {
+            a.on_key(key(KeyCode::Char(c)), now);
+        }
+        a.on_key(key(KeyCode::Enter), now);
+        let shown: Vec<&str> = a
+            .sandbox_rows()
+            .iter()
+            .map(|(_, s)| s.name.as_str())
+            .collect();
+        assert_eq!(shown, ["web"]);
     }
 
     #[test]
