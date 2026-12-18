@@ -207,6 +207,7 @@ did not allow. The full design is in [docs/design.md](docs/design.md).
 | 🛠️ [Development](docs/development.md) | Build from source, tests, fuzzing, releasing, re-recording this demo |
 | 📐 [Design](docs/design.md) | Architecture and the reasoning behind it |
 | 🌐 [Web API](docs/web-api.md) | The HTTP, SSE and WebSocket API behind `sbx web` |
+| 🏢 [Hosting](docs/hosting.md) | Run the service for others: per-user tenants behind Cloudflare Access |
 
 ---
 

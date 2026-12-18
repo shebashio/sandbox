@@ -1,0 +1,50 @@
+# The hosted control plane (docs/hosting.md): the web UI and API on
+# loopback, behind cloudflared and Cloudflare Access.
+[Unit]
+Description=SHE BASH Sandbox hosted control plane
+Documentation=https://github.com/shebashio/sandbox/blob/main/docs/hosting.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sbx-api
+Group=sbx-api
+EnvironmentFile=/etc/sbx/sbx-api.env
+ExecStart=/usr/bin/sbx-api serve
+Restart=on-failure
+RestartSec=2
+StateDirectory=sbx-api
+StateDirectoryMode=0700
+UMask=0077
+
+# Hardening: an unprivileged network service that reads its own state and
+# connects to the tenants' sockets.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

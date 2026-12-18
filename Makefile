@@ -59,7 +59,7 @@ pkg: ## Release tarball, .pkg and Homebrew formula into target/dist (needs `make
 	scripts/package.sh
 
 .PHONY: linux-packages
-linux-packages: ## Linux only: tarball, .deb and .rpm for this arch into target/dist (needs the guest, cargo-deb, cargo-generate-rpm, make web)
+linux-packages: ## Linux only: tarball, .deb and .rpm (and the server .deb and .rpm) for this arch into target/dist (needs the guest, cargo-deb, cargo-generate-rpm, make web)
 	scripts/package-linux.sh
 
 guest: ## Build the guest kernel, builder disk and init (Docker) for ARCH=arm64|x86_64 (default: host)

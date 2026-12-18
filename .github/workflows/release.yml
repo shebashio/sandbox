@@ -188,7 +188,8 @@ jobs:
 
   # Linux (scripts/package-linux.sh): per arch, a tarball with install.sh, a
   # .deb (cargo-deb) and an .rpm (cargo-generate-rpm), each bundling the
-  # pinned cloud-hypervisor and virtiofsd (scripts/fetch-vmm.sh). Built
+  # pinned cloud-hypervisor and virtiofsd (scripts/fetch-vmm.sh), and the
+  # hosted service's shebash-sbx-server .deb and .rpm (docs/hosting.md). Built
   # natively on Ubuntu 22.04 so the binaries need glibc 2.34 at most (the
   # script checks). Takes the guest for its arch from the guest job's
   # `guest-x86_64` / `guest-arm64` artifact: kernel (vmlinux or Image),
@@ -295,7 +296,7 @@ jobs:
           shopt -s nullglob
           pkgs=(dist/*.pkg)
           flags=()
-          notes="Draft: review, then publish. Copy sbx.rb into the Homebrew tap after publishing. Linux: .deb, .rpm and tarball for x86_64 and aarch64 (docs/linux.md)."
+          notes="Draft: review, then publish. Copy sbx.rb into the Homebrew tap after publishing. Linux: .deb, .rpm and tarball for x86_64 and aarch64 (docs/linux.md); the hosted service: shebash-sbx-server .deb and .rpm (docs/hosting.md)."
           if (( ${#pkgs[@]} == 0 )); then
             flags+=(--prerelease)
             notes="Ad hoc signed prerelease: install with brew tap shebashio/tap, brew trust --formula shebashio/tap/sbx, brew install shebashio/tap/sbx (no .pkg until Developer ID signing). ${notes}"

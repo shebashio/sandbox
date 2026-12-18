@@ -236,7 +236,7 @@ within a quota your admin sets. There a workspace is a fresh folder for
 the sandbox, optionally cloned from an `https://` repository; host folders,
 extra mounts and published ports are not offered. Admins also get an Admin
 page for tenants, quotas, suspension and usage. Running the service is in
-[design §11](design.md#11-hosted-v2).
+[hosting.md](hosting.md).
 
 A binary built without the UI (plain `cargo build`, without `make web`
 first) serves a page saying so; release packages always carry it.
