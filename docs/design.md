@@ -146,6 +146,15 @@ connections through the gateway are reset.
 
 - **Kernel**: upstream LTS, minimal virtio-only config (arm64 first, x86_64 for
   Linux hosts). We publish the config and a source offer (GPL-2.0).
+  *As built (LAB-27):* `guest/kernel/sbx.config` holds the common options and
+  `sbx-arm64.config` / `sbx-x86_64.config` the per-arch ones, applied
+  together on `allnoconfig`. arm64 is gcc-built `Image` for
+  Virtualization.framework; x86_64 is the uncompressed ELF `vmlinux` that
+  Cloud Hypervisor boots through its PVH entry note (PVH, KVM guest, ACPI,
+  PCI MMCONFIG, 8250 serial for early debugging), cross-compiled with
+  clang/lld so an arm64 Mac builds it natively. The builder disk is the
+  guest-arch wolfi-base with e2fsprogs installed by `apk --root --arch` from
+  the build host, so neither arch needs emulation.
 - **`sbx-init`** is injected into every root disk at `/.sbx/sbx-init` and booted
   with `init=/.sbx/sbx-init`: a directory of its own, so no image layout
   (merged `/usr`, a symlinked `/sbin`) can redirect it. No systemd in the guest.
@@ -473,7 +482,7 @@ daemon or eBPF toolchain in the guest:
 - *Exec*: Linux audit over `NETLINK_AUDIT`. The kernel cmdline carries
   `audit=1 audit_backlog_limit=8192`; at boot sbx-init registers as the audit
   daemon, sets failure to printk (an overloaded queue never panics the guest),
-  adds one rule (`always,exit arch=aarch64 -S execve,execveat`) and locks the
+  adds one rule (`always,exit arch=<guest> -S execve,execveat`) and locks the
   configuration (`enabled=2`) until reboot, so root in the guest cannot
   remove the rule or turn audit off, and as PID 1 its registration cannot be
   taken. The kernel captures argv, cwd, exe, uid and pids synchronously at

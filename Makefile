@@ -10,6 +10,14 @@ PREFIX ?= $(HOME)/.local
 BINDIR := $(PREFIX)/bin
 INSTALL_BINS := sbx sbxd git-remote-sbx
 
+# Guest architecture for `make guest` / `make guest-install`: arm64 or x86_64,
+# default the build host's. The host's own architecture builds into
+# target/guest, another into target/guest-<arch> (guest/build.sh).
+HOST_GUEST_ARCH := $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,x86_64)
+ARCH ?= $(HOST_GUEST_ARCH)
+GUEST_DIR := target/guest$(if $(filter $(HOST_GUEST_ARCH),$(ARCH)),,-$(ARCH))
+GUEST_KERNEL := $(if $(filter x86_64,$(ARCH)),vmlinux,Image)
+
 .PHONY: help build sbx sbxd install install-daemon pkg guest guest-install test lint deny smoke smoke-agent demo fuzz clean-guest template-lock template-scan
 
 help: ## Show targets
@@ -44,13 +52,14 @@ install-daemon: install ## make install, then restart sbxd from there (running s
 pkg: ## Release tarball, .pkg and Homebrew formula into target/dist (needs `make guest`)
 	scripts/package.sh
 
-guest: ## Build the guest kernel and root disk (Docker) into target/guest
-	guest/build.sh
+guest: ## Build the guest kernel, builder disk and init (Docker) for ARCH=arm64|x86_64 (default: host)
+	guest/build.sh "$(ARCH)"
 
-guest-install: ## Copy the guest kernel, builder disk and init into $SBX_HOME/guest
+guest-install: ## Copy the ARCH guest kernel, builder disk and init into $SBX_HOME/guest
+	@case "$(ARCH)" in arm64|x86_64) ;; *) echo "ARCH must be arm64 or x86_64, not '$(ARCH)'" >&2; exit 2;; esac
 	install -d -m 700 "$(SBX_HOME)" "$(SBX_HOME)/guest"
-	install -m 600 target/guest/Image target/guest/builder.img target/guest/sbx-init "$(SBX_HOME)/guest/"
-	@echo "installed guest into $(SBX_HOME)/guest"
+	install -m 600 $(GUEST_DIR)/$(GUEST_KERNEL) $(GUEST_DIR)/builder.img $(GUEST_DIR)/sbx-init "$(SBX_HOME)/guest/"
+	@echo "installed the $(ARCH) guest into $(SBX_HOME)/guest"
 
 test: ## Unit and integration tests (no VM)
 	cargo test --workspace
@@ -59,6 +68,7 @@ lint: ## fmt, clippy (host and guest targets)
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy -p sbx-init --target aarch64-unknown-linux-musl --all-targets -- -D warnings
+	cargo clippy -p sbx-init --target x86_64-unknown-linux-musl --all-targets -- -D warnings
 	cargo clippy -p sbx-gateway --features fuzzing --all-targets -- -D warnings
 
 deny: ## Licences, advisories, sources
@@ -91,5 +101,5 @@ template-lock: ## Re-pin a template to the newest Wolfi packages (TEMPLATE=base)
 template-scan: ## Build a template from its lockfile and Trivy-scan it (TEMPLATE=base)
 	scripts/template.sh scan $(TEMPLATE)
 
-clean-guest: ## Remove built guest assets
-	rm -rf target/guest
+clean-guest: ## Remove built guest assets (every architecture)
+	rm -rf target/guest target/guest-*

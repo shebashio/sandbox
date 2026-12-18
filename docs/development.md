@@ -54,6 +54,20 @@ make guest-install  # copy them into ~/Library/Application Support/sbx/guest
 make build          # build sbx and sbxd; sign sbxd with the virtualization entitlement
 ```
 
+`make guest` builds for the build host's architecture unless given
+`ARCH=arm64|x86_64` (`guest/build.sh [arch]` is the same). The host's own
+architecture goes to `target/guest`, which `guest-install`, `make pkg` and
+the smoke scripts read; the other one to `target/guest-<arch>`. The kernel is
+`Image` on arm64 (Virtualization.framework) and `vmlinux` on x86_64 (an ELF
+with a PVH entry, for Cloud Hypervisor on Linux hosts). Neither needs
+emulation: on an arm64 Mac the x86_64 kernel is cross-compiled with
+clang/lld and the builder disk is assembled with `apk --root --arch`.
+`make guest-install ARCH=…` installs that architecture's files.
+
+```bash
+make guest ARCH=x86_64   # target/guest-x86_64/{vmlinux,kernel.config,builder.img,sbx-init}
+```
+
 To use your build day to day, install it at a stable path and run sbxd from
 there under launchd:
 
