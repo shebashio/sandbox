@@ -2212,3 +2212,222 @@ async fn stop_saves_the_vm_and_start_resumes_it_once() {
     assert!(!state.exists());
     h.shutdown().await;
 }
+
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+const YEAR: std::time::Duration = std::time::Duration::from_secs(365 * 86_400);
+
+#[tokio::test]
+async fn an_idle_sandbox_is_saved_and_stopped_and_resumes() {
+    use std::time::Instant;
+    let mut h = harness_with(FakeDriver::new().with_save_state()).await;
+    let mut req = h.create_req();
+    req.idle_stop = "30m".into();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    assert_eq!(
+        (s.idle_stop.as_str(), s.idle_stop_secs, s.idle_stop_at_unix),
+        ("30m", 1800, 0),
+        "no countdown while stopped"
+    );
+    let started = Instant::now();
+    let v = c
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let left = v.idle_stop_at_unix - sbx::unix_now();
+    assert!((1790..=1800).contains(&left), "{left}");
+    let i = sbx::inspect::gather(&mut h.client, &s.name).await.unwrap();
+    let text = sbx::inspect::table(&i, sbx::unix_now());
+    assert!(
+        text.lines()
+            .any(|l| l.trim_start().starts_with("Idle stop") && l.contains("after 30m; stops in ")),
+        "{text}"
+    );
+    assert_eq!(sbx::inspect::json(&i)["idle_stop"]["period_secs"], 1800);
+
+    // Idle, but not for the whole period yet.
+    assert!(h.daemon.check_idle(started + 29 * MINUTE).await.is_empty());
+    let c = &mut h.client.sandboxes;
+    let get = |id: &str| GetRequest {
+        sandbox: id.to_owned(),
+    };
+    let v = c.get(get(&s.id)).await.unwrap().into_inner();
+    assert_eq!(v.state, i32::from(State::Running));
+
+    // Idle for the whole period: saved and stopped, as `sbx stop` would.
+    assert_eq!(
+        h.daemon.check_idle(Instant::now() + 31 * MINUTE).await,
+        std::slice::from_ref(&s.id)
+    );
+    let v = c.get(get(&s.id)).await.unwrap().into_inner();
+    assert_eq!(v.state, i32::from(State::Stopped));
+    assert!(h.paths.sandbox_dir(&s.id).join("vm.state").is_file());
+    assert!(
+        h.daemon.check_idle(Instant::now() + YEAR).await.is_empty(),
+        "a stopped sandbox is left alone"
+    );
+
+    // The next start resumes it.
+    h.driver.forget_prepared(&s.id);
+    let v = c
+        .start(StartRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(v.state, i32::from(State::Running));
+    assert!(h.driver.prepared(&s.id).is_none(), "booted, not resumed");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_sandbox_in_use_is_not_stopped() {
+    use sbx_proto::v1::SetIdleStopRequest;
+    use std::time::Instant;
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    assert_eq!((s.idle_stop.as_str(), s.idle_stop_secs), ("", 0));
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        h.daemon.check_idle(Instant::now() + YEAR).await.is_empty(),
+        "off unless asked for"
+    );
+
+    let v = c
+        .set_idle_stop(SetIdleStopRequest {
+            sandbox: s.name.clone(),
+            idle_stop: "30m".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((v.idle_stop.as_str(), v.idle_stop_secs), ("30m", 1800));
+    let err = c
+        .set_idle_stop(SetIdleStopRequest {
+            sandbox: s.name.clone(),
+            idle_stop: "soon".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // An attached session: the exec stream stays open until its input ends.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(ExecInput {
+        input: Some(Input::Start(ExecStart {
+            sandbox: s.id.clone(),
+            argv: vec!["sleep".into(), "infinity".into()],
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut out = c
+        .exec(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        out.message().await.unwrap().unwrap().output,
+        Some(Output::Started(_))
+    ));
+    let later = Instant::now() + 120 * MINUTE;
+    assert!(
+        h.daemon.check_idle(later).await.is_empty(),
+        "stopped with a session open"
+    );
+    let v = c
+        .get(GetRequest {
+            sandbox: s.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(v.state, i32::from(State::Running));
+    assert_eq!(v.idle_stop_at_unix, 0);
+    assert!(
+        sbx::idle::describe(&v, sbx::unix_now()).ends_with("in use (a session is open)"),
+        "{v:?}"
+    );
+
+    // The session ends. It was in use at the last check, so the period
+    // counts from there.
+    tx.send(ExecInput {
+        input: Some(Input::StdinEof(true)),
+    })
+    .await
+    .unwrap();
+    while out.message().await.unwrap().is_some() {}
+    drop((out, tx));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while h.daemon.idle.activity.in_session(&s.id) {
+        assert!(Instant::now() < deadline, "the session never ended");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(h.daemon.check_idle(later + 29 * MINUTE).await.is_empty());
+    assert_eq!(
+        h.daemon.check_idle(later + 31 * MINUTE).await,
+        std::slice::from_ref(&s.id)
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn off_never_stops_and_overrides_the_daemon_default() {
+    use sbxd::daemon::CreateSpec;
+    use std::time::Instant;
+    let home = tempfile::tempdir().unwrap();
+    let paths = sbxd::paths::Paths::new(home.path().join("h"), Some(home.path().join("guest")));
+    paths.ensure().unwrap();
+    std::fs::create_dir_all(&paths.guest).unwrap();
+    std::fs::write(paths.kernel(), b"k").unwrap();
+    let d = daemon(&paths).with_idle_stop_default(Some(10 * MINUTE));
+    let (ws_default, ws_off) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let spec = |ws: &tempfile::TempDir, idle_stop: &str| CreateSpec {
+        workspace: ws.path().to_string_lossy().into_owned(),
+        idle_stop: idle_stop.into(),
+        ..Default::default()
+    };
+    let bad = d.create(spec(&ws_default, "5s")).await.unwrap_err();
+    assert!(matches!(bad, sbxd::daemon::Error::Invalid(_)), "{bad}");
+    let follows = d.create(spec(&ws_default, "")).await.unwrap().record.id;
+    let off = d.create(spec(&ws_off, "off")).await.unwrap().record.id;
+    for id in [&follows, &off] {
+        d.start(id).await.unwrap();
+    }
+
+    let stopped = d.check_idle(Instant::now() + 11 * MINUTE).await;
+    assert_eq!(
+        stopped,
+        std::slice::from_ref(&follows),
+        "the default applies"
+    );
+    assert_eq!(
+        d.get(&off).await.unwrap().status,
+        sbx_driver::VmStatus::Running
+    );
+    assert!(
+        d.check_idle(Instant::now() + YEAR).await.is_empty(),
+        "off never stops"
+    );
+
+    // Turned off later, the other is not stopped either, and the setting
+    // is kept in its record.
+    d.start(&follows).await.unwrap();
+    d.set_idle_stop(&follows, "off").await.unwrap();
+    assert!(d.check_idle(Instant::now() + YEAR).await.is_empty());
+    let json = std::fs::read_to_string(&paths.state_file).unwrap();
+    assert_eq!(json.matches("\"idle_stop\": \"off\"").count(), 2, "{json}");
+    assert!(d.set_idle_stop(&follows, "").await.is_err());
+    d.stop_all().await;
+}

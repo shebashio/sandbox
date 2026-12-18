@@ -216,6 +216,7 @@ pub fn sections(i: &Inspection, now: i64) -> Vec<Section> {
                     "—".into()
                 },
             ),
+            row("Idle stop", crate::idle::describe(s, now)),
         ],
     };
 
@@ -424,6 +425,11 @@ pub fn json(i: &Inspection) -> serde_json::Value {
             "read_only": m.read_only,
         })).collect::<Vec<_>>(),
         "ports": s.ports.iter().map(port_json).collect::<Vec<_>>(),
+        "idle_stop": {
+            "setting": null_if_empty(&s.idle_stop),
+            "period_secs": s.idle_stop_secs,
+            "stops_at_unix": (s.idle_stop_at_unix > 0).then_some(s.idle_stop_at_unix),
+        },
         "network": {
             "policy": null_if_empty(&i.policy),
             "builtin": i.builtin,

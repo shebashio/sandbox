@@ -27,6 +27,8 @@ service Sandboxes {
   // answers in time. Sandboxes that are stopped, or whose guest is too old
   // to report them, are left out.
   rpc Stats(SandboxStatsRequest) returns (SandboxStatsResponse);
+  // Change a sandbox's idle auto-stop setting. Its idle clock starts over.
+  rpc SetIdleStop(SetIdleStopRequest) returns (Sandbox);
 }
 
 service System {
@@ -68,6 +70,15 @@ message Sandbox {
   string image = 14;
   // The egress policy it uses now; empty when there is none.
   string policy = 15;
+  // Idle auto-stop, as the sandbox has it set: empty to follow the
+  // daemon's default, "off", or a duration such as "30m".
+  string idle_stop = 20;
+  // The idle period in force, after the daemon's default, in seconds; 0
+  // when it is never stopped for being idle.
+  uint64 idle_stop_secs = 21;
+  // While it runs with an idle period and no session is open: when it will
+  // be saved and stopped if it stays idle (Unix seconds). 0 otherwise.
+  int64 idle_stop_at_unix = 22;
 }
 
 // A host TCP port forwarded to a port in the sandbox.
@@ -128,6 +139,9 @@ message CreateRequest {
   // The egress policy it uses; empty for the default. Ignored when it
   // already exists (use Policies.UsePolicy).
   string policy = 9;
+  // Idle auto-stop: a duration such as "30m", or "off"; empty follows the
+  // daemon's default. Ignored when it already exists (use SetIdleStop).
+  string idle_stop = 10;
 }
 
 message GetRequest {
@@ -183,4 +197,12 @@ message Check {
   string name = 1;
   bool ok = 2;
   string detail = 3;
+}
+
+message SetIdleStopRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+  // A duration such as "30m" or "2h", "off", or "default" to follow the
+  // daemon's default.
+  string idle_stop = 2;
 }

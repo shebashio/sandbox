@@ -9,6 +9,7 @@ pub mod connlog;
 pub mod custom_secrets;
 pub mod daemon;
 pub mod guest;
+pub mod idle;
 pub mod paths;
 pub mod policy;
 pub mod ports;

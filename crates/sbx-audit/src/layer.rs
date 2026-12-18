@@ -52,6 +52,8 @@ pub const AUDITED: &[&str] = &[
     "gateway.inbound",
     "gateway.intercept",
     "gateway.secret",
+    "sandbox.idle_stop",
+    "sandbox.idle_setting",
 ];
 
 fn candidate(meta: &Metadata<'_>) -> bool {
