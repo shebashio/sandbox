@@ -27,12 +27,17 @@ use sbx_proto::v1::{
     policies_server::Policies, remove_rules_request, use_policy_request,
 };
 use sbx_proto::v1::{
+    Checkpoint as CheckpointMsg, CheckpointRequest, CreateCheckpointRequest,
+    ListCheckpointsResponse,
+};
+use sbx_proto::v1::{
     ListSecretsRequest, ListSecretsResponse, RemoveSecretRequest, RemoveSecretResponse,
     ServiceInfo, SetCustomSecretRequest, SetCustomSecretResponse, SetSecretRequest,
     SetSecretResponse, StoredSecret, secrets_server::Secrets,
 };
 use tokio::sync::broadcast;
 
+use crate::checkpoints;
 use crate::connlog::Entry;
 use crate::daemon::{CreateSpec, Daemon, Error, PortState, PortView, View};
 
@@ -370,6 +375,45 @@ impl Sandboxes for Api {
         let r = req.into_inner();
         let v = self.d.set_idle_stop(&r.sandbox, &r.idle_stop).await?;
         Ok(Response::new(self.sandbox(v)))
+    }
+
+    async fn create_checkpoint(
+        &self,
+        req: Request<CreateCheckpointRequest>,
+    ) -> Result<Response<CheckpointMsg>, Status> {
+        let r = req.into_inner();
+        let (rec, cp) = self.d.checkpoint(&r.sandbox, &r.label).await?;
+        Ok(Response::new(checkpoints::to_proto(&rec, cp)))
+    }
+
+    async fn list_checkpoints(
+        &self,
+        req: Request<GetRequest>,
+    ) -> Result<Response<ListCheckpointsResponse>, Status> {
+        let (rec, all) = self.d.checkpoints(&req.into_inner().sandbox).await?;
+        let checkpoints = all
+            .into_iter()
+            .map(|cp| checkpoints::to_proto(&rec, cp))
+            .collect();
+        Ok(Response::new(ListCheckpointsResponse { checkpoints }))
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        req: Request<CheckpointRequest>,
+    ) -> Result<Response<CheckpointMsg>, Status> {
+        let r = req.into_inner();
+        let (rec, cp) = self.d.restore_checkpoint(&r.sandbox, &r.checkpoint).await?;
+        Ok(Response::new(checkpoints::to_proto(&rec, cp)))
+    }
+
+    async fn remove_checkpoint(
+        &self,
+        req: Request<CheckpointRequest>,
+    ) -> Result<Response<CheckpointMsg>, Status> {
+        let r = req.into_inner();
+        let (rec, cp) = self.d.remove_checkpoint(&r.sandbox, &r.checkpoint).await?;
+        Ok(Response::new(checkpoints::to_proto(&rec, cp)))
     }
 }
 

@@ -151,6 +151,7 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | Open a shell | `sbx shell myapp-claude` |
 | Pause and resume | `sbx stop myapp-claude` · `sbx start myapp-claude` |
 | Stop it when idle (saved; resumes on next start) | `sbx idle myapp-claude 30m` |
+| Snapshot it, roll it back | `sbx checkpoint myapp-claude before-refactor` · `sbx restore myapp-claude before-refactor` |
 | Throw it away | `sbx rm --force myapp-claude` |
 | Open a dev server port | `sbx port publish myapp-claude 3000` |
 | Copy a policy to edit, make it the default | `sbx policy create mine --from balanced` · `sbx policy use mine --default` |

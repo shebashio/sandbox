@@ -64,6 +64,9 @@ pub const AUDITED: &[&str] = &[
     "guest.activity_unavailable",
     "sandbox.idle_stop",
     "sandbox.idle_setting",
+    "sandbox.checkpoint",
+    "sandbox.restore",
+    "sandbox.checkpoint_remove",
 ];
 
 fn candidate(meta: &Metadata<'_>) -> bool {

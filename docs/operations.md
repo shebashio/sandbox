@@ -25,8 +25,8 @@ When something goes wrong, start here.
 
 State lives in `$SBX_HOME` (default `~/Library/Application Support/sbx`):
 `sandboxes.json` (records, `0600`), `sandboxes/<id>/` (root disk clone,
-console log, state disk `state.img`, `machine-id`, and while stopped the saved
-VM `vm.state` + `vm.state.spec`), `images/blobs/sha256/` (pulled layers),
+console log, state disk `state.img`, `machine-id`, while stopped the saved
+VM `vm.state` + `vm.state.spec`, and `checkpoints/<id>/`), `images/blobs/sha256/` (pulled layers),
 `templates/<key>.img` and `templates/state-<format>.img` (template disks and
 the empty state disk; safe to delete, rebuilt on next use), `guest/` (kernel,
 builder disk, sbx-init), `audit/` (the audit log; never deleted by sbxd).

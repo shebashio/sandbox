@@ -36,6 +36,19 @@ service Sandboxes {
   rpc Upgrade(UpgradeRequest) returns (Sandbox);
   // Change a sandbox's idle auto-stop setting. Its idle clock starts over.
   rpc SetIdleStop(SetIdleStopRequest) returns (Sandbox);
+
+  // Checkpoints: copy-on-write snapshots of a stopped sandbox's disks, and
+  // of its saved VM when it has one. Kept in the sandbox's directory and
+  // removed with it. Create and restore refuse a sandbox that is not
+  // stopped.
+  rpc CreateCheckpoint(CreateCheckpointRequest) returns (Checkpoint);
+  // A sandbox's checkpoints, oldest first.
+  rpc ListCheckpoints(GetRequest) returns (ListCheckpointsResponse);
+  // Replace a stopped sandbox's disks (and saved VM) with a checkpoint's.
+  // The checkpoint stays, to be restored again.
+  rpc RestoreCheckpoint(CheckpointRequest) returns (Checkpoint);
+  // Delete a checkpoint; returns the one deleted.
+  rpc RemoveCheckpoint(CheckpointRequest) returns (Checkpoint);
 }
 
 service System {
@@ -230,4 +243,38 @@ message SetIdleStopRequest {
   // A duration such as "30m" or "2h", "off", or "default" to follow the
   // daemon's default.
   string idle_stop = 2;
+}
+
+// A snapshot of a sandbox's disks (see Sandboxes.CreateCheckpoint).
+message Checkpoint {
+  // Made by sbxd: 8 lowercase hex digits.
+  string id = 1;
+  // Free text given when it was made; may be empty.
+  string label = 2;
+  int64 created_at_unix = 3;
+  // Bytes its files take on disk. Clones share blocks with the sandbox's
+  // disks, so the space it really costs is at most this.
+  uint64 size_bytes = 4;
+  // It holds a saved VM: the first start after restoring it resumes.
+  bool vm_state = 5;
+  string sandbox_id = 6;
+  string sandbox_name = 7;
+}
+
+message CreateCheckpointRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+  // Optional; at most 200 characters, no control characters.
+  string label = 2;
+}
+
+message CheckpointRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+  // Checkpoint id, its label, or a unique id prefix.
+  string checkpoint = 2;
+}
+
+message ListCheckpointsResponse {
+  repeated Checkpoint checkpoints = 1;
 }
