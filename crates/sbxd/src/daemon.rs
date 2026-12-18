@@ -35,8 +35,8 @@ const MIN_MEMORY_MIB: u64 = 256;
 const MAX_MEMORY_MIB: u64 = 64 * 1024;
 
 /// Per-sandbox disk files, inside the sandbox's directory.
-const ROOT_DISK: &str = "root.img";
-const STATE_DISK: &str = "state.img";
+pub(crate) const ROOT_DISK: &str = "root.img";
+pub(crate) const STATE_DISK: &str = "state.img";
 /// The sandbox's own CA (see `secrets`), inside its directory. The key
 /// never leaves the host.
 const CA_CERT: &str = "ca.pem";
@@ -59,10 +59,10 @@ pub const CA_ENV: [(&str, &str); 5] = [
 
 /// A stopped sandbox's saved VM (memory and devices, for fast resume), and
 /// the fingerprint of the VM spec it was saved with.
-const VM_STATE: &str = "vm.state";
+pub(crate) const VM_STATE: &str = "vm.state";
 /// The VM's platform identity (see `VmSpec::machine_id`).
 const MACHINE_ID: &str = "machine-id";
-const VM_STATE_SPEC: &str = "vm.state.spec";
+pub(crate) const VM_STATE_SPEC: &str = "vm.state.spec";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -175,6 +175,9 @@ pub struct CreateSpec {
     /// The egress policy to give it; empty for the default. Ignored when
     /// it already exists.
     pub policy: String,
+    /// Idle auto-stop (see [`crate::idle::Setting::parse`]); empty for the
+    /// default. Ignored when it already exists.
+    pub idle_stop: String,
 }
 
 #[derive(Debug)]
@@ -190,7 +193,9 @@ pub struct Daemon {
     pub activity: Arc<ActivityLog>,
     /// Console pumps and log followers, for `sbx logs`.
     pub logs: Arc<crate::logs::Logs>,
-    store: Store,
+    /// Idle auto-stop: what each sandbox was last used for, and the default.
+    pub idle: crate::idle::Idle,
+    pub(crate) store: Store,
     /// The egress gateway and port listeners of each running sandbox.
     running: Mutex<HashMap<String, Running>>,
     upstream: Arc<dyn Upstream>,
@@ -281,7 +286,7 @@ pub fn cmdline(id: &str, hostname: &str, rw: bool) -> String {
     )
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
@@ -311,6 +316,7 @@ impl Daemon {
             connlog: Arc::new(ConnLog::default()),
             activity: Arc::new(ActivityLog::default()),
             logs: Arc::default(),
+            idle: crate::idle::Idle::default(),
             store,
             running: Mutex::new(HashMap::new()),
             upstream: Arc::new(HostNetwork),
@@ -415,7 +421,7 @@ impl Daemon {
                 sandbox: rec.id.clone(),
                 policy: self.policy.clone(),
                 upstream: self.upstream.clone(),
-                events: self.connlog.clone(),
+                events: self.idle.events(self.connlog.clone()),
                 interception: Some(sbx_gateway::Interception {
                     credentials: self.credentials(),
                     authority: Arc::new(authority),
@@ -429,7 +435,7 @@ impl Daemon {
         self.live().remove(&rec.id);
         let mut listeners = Vec::new();
         for port in &rec.ports {
-            let l = listen(*port, dialer.clone(), &rec.id).await;
+            let l = listen(*port, dialer.clone(), &rec.id, &self.idle.activity).await;
             if let Err(why) = &l.state {
                 warn!(event = "port.unavailable", sandbox = %rec.id, port = %port.display(None), error = %why);
             }
@@ -531,7 +537,7 @@ impl Daemon {
         if let Some(dialer) = dialer {
             let mut bound = Vec::new();
             for port in &new {
-                let l = listen(*port, dialer.clone(), &rec.id).await;
+                let l = listen(*port, dialer.clone(), &rec.id, &self.idle.activity).await;
                 if let Err(why) = &l.state {
                     // Dropping what was bound releases it.
                     return Err(Error::Unavailable(why.clone()));
@@ -608,7 +614,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn lock_for(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
         locks.entry(id.to_owned()).or_default().clone()
     }
@@ -704,6 +710,11 @@ impl Daemon {
                 req.policy
             )));
         };
+        let idle_stop = if req.idle_stop.is_empty() {
+            crate::idle::Setting::Default
+        } else {
+            crate::idle::Setting::parse(&req.idle_stop).map_err(Error::Invalid)?
+        };
 
         let lock = self.lock_for(&id);
         let _guard = lock.lock().await;
@@ -793,6 +804,7 @@ impl Daemon {
             mounts,
             git_clone: req.git_clone,
             ports,
+            idle_stop,
         };
         self.check_ports(&id, &[], &record.ports)?;
         let dir = self.paths.sandbox_dir(&id);
@@ -871,6 +883,9 @@ impl Daemon {
             )));
         }
         self.start_monitor(&rec.id);
+        self.idle
+            .activity
+            .restart(&rec.id, std::time::Instant::now());
         info!(event = "sandbox.start", sandbox = %rec.id, mode, ms = started.elapsed().as_millis() as u64);
         Ok(self.view(rec).await)
     }
@@ -996,7 +1011,7 @@ impl Daemon {
 
     /// Stops a sandbox: with `force`, pulls the plug; otherwise saves its VM
     /// for a fast resume where the driver can, else shuts the guest down.
-    async fn stop_locked(&self, id: &str, force: bool) -> Result<()> {
+    pub(crate) async fn stop_locked(&self, id: &str, force: bool) -> Result<()> {
         let mode = if force {
             if self.driver.status(id).await? == VmStatus::Stopped {
                 return Ok(());
@@ -1055,6 +1070,7 @@ impl Daemon {
         self.remove_sandbox_secrets(&rec.id).await;
         self.connlog.remove_sandbox(&rec.id);
         self.activity.remove_sandbox(&rec.id);
+        self.idle.activity.forget(&rec.id);
         info!(event = "sandbox.remove", sandbox = %rec.id);
         Ok(())
     }
@@ -1381,7 +1397,7 @@ fn vm_fingerprint(spec: &VmSpec) -> Result<String> {
 }
 
 /// Deletes a saved VM, if any.
-fn discard_saved(dir: &Path) {
+pub(crate) fn discard_saved(dir: &Path) {
     for f in [VM_STATE, VM_STATE_SPEC] {
         let _ = std::fs::remove_file(dir.join(f));
     }
@@ -1442,12 +1458,23 @@ fn platform_tls() -> Result<rustls::ClientConfig, rustls::Error> {
     )
 }
 
-async fn listen(port: Port, dialer: Dialer, sandbox: &str) -> Listener {
+async fn listen(
+    port: Port,
+    dialer: Dialer,
+    sandbox: &str,
+    activity: &Arc<crate::idle::Activity>,
+) -> Listener {
     let state = match tokio::net::TcpListener::bind((port.host_ip, port.host_port)).await {
         Ok(l) => match l.local_addr() {
             Ok(addr) => Ok((
                 addr,
-                Task(tokio::spawn(accept(l, dialer, port, sandbox.to_owned()))),
+                Task(tokio::spawn(accept(
+                    l,
+                    dialer,
+                    port,
+                    sandbox.to_owned(),
+                    activity.clone(),
+                ))),
             )),
             Err(e) => Err(format!("{}: {e}", port.display(None))),
         },
@@ -1459,10 +1486,18 @@ async fn listen(port: Port, dialer: Dialer, sandbox: &str) -> Listener {
     Listener { port, state }
 }
 
-async fn accept(listener: tokio::net::TcpListener, dialer: Dialer, port: Port, sandbox: String) {
+async fn accept(
+    listener: tokio::net::TcpListener,
+    dialer: Dialer,
+    port: Port,
+    sandbox: String,
+    activity: Arc<crate::idle::Activity>,
+) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                // Someone on the host is using the sandbox.
+                activity.touch(&sandbox, std::time::Instant::now());
                 let _ = stream.set_nodelay(true);
                 match dialer.forward(port.sandbox_port, Box::new(stream)) {
                     Ok(()) => {

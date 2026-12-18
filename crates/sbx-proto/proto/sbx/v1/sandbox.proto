@@ -39,6 +39,22 @@ service Sandboxes {
   // `follow`, new entries keep coming until the client goes away, the
   // sandbox is removed or sbxd stops.
   rpc Logs(SandboxLogsRequest) returns (stream SandboxLogEntry);
+
+  // Change a sandbox's idle auto-stop setting. Its idle clock starts over.
+  rpc SetIdleStop(SetIdleStopRequest) returns (Sandbox);
+
+  // Checkpoints: copy-on-write snapshots of a stopped sandbox's disks, and
+  // of its saved VM when it has one. Kept in the sandbox's directory and
+  // removed with it. Create and restore refuse a sandbox that is not
+  // stopped.
+  rpc CreateCheckpoint(CreateCheckpointRequest) returns (Checkpoint);
+  // A sandbox's checkpoints, oldest first.
+  rpc ListCheckpoints(GetRequest) returns (ListCheckpointsResponse);
+  // Replace a stopped sandbox's disks (and saved VM) with a checkpoint's.
+  // The checkpoint stays, to be restored again.
+  rpc RestoreCheckpoint(CheckpointRequest) returns (Checkpoint);
+  // Delete a checkpoint; returns the one deleted.
+  rpc RemoveCheckpoint(CheckpointRequest) returns (Checkpoint);
 }
 
 service System {
@@ -85,6 +101,15 @@ message Sandbox {
   // has it but its kernel refused it, empty when not running or not yet
   // connected.
   string monitor = 16;
+  // Idle auto-stop, as the sandbox has it set: empty to follow the
+  // daemon's default, "off", or a duration such as "30m".
+  string idle_stop = 20;
+  // The idle period in force, after the daemon's default, in seconds; 0
+  // when it is never stopped for being idle.
+  uint64 idle_stop_secs = 21;
+  // While it runs with an idle period and no session is open: when it will
+  // be saved and stopped if it stays idle (Unix seconds). 0 otherwise.
+  int64 idle_stop_at_unix = 22;
 }
 
 message SandboxActivityRequest {
@@ -158,6 +183,9 @@ message CreateRequest {
   // The egress policy it uses; empty for the default. Ignored when it
   // already exists (use Policies.UsePolicy).
   string policy = 9;
+  // Idle auto-stop: a duration such as "30m", or "off"; empty follows the
+  // daemon's default. Ignored when it already exists (use SetIdleStop).
+  string idle_stop = 10;
 }
 
 message GetRequest {
@@ -247,4 +275,46 @@ message SandboxLogEntry {
   string kind = 4;
   string level = 5;
   map<string, string> fields = 6;
+}
+
+message SetIdleStopRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+  // A duration such as "30m" or "2h", "off", or "default" to follow the
+  // daemon's default.
+  string idle_stop = 2;
+}
+
+// A snapshot of a sandbox's disks (see Sandboxes.CreateCheckpoint).
+message Checkpoint {
+  // Made by sbxd: 8 lowercase hex digits.
+  string id = 1;
+  // Free text given when it was made; may be empty.
+  string label = 2;
+  int64 created_at_unix = 3;
+  // Bytes its files take on disk. Clones share blocks with the sandbox's
+  // disks, so the space it really costs is at most this.
+  uint64 size_bytes = 4;
+  // It holds a saved VM: the first start after restoring it resumes.
+  bool vm_state = 5;
+  string sandbox_id = 6;
+  string sandbox_name = 7;
+}
+
+message CreateCheckpointRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+  // Optional; at most 200 characters, no control characters.
+  string label = 2;
+}
+
+message CheckpointRequest {
+  // Id, id prefix, or name.
+  string sandbox = 1;
+  // Checkpoint id, its label, or a unique id prefix.
+  string checkpoint = 2;
+}
+
+message ListCheckpointsResponse {
+  repeated Checkpoint checkpoints = 1;
 }

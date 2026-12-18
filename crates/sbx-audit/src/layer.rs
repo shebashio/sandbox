@@ -66,6 +66,11 @@ pub const AUDITED: &[&str] = &[
     // shown by `sbx logs` next to the sandbox's lifecycle.
     "gateway.stop",
     "port.unavailable",
+    "sandbox.idle_stop",
+    "sandbox.idle_setting",
+    "sandbox.checkpoint",
+    "sandbox.restore",
+    "sandbox.checkpoint_remove",
 ];
 
 fn candidate(meta: &Metadata<'_>) -> bool {

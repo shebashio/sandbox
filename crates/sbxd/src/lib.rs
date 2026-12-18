@@ -6,10 +6,12 @@
 pub mod activity;
 pub mod agents;
 pub mod api;
+pub mod checkpoints;
 pub mod connlog;
 pub mod custom_secrets;
 pub mod daemon;
 pub mod guest;
+pub mod idle;
 pub mod logs;
 pub mod paths;
 pub mod policy;

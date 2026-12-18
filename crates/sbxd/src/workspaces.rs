@@ -305,6 +305,7 @@ mod tests {
             }],
             git_clone: false,
             ports: Vec::new(),
+            idle_stop: Default::default(),
         };
         let s = shares(&rec);
         let req = guest_request(&rec, 501, 20);

@@ -65,6 +65,11 @@ enum Cmd {
         /// re-attaching (use `sbx policy use NAME --sandbox NAME`).
         #[arg(long)]
         policy: Option<String>,
+        /// Save and stop the sandbox after this long idle (`30m`, `2h`) or
+        /// `off` (default: the daemon's default). Applied when the sandbox
+        /// is created; ignored when re-attaching (use `sbx idle`).
+        #[arg(long, value_name = "PERIOD")]
+        idle_stop: Option<String>,
         /// Working directory in the sandbox (default: the primary workspace).
         #[arg(short = 'w', long)]
         workdir: Option<String>,
@@ -106,6 +111,11 @@ enum Cmd {
         #[arg(long, short)]
         force: bool,
     },
+    /// Snapshot a stopped sandbox's disks (and saved VM): `sbx checkpoint
+    /// NAME [LABEL]`; `ls` and `rm` manage them.
+    Checkpoint(sbx::checkpoint::CheckpointArgs),
+    /// Roll a stopped sandbox back to a checkpoint.
+    Restore(sbx::checkpoint::RestoreArgs),
     /// Run a command in a running sandbox.
     Exec {
         /// Allocate a terminal (default: when stdin and stdout are terminals).
@@ -163,6 +173,13 @@ enum Cmd {
     },
     /// Check that this machine can run sandboxes.
     Doctor,
+    /// Save and stop a sandbox once it has been idle this long (`30m`,
+    /// `2h`), `off`, or `default` (the daemon's); without one, show it.
+    Idle {
+        sandbox: String,
+        #[arg(value_name = "PERIOD|off|default")]
+        setting: Option<String>,
+    },
 }
 
 /// Who runs a command, and where.
@@ -314,6 +331,7 @@ async fn run(cli: Cli) -> Result<i32> {
             memory,
             publish,
             policy,
+            idle_stop,
             workdir,
             command,
         } => {
@@ -334,6 +352,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     git_clone: clone,
                     publish: publish.clone(),
                     policy: policy.unwrap_or_default(),
+                    idle_stop: idle_stop.unwrap_or_default(),
                 })
                 .await
                 .map_err(status_error)?
@@ -460,10 +479,13 @@ async fn run(cli: Cli) -> Result<i32> {
             let session = session.session(Vec::new(), auto_tty());
             Ok(exec::run(&mut c.sandboxes, &sandbox, session).await?.code)
         }
+        Cmd::Checkpoint(args) => sbx::checkpoint::run(&mut c, args).await,
+        Cmd::Restore(args) => sbx::checkpoint::restore(&mut c, args).await,
         Cmd::Port { cmd } => sbx::ports::run(&mut c, cmd).await,
         Cmd::Policy { cmd } => sbx::policy::run(&mut c, cmd).await,
         Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
         Cmd::Logs(args) => sbx::logs::run(&mut c, args).await,
+        Cmd::Idle { sandbox, setting } => sbx::idle::run(&mut c, sandbox, setting).await,
         Cmd::Doctor | Cmd::Audit { .. } | Cmd::Daemon { .. } => unreachable!("handled above"),
     }
 }

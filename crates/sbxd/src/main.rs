@@ -57,6 +57,10 @@ struct Args {
     /// `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is set.
     #[arg(long, env = "SBX_OTLP_ENDPOINT", value_name = "URL")]
     otlp_endpoint: Option<String>,
+    /// Save and stop running sandboxes after this long idle (`30m`, `2h`),
+    /// unless a sandbox has its own setting (`sbx idle`). Default: off.
+    #[arg(long, env = "SBX_IDLE_STOP", value_name = "PERIOD", value_parser = sbxd::idle::parse_period)]
+    idle_stop: Option<std::time::Duration>,
 }
 
 /// Opens the audit log, with an OTLP exporter when one is configured.
@@ -148,13 +152,20 @@ async fn main() -> Result<()> {
         .with_aliases(args.templates.into_iter().collect())
         .with_insecure_registries(args.insecure_registries),
     );
-    let daemon = Arc::new(Daemon::new(paths.clone(), driver, templates)?);
+    let daemon = Arc::new(
+        Daemon::new(paths.clone(), driver, templates)?.with_idle_stop_default(args.idle_stop),
+    );
     daemon.restore().await?;
+    let idle = sbxd::idle::spawn(daemon.clone());
+    if let Some(period) = args.idle_stop {
+        info!(event = "daemon.idle_stop", period = %sbxd::idle::format_period(period), "sandboxes that follow the default stop when idle");
+    }
 
     info!(event = "daemon.start", socket = %paths.socket.display(), driver = %args.driver, version = env!("CARGO_PKG_VERSION"));
 
     let result = sbxd::serve(daemon.clone(), listener, shutdown_signal()).await;
     info!(event = "daemon.stopping");
+    idle.shutdown().await;
     daemon.stop_all().await;
     let _ = std::fs::remove_file(&paths.socket);
     let _ = tokio::task::spawn_blocking(move || audit.shutdown()).await;
