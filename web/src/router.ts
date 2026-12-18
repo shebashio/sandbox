@@ -1,26 +1,35 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 
+declare module 'vue-router' {
+  interface RouteMeta {
+    title?: string
+    /** Served by the signed-in person's tenant: an admin without one sees a note instead. */
+    tenant?: boolean
+  }
+}
+
 export const routes: RouteRecordRaw[] = [
-  { path: '/', name: 'sandboxes', component: () => import('./views/SandboxesView.vue'), meta: { title: 'Sandboxes' } },
+  { path: '/', name: 'sandboxes', component: () => import('./views/SandboxesView.vue'), meta: { title: 'Sandboxes', tenant: true } },
   {
     path: '/sandboxes/:name/:tab?',
     name: 'sandbox',
     component: () => import('./views/SandboxDetailView.vue'),
     props: true,
-    meta: { title: 'Sandbox' },
+    meta: { title: 'Sandbox', tenant: true },
   },
-  { path: '/network', name: 'network', component: () => import('./views/NetworkView.vue'), meta: { title: 'Network' } },
-  { path: '/activity', name: 'activity', component: () => import('./views/ActivityView.vue'), meta: { title: 'Activity' } },
-  { path: '/policies', name: 'policies', component: () => import('./views/PoliciesView.vue'), meta: { title: 'Policies' } },
+  { path: '/network', name: 'network', component: () => import('./views/NetworkView.vue'), meta: { title: 'Network', tenant: true } },
+  { path: '/activity', name: 'activity', component: () => import('./views/ActivityView.vue'), meta: { title: 'Activity', tenant: true } },
+  { path: '/policies', name: 'policies', component: () => import('./views/PoliciesView.vue'), meta: { title: 'Policies', tenant: true } },
   {
     path: '/policies/:name',
     name: 'policy',
     component: () => import('./views/PolicyDetailView.vue'),
     props: true,
-    meta: { title: 'Policy' },
+    meta: { title: 'Policy', tenant: true },
   },
-  { path: '/secrets', name: 'secrets', component: () => import('./views/SecretsView.vue'), meta: { title: 'Secrets' } },
-  { path: '/system', name: 'system', component: () => import('./views/SystemView.vue'), meta: { title: 'System' } },
+  { path: '/secrets', name: 'secrets', component: () => import('./views/SecretsView.vue'), meta: { title: 'Secrets', tenant: true } },
+  { path: '/system', name: 'system', component: () => import('./views/SystemView.vue'), meta: { title: 'System', tenant: true } },
+  { path: '/admin', name: 'admin', component: () => import('./views/AdminView.vue'), meta: { title: 'Admin' } },
   { path: '/:pathMatch(.*)*', name: 'not-found', component: () => import('./views/NotFoundView.vue'), meta: { title: 'Not found' } },
 ]
 

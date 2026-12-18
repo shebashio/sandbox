@@ -104,9 +104,30 @@ export async function rpc<T, B extends object = object>(
   return json<T>(await send(url, init))
 }
 
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE'
+
+/**
+ * Calls a JSON endpoint of the web API outside `/rpc` (`/me`, the hosted
+ * admin API). Mutating methods carry the CSRF header and a JSON body (`{}`
+ * when none is given). Throws ApiError like `rpc`.
+ */
+export async function request<T>(
+  method: HttpMethod,
+  path: string,
+  body?: object,
+  opts: { signal?: AbortSignal } = {},
+): Promise<T> {
+  const init: RequestInit =
+    method === 'GET'
+      ? { method, headers: { Accept: 'application/json' } }
+      : { method, headers: { ...MUTATING_HEADERS }, body: JSON.stringify(body ?? {}) }
+  if (opts.signal) init.signal = opts.signal
+  return json<T>(await send(path, init))
+}
+
 /** `GET /api/v1/me`: who is signed in and in which mode. */
 export async function getMe(): Promise<Me> {
-  return json<Me>(await send('/api/v1/me', { method: 'GET', headers: { Accept: 'application/json' } }))
+  return request<Me>('GET', '/api/v1/me')
 }
 
 /** A message fit for a toast from anything a call threw. */

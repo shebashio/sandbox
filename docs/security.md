@@ -33,6 +33,21 @@ What stands between an agent and your machine, and the trade-offs we made. The f
   rejects unknown fields; only an allowlisted set of unary calls is reachable
   (`Exec` only through the terminal). Secret values are write-only. Mutating
   calls are logged with a request id and the target, never the values.
+- **Hosted service** (`sbx-api`, [design §11](design.md#11-hosted-v2)):
+  plain HTTP on loopback, reachable only through cloudflared behind
+  Cloudflare Access. Every request's `Cf-Access-Jwt-Assertion` is verified
+  (RS256, the team's JWKS, `aud`, `iss`, `exp`/`nbf` with 60 s leeway; an
+  unknown key id refreshes the keys at most every 30 s) and the person is
+  the email in it, never a plain header. Pages add HSTS and accept only
+  `https://` origins. Each tenant is its own Linux user running its own sbxd;
+  its socket admits that user and the sbx-api user only, so tenants are
+  separated by the kernel, not by sbx-api alone. Hosted sbxd makes
+  workspaces itself and refuses host paths, mounts and published ports; a
+  repository is cloned inside the sandbox, under its egress policy. Quotas,
+  a per-person rate limit and a terminal cap bound what one person can use.
+  Tenant creation needs root and is CLI only; the server never runs as
+  root. The tenant database is `0600`. `--insecure-test-issuer` (local keys,
+  `http` origins) exists for tests and is never packaged.
 - **No host environment crosses into the guest**: exec forwards only `TERM`,
   plus sbxd's own CA-bundle variables and secret placeholders.
 - **Secrets**: stored values never reach the guest (env, disk, logs or the

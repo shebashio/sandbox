@@ -127,20 +127,44 @@ fn to_proto(v: View) -> Sandbox {
     }
 }
 
-/// Only the user who runs sbxd may use its socket. The socket already sits
-/// in a 0700 directory; this is the second check, on the peer's credentials.
-pub fn check_peer(req: Request<()>) -> Result<Request<()>, Status> {
-    let uid = req
-        .extensions()
-        .get::<UdsConnectInfo>()
-        .and_then(|i| i.peer_cred)
-        .map(|c| c.uid());
-    if uid == Some(nix::unistd::geteuid().as_raw()) {
-        Ok(req)
-    } else {
-        Err(Status::permission_denied(
-            "sbxd serves only the user it runs as",
-        ))
+/// Who may call sbxd: the user it runs as and, when hosted, one control
+/// plane (sbx-api) that serves that user through the browser. The socket
+/// sits in a directory only they can reach; this is the second check, on
+/// the peer's kernel-reported credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    pub owner: u32,
+    pub control: Option<u32>,
+}
+
+impl Access {
+    /// Only the user sbxd runs as.
+    pub fn owner_only() -> Self {
+        Self {
+            owner: nix::unistd::geteuid().as_raw(),
+            control: None,
+        }
+    }
+
+    /// Whether a peer with `uid` may call.
+    pub fn admits(&self, uid: Option<u32>) -> bool {
+        uid.is_some_and(|u| u == self.owner || Some(u) == self.control)
+    }
+
+    /// The tonic interceptor.
+    pub fn check(&self, req: Request<()>) -> Result<Request<()>, Status> {
+        let uid = req
+            .extensions()
+            .get::<UdsConnectInfo>()
+            .and_then(|i| i.peer_cred)
+            .map(|c| c.uid());
+        if self.admits(uid) {
+            Ok(req)
+        } else {
+            Err(Status::permission_denied(
+                "sbxd serves only the user it runs as",
+            ))
+        }
     }
 }
 
@@ -917,4 +941,33 @@ impl Secrets for Api {
 
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::Access;
+
+    #[test]
+    fn the_owner_only_by_default() {
+        let a = Access {
+            owner: 501,
+            control: None,
+        };
+        assert!(a.admits(Some(501)));
+        assert!(!a.admits(Some(502)));
+        assert!(!a.admits(Some(0)));
+        assert!(!a.admits(None));
+    }
+
+    #[test]
+    fn a_control_uid_is_admitted_too_and_nobody_else() {
+        let a = Access {
+            owner: 1201,
+            control: Some(990),
+        };
+        assert!(a.admits(Some(1201)));
+        assert!(a.admits(Some(990)));
+        assert!(!a.admits(Some(1202)));
+        assert!(!a.admits(None));
+    }
 }

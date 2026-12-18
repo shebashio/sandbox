@@ -36,6 +36,34 @@ use tokio_stream::wrappers::UnixListenerStream;
 
 /// Binds the API socket, refusing to steal one a live daemon is serving.
 pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
+    bind_socket_mode(path, 0o600).await
+}
+
+/// Hosted: binds the API socket for the user sbxd runs as *and* a control
+/// plane running as another user. The socket is 0666 so that the control
+/// plane can connect; what keeps everybody else out is its directory,
+/// which must not be reachable by others (no `o` bits: the host's
+/// tmpfiles or the service unit makes it `0750 <tenant>:sbx-api`), and the
+/// peer check in [`api::Access`].
+pub async fn bind_shared_socket(path: &Path) -> Result<UnixListener> {
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} has no directory", path.display()))?;
+    let mode = std::fs::metadata(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o007 != 0 {
+        bail!(
+            "{} is reachable by other users (mode {:o}); a shared sbxd socket needs a directory only its user and the control plane can enter",
+            dir.display(),
+            mode & 0o777
+        );
+    }
+    bind_socket_mode(path, 0o666).await
+}
+
+async fn bind_socket_mode(path: &Path, mode: u32) -> Result<UnixListener> {
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
             bail!("sbxd is already running on {}", path.display());
@@ -44,14 +72,25 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
     }
     let listener =
         UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(listener)
 }
 
-/// Serves the API on `listener` until `shutdown` resolves.
+/// Serves the API on `listener` until `shutdown` resolves, to the user sbxd
+/// runs as only.
 pub async fn serve(
     daemon: Arc<daemon::Daemon>,
     listener: UnixListener,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<()> {
+    serve_with(daemon, listener, api::Access::owner_only(), shutdown).await
+}
+
+/// Serves the API on `listener` to the callers `access` admits.
+pub async fn serve_with(
+    daemon: Arc<daemon::Daemon>,
+    listener: UnixListener,
+    access: api::Access,
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> Result<()> {
     // Followers of the connection and activity logs never finish on their own; end them
@@ -65,20 +104,12 @@ pub async fn serve(
         logs.close();
     };
     let api = api::Api::new(daemon);
+    let check = move |req| access.check(req);
     tonic::transport::Server::builder()
-        .add_service(SandboxesServer::with_interceptor(
-            api.clone(),
-            api::check_peer,
-        ))
-        .add_service(PoliciesServer::with_interceptor(
-            api.clone(),
-            api::check_peer,
-        ))
-        .add_service(SecretsServer::with_interceptor(
-            api.clone(),
-            api::check_peer,
-        ))
-        .add_service(SystemServer::with_interceptor(api, api::check_peer))
+        .add_service(SandboxesServer::with_interceptor(api.clone(), check))
+        .add_service(PoliciesServer::with_interceptor(api.clone(), check))
+        .add_service(SecretsServer::with_interceptor(api.clone(), check))
+        .add_service(SystemServer::with_interceptor(api, check))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await
         .context("API server failed")

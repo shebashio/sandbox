@@ -35,7 +35,13 @@ impl Mode {
 pub struct Call {
     pub service: &'static str,
     pub method: &'static str,
+    /// Whether it changes anything (and so is audited).
+    pub mutates: bool,
 }
+
+/// The query parameters a call may carry besides its body: only
+/// `repository` on a hosted `Sandboxes.Create` (docs/web-api.md).
+pub type Params = std::collections::BTreeMap<String, String>;
 
 impl std::fmt::Display for Call {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -58,9 +64,21 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
         &self,
         _p: &Principal,
         _call: Call,
+        _params: &Params,
         _req: &mut (dyn Any + Send),
     ) -> Result<(), ApiError> {
         Ok(())
+    }
+
+    /// Runs after `call` succeeded, with its response message (`Sandbox`
+    /// for `Sandboxes.Create`, and so on). The default does nothing.
+    async fn complete(
+        &self,
+        _p: &Principal,
+        _call: Call,
+        _params: &Params,
+        _resp: &(dyn Any + Send + Sync),
+    ) {
     }
 
     /// Whether `p` may open one more terminal session; the guard it returns

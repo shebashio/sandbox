@@ -1,6 +1,7 @@
 import { computed, ref, shallowRef } from 'vue'
 import { errorMessage, rpc } from '../api/client'
 import type { ListPoliciesResponse, NamedPolicy } from '../api/types'
+import { whenTenantReady } from './useMe'
 
 const policies = shallowRef<NamedPolicy[]>([])
 const loaded = ref(false)
@@ -24,9 +25,16 @@ export async function refreshPolicies(): Promise<void> {
   return inflight
 }
 
-/** Every named policy (built-ins first), shared app-wide; loaded on first use. */
+let requested = false
+
+/** Every named policy (built-ins first), shared app-wide; loaded on first use, once tenant calls can be made. */
 export function usePolicies() {
-  if (!loaded.value && !inflight) void refreshPolicies()
+  if (!requested) {
+    requested = true
+    whenTenantReady(() => {
+      if (!loaded.value && !inflight) void refreshPolicies()
+    })
+  }
   return {
     policies,
     loaded,

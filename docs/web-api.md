@@ -42,6 +42,21 @@ checks `Origin` on those requests and on the WebSocket upgrade.
 
 `email` and `tenant` are present only in hosted mode.
 
+Hosted, an email maps to at most one **tenant**: its own sandboxes, policies
+and secrets, served by its own sbxd. Every request goes to the signed-in
+person's tenant, and there is no way to name another.
+
+- No tenant for the email: `403` `{"code":"NOT_PROVISIONED",…}` from every
+  call, `/me` included. The app shows a "not provisioned, ask your admin"
+  page. Exception: an **admin** without a tenant gets `/me` (with no
+  `tenant`) and the admin API, and `403 NOT_PROVISIONED` from the rest.
+- A suspended tenant: `403` `{"code":"SUSPENDED",…}` from every call except
+  `/me`, which returns `"suspended": true`.
+- Over quota (`Create`, `Start`): `429` `{"code":"QUOTA",…}`, the message
+  naming the limit, such as "2 running sandboxes is this tenant's limit".
+- Mutating calls are rate-limited per person: `429`
+  `{"code":"RATE_LIMITED",…}`.
+
 ## Unary calls
 
 ```
@@ -147,6 +162,47 @@ From the server:
 
 Closing the socket hangs up the process, which receives `SIGHUP`, the same as
 closing a terminal window.
+
+## Admin (hosted)
+
+For people listed as admins in sbx-api's configuration (`/me` has
+`"admin": true`); `403` for anybody else. The same headers and CSRF rules
+apply. Tenants are created and removed with the `sbx-api tenant` command on
+the host (it makes the tenant's Linux user and service), not here.
+
+`GET /api/v1/admin/tenants`:
+
+```json
+{"tenants": [{
+  "id": "t3", "email": "pat@example.com", "state": "active" | "suspended",
+  "createdUnix": "1765900000",
+  "quota": {"maxSandboxes": 5, "maxRunning": 2, "maxCpus": 8, "maxMemoryMib": "16384"},
+  "now": {"sandboxes": 3, "running": 1, "cpus": 2, "memoryMib": "2048", "seenUnix": "1765990000"},
+  "usage30d": {"runningSeconds": "86400", "cpuSeconds": "172800", "mibSeconds": "176947200"}
+}]}
+```
+
+- `quota`: a limit of `0` means none.
+- `now`: what the meter saw last (every 15 s); absent until it has run.
+- `usage30d`: the last 30 days' metered use, summed over the tenant's
+  sandboxes. A running sandbox accrues its allocated vCPUs and memory every
+  second it runs.
+- 64-bit numbers are strings, as in proto3 JSON.
+
+`PUT /api/v1/admin/tenants/{id}/quota` with the whole `quota` object
+(unknown fields refused) → `200` and the tenant as above.
+
+`POST /api/v1/admin/tenants/{id}/suspend` → `200` and the tenant. Its calls
+are refused from then on, and its running sandboxes are stopped (saved).
+`POST /api/v1/admin/tenants/{id}/resume` → `200` and the tenant.
+
+`GET /api/v1/admin/usage?days=N` (1-366, default 30):
+
+```json
+{"from": "1763400000", "to": "1765990000", "usage": [
+  {"tenant": "t3", "email": "pat@example.com", "runningSeconds": "…", "cpuSeconds": "…", "mibSeconds": "…"}
+]}
+```
 
 ## Health
 

@@ -36,7 +36,7 @@ use tower_http::request_id::{
 use tower_http::trace::TraceLayer;
 
 pub use auth::{Authenticator, LocalToken, Principal};
-pub use backend::{Backend, Call, LocalBackend, Mode};
+pub use backend::{Backend, Call, LocalBackend, Mode, Params};
 pub use error::ApiError;
 pub use rpc::METHODS;
 pub use security::Guard;
@@ -58,11 +58,20 @@ pub struct AppState {
     version: String,
 }
 
+impl AppState {
+    /// Terminal sessions open now, across everybody (for metrics).
+    pub fn terminals_open(&self) -> usize {
+        MAX_TERMINALS.saturating_sub(self.terminals.available_permits())
+    }
+}
+
 /// A web server, ready to be given a listener.
 #[derive(Debug)]
 pub struct Server {
     state: Arc<AppState>,
     stop: watch::Sender<bool>,
+    /// More routes (sbx-api's admin API), behind the same guards.
+    extra: Router,
 }
 
 impl Server {
@@ -83,7 +92,16 @@ impl Server {
                 version: version.into(),
             }),
             stop,
+            extra: Router::new(),
         }
+    }
+
+    /// Adds `routes` to the application, behind the same security headers,
+    /// guards, body limit and request ids. They authenticate themselves:
+    /// layer them with [`require_principal`] to get a [`Principal`].
+    pub fn with_routes(mut self, routes: Router) -> Self {
+        self.extra = self.extra.merge(routes);
+        self
     }
 
     pub fn state(&self) -> &Arc<AppState> {
@@ -92,7 +110,7 @@ impl Server {
 
     /// The whole application: API, app files and every guard.
     pub fn router(&self) -> Router {
-        router(self.state.clone())
+        router(self.state.clone(), self.extra.clone())
     }
 
     /// Serves on `listener` until `signal` completes, then ends every
@@ -103,6 +121,17 @@ impl Server {
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         let app = self.router();
+        self.serve_router(app, listener, signal).await
+    }
+
+    /// As [`Server::serve`], with `app` (this server's [`Server::router`],
+    /// wrapped in more layers) in place of the plain router.
+    pub async fn serve_router(
+        self,
+        app: Router,
+        listener: TcpListener,
+        signal: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
         let stop = self.stop;
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -125,7 +154,7 @@ impl MakeRequestId for RandomId {
     }
 }
 
-fn router(state: Arc<AppState>) -> Router {
+fn router(state: Arc<AppState>, extra: Router) -> Router {
     let api = Router::new()
         .route("/api/v1/me", get(me))
         .route("/api/v1/rpc/{service}/{method}", post(rpc::handle))
@@ -146,6 +175,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(api)
         .fallback(get(assets::serve))
         .with_state(state)
+        .merge(extra)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(guard, security::middleware))
         .layer(PropagateRequestIdLayer::x_request_id())
@@ -162,8 +192,10 @@ fn router(state: Arc<AppState>) -> Router {
         .layer(SetRequestIdLayer::x_request_id(RandomId))
 }
 
-/// Resolves the principal, or answers `401`/`403`.
-async fn require_principal(
+/// Resolves the principal, or answers `401`/`403`. A route layer
+/// (`axum::middleware::from_fn_with_state(server.state().clone(), require_principal)`)
+/// for routes added with [`Server::with_routes`].
+pub async fn require_principal(
     State(app): State<Arc<AppState>>,
     mut req: Request,
     next: Next,
@@ -209,6 +241,8 @@ struct Me<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tenant: Option<&'a str>,
     admin: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    suspended: bool,
     version: &'a str,
 }
 
@@ -222,6 +256,7 @@ async fn me(
         email: p.email.as_deref(),
         tenant: p.tenant.as_deref(),
         admin: p.admin,
+        suspended: p.suspended,
         version: &app.version,
     })
     .into_response()
