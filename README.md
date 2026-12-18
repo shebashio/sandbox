@@ -27,10 +27,12 @@
 ## Get going
 
 ```bash
-brew install shebashio/tap/sbx        # Apple Silicon, macOS 14+
-sbx daemon install                    # start sbxd now and at every login
-sbx secret set anthropic              # stored in your keychain, never in the VM
-cd ~/code/myapp && sbx run claude .   # Claude Code, approval prompts off, safely boxed
+brew tap shebashio/tap                  # Apple Silicon, macOS 14+
+brew trust --formula shebashio/tap/sbx  # Homebrew loads only trusted tap formulae
+brew install shebashio/tap/sbx
+sbx daemon install                      # start sbxd now and at every login
+sbx secret set anthropic                # stored in your keychain, never in the VM
+cd ~/code/myapp && sbx run claude .     # Claude Code, approval prompts off, safely boxed
 ```
 
 That's it. The first run pulls and verifies the template, builds its disk and
