@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow, bail};
-use clap::Subcommand;
-use sbx_proto::v1::{InfoRequest, InfoResponse};
+use anyhow::{Context as _, Result, bail};
 
 pub const LABEL: &str = "io.shebash.sbxd";
 
@@ -24,30 +22,8 @@ const EXIT_TIMEOUT_SECS: u64 = 300;
 /// How long to wait for a replaced agent to go: as long as launchd lets it
 /// take, and a little more.
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(EXIT_TIMEOUT_SECS + 15);
-/// How long a newly loaded sbxd may take to answer on its socket.
-pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(250);
-/// One ping's budget: a socket that accepts but does not answer yet (sbxd
-/// binds it before it has registered its sandboxes) is retried.
-const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const BOOTSTRAP_ATTEMPTS: u32 = 5;
-
-#[derive(Debug, Subcommand)]
-pub enum DaemonCmd {
-    /// Install sbxd as a launchd agent for this user and start it.
-    Install {
-        /// The sbxd to run (default: the one next to this sbx).
-        #[arg(long)]
-        sbxd: Option<PathBuf>,
-        /// Print the agent's plist instead of installing it.
-        #[arg(long)]
-        print: bool,
-    },
-    /// Stop the launchd agent and remove it.
-    Uninstall,
-    /// Whether the launchd agent is installed and running.
-    Status,
-}
 
 /// What the agent runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,65 +184,20 @@ fn load(ld: &mut impl Launchd, domain: &str, plist: &Path) -> Result<()> {
     bail!("launchctl bootstrap failed after {BOOTSTRAP_ATTEMPTS} attempts: {why}")
 }
 
-/// Waits until sbxd answers on `socket`, so the next command finds it up,
-/// and returns what it says about itself. sbxd binds its socket before it
-/// has registered its sandboxes, so a socket that exists is not yet a
-/// daemon that answers; and one left by a daemon that was killed refuses.
-pub async fn wait_ready(socket: &Path, timeout: Duration) -> Result<InfoResponse> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let why = match tokio::time::timeout(PING_TIMEOUT, ping(socket)).await {
-            Ok(Ok(info)) => return Ok(info),
-            Ok(Err(e)) => e,
-            Err(_) => anyhow!("no answer within {}s", PING_TIMEOUT.as_secs()),
-        };
-        if tokio::time::Instant::now() >= deadline {
-            return Err(why.context(format!(
-                "sbxd did not answer on {} within {}s",
-                socket.display(),
-                timeout.as_secs()
-            )));
-        }
-        tokio::time::sleep(POLL).await;
+/// `sbx daemon install` on macOS: writes the agent for `sbxd` and loads it,
+/// or prints it.
+pub async fn install_cmd(sbxd: PathBuf, home: Option<PathBuf>, print: bool) -> Result<i32> {
+    let agent = Agent {
+        sbxd,
+        home,
+        log: user_home()?.join("Library/Logs/sbx/sbxd.log"),
+    };
+    let plist = agent.plist()?;
+    if print {
+        print!("{plist}");
+        return Ok(0);
     }
-}
-
-async fn ping(socket: &Path) -> Result<InfoResponse> {
-    let mut c = crate::connect(socket).await?;
-    Ok(c.system.info(InfoRequest {}).await?.into_inner())
-}
-
-fn default_sbxd() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    Ok(exe.with_file_name("sbxd"))
-}
-
-pub async fn run(home: Option<&Path>, cmd: DaemonCmd) -> Result<i32> {
-    match cmd {
-        DaemonCmd::Install { sbxd, print } => {
-            let sbxd = match sbxd {
-                Some(p) => p,
-                None => default_sbxd()?,
-            };
-            let sbxd = sbxd
-                .canonicalize()
-                .with_context(|| format!("no sbxd at {}", sbxd.display()))?;
-            let home = home.map(std::path::absolute).transpose()?;
-            let agent = Agent {
-                sbxd,
-                home,
-                log: user_home()?.join("Library/Logs/sbx/sbxd.log"),
-            };
-            let plist = agent.plist()?;
-            if print {
-                print!("{plist}");
-                return Ok(0);
-            }
-            install(&agent, &plist, &crate::socket_for(agent.home.as_deref())?).await
-        }
-        DaemonCmd::Uninstall => uninstall(),
-        DaemonCmd::Status => status(),
-    }
+    install(&agent, &plist, &crate::socket_for(agent.home.as_deref())?).await
 }
 
 fn require_macos() -> Result<()> {
@@ -295,7 +226,7 @@ async fn install(agent: &Agent, plist: &str, socket: &Path) -> Result<i32> {
     load(&mut ld, &domain(), &path)?;
     println!("installed {} ({})", path.display(), agent.sbxd.display());
     println!("logs: {}", agent.log.display());
-    let info = wait_ready(socket, READY_TIMEOUT)
+    let info = crate::service::wait_ready(socket, crate::service::READY_TIMEOUT)
         .await
         .with_context(|| format!("see {}", agent.log.display()))?;
     println!("sbxd {} ready on {}", info.version, socket.display());
@@ -303,7 +234,7 @@ async fn install(agent: &Agent, plist: &str, socket: &Path) -> Result<i32> {
 }
 
 /// Stops the agent, waiting for sbxd to save its VMs and exit, and removes it.
-fn uninstall() -> Result<i32> {
+pub fn uninstall() -> Result<i32> {
     require_macos()?;
     let path = plist_path()?;
     let was_loaded = unload(&mut System, &target())?;
@@ -340,7 +271,7 @@ fn parse_print(text: &str) -> (Option<&str>, Option<u32>) {
     (state, pid)
 }
 
-fn status() -> Result<i32> {
+pub fn status() -> Result<i32> {
     require_macos()?;
     let path = plist_path()?;
     let out = System.launchctl(&["print", &target()])?;
@@ -489,16 +420,6 @@ mod tests {
             .to_string();
         assert!(err.contains("5: Input/output error"), "{err}");
         assert_eq!(ld.calls.len(), BOOTSTRAP_ATTEMPTS as usize);
-    }
-
-    #[tokio::test]
-    async fn wait_ready_gives_up_on_a_socket_nobody_serves() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("sbxd.sock");
-        let err = wait_ready(&socket, Duration::from_millis(300))
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("did not answer"), "{err:#}");
     }
 
     #[cfg(target_os = "macos")]

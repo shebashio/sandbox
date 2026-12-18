@@ -810,10 +810,9 @@ impl Daemon {
         let dir = self.paths.sandbox_dir(&id);
         let result = async {
             std::fs::create_dir_all(&dir).map_err(io_err(format!("creating {}", dir.display())))?;
-            // On APFS, std::fs::copy clones the file: instant and copy-on-write.
-            std::fs::copy(&base.path, dir.join(ROOT_DISK))
+            crate::disk::copy(&base.path, &dir.join(ROOT_DISK))
                 .map_err(io_err("cloning the template disk"))?;
-            std::fs::copy(&state, dir.join(STATE_DISK))
+            crate::disk::copy(&state, &dir.join(STATE_DISK))
                 .map_err(io_err("cloning the empty state disk"))?;
             self.driver.create(&self.vm_spec(&record)).await?;
             if let Some(policy) = &policy {
@@ -987,8 +986,7 @@ impl Daemon {
         let dir = self.paths.sandbox_dir(&rec.id);
         let root = dir.join(ROOT_DISK);
         let staged = dir.join(format!("{ROOT_DISK}.upgrade"));
-        // On APFS, std::fs::copy clones the file: instant and copy-on-write.
-        let swapped = std::fs::copy(&base.path, &staged)
+        let swapped = crate::disk::copy(&base.path, &staged)
             .and_then(|_| std::fs::rename(&staged, &root))
             .map_err(io_err("replacing the root disk"));
         if swapped.is_err() {

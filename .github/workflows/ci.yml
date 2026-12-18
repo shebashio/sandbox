@@ -39,15 +39,27 @@ jobs:
           cargo guest-init
           cargo guest-init-x86_64
 
-  # The guest init's own tests need Linux (PTYs, process groups, reaping).
+  # Linux hosts: the whole workspace (driver-vz compiles to nothing here).
+  # The guest init's own tests need Linux too (PTYs, process groups,
+  # reaping), and sbxd's disk copies are checked on ext4. `linux-guest` (a
+  # required check, hence the name) is arm64; `linux-x86_64` the other.
   linux-guest:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy -p sbx-init -p sbx-driver -p sbxd -p sbx --all-targets -- -D warnings
-      - run: cargo test -p sbx-init -p sbx-driver -p sbxd -p sbx
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
 
   supply-chain:
     runs-on: ubuntu-24.04

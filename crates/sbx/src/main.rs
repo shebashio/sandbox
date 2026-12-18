@@ -161,10 +161,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: sbx::secrets::SecretCmd,
     },
-    /// Run sbxd as a launchd agent (starts at login, restarts on crash).
+    /// Run sbxd as a user service: a launchd agent on macOS, a systemd user
+    /// unit on Linux (starts at login, restarts on crash).
     Daemon {
         #[command(subcommand)]
-        cmd: sbx::launchd::DaemonCmd,
+        cmd: sbx::service::DaemonCmd,
     },
     /// The daemon's tamper-evident audit log.
     Audit {
@@ -290,7 +291,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Audit { cmd } => {
             return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
         }
-        Cmd::Daemon { cmd } => return sbx::launchd::run(cli.home.as_deref(), cmd).await,
+        Cmd::Daemon { cmd } => return sbx::service::run(cli.home.as_deref(), cmd).await,
         _ => {}
     }
     let socket = socket_for(cli.home.as_deref())?;

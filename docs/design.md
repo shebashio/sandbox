@@ -655,12 +655,19 @@ SC-7, SC-13, SC-39, SI-7, CM-7.
 | `clap`, `serde`, `tracing`, `opentelemetry` | CLI, config, logs | MIT / Apache-2.0 |
 | Moby (dockerd) | private engine in guest | Apache-2.0 |
 | Firecracker / Cloud Hypervisor | Linux VMM (v2) | Apache-2.0 (CH: Apache-2.0 / BSD-3) |
+| Cloud Hypervisor (static release binary) | Linux VMM, bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
+| virtiofsd (built from source) | shared folders on Linux, bundled in the Linux packages (`libexec/sbx/`) | Apache-2.0 AND BSD-3-Clause |
 | Kata Containers | hosted RuntimeClass (v2) | Apache-2.0 |
 | apko / melange / Wolfi | guest + template images | Apache-2.0 (packages vary) |
 | Linux kernel, e2fsprogs | guest only | GPL-2.0 — shipped as guest binaries with source offer |
 
 Every crate is checked with Sonatype before it is added; `cargo-deny` enforces
 the licence allowlist (no GPL/AGPL/SSPL in host binaries).
+
+The bundled Linux helpers are pinned with their sha256s (and virtiofsd's tag
+commit) in `packaging/linux/versions.env`; `scripts/fetch-vmm.sh` fails
+closed on any mismatch. Their licence texts ship in
+`share/doc/sbx/third-party/`. See [linux.md](linux.md).
 
 ## 14. Packaging and release (macOS v1)
 
@@ -681,6 +688,13 @@ the licence allowlist (no GPL/AGPL/SSPL in host binaries).
   `actions/attest` over every file, `gh attestation verify` pinned to the
   workflow, then a draft release. SLSA Build Level 2 (no isolated reusable
   build workflow).
+- **Linux (LAB-25)**: `sbx daemon install|uninstall|status` writes a systemd
+  user unit (`~/.config/systemd/user/sbxd.service`, `Restart=on-failure`,
+  `KillMode=mixed`, `TimeoutStopSec=300` so sbxd can stop its VMs) and
+  drives it with `systemctl --user`. Disk images are copied with
+  `sbxd::disk::copy`: a clone on APFS, a reflink on btrfs/XFS, and elsewhere
+  a copy of the data extents only (`SEEK_DATA`/`SEEK_HOLE`), so a sparse
+  20 GiB state disk stays sparse on ext4.
 - **CI caveat**: GitHub-hosted macOS runners cannot run nested VMs, so VM
   integration tests run on a self-hosted Apple Silicon runner; unit tests,
   `clippy`, `cargo-deny` and fuzz smoke runs everywhere.

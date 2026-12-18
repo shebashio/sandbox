@@ -52,6 +52,10 @@ install-daemon: install ## make install, then restart sbxd from there (running s
 pkg: ## Release tarball, .pkg and Homebrew formula into target/dist (needs `make guest`)
 	scripts/package.sh
 
+.PHONY: linux-packages
+linux-packages: ## Linux only: tarball, .deb and .rpm for this arch into target/dist (needs the guest, cargo-deb, cargo-generate-rpm)
+	scripts/package-linux.sh
+
 guest: ## Build the guest kernel, builder disk and init (Docker) for ARCH=arm64|x86_64 (default: host)
 	guest/build.sh "$(ARCH)"
 

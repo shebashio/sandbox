@@ -28,6 +28,14 @@ where sbxd can use your keychain and resume saved VMs. To remove the `.pkg`:
 `sudo rm -r /usr/local/share/sbx` and `sudo pkgutil --forget io.shebash.sbx`.
 Your sandboxes stay in `~/Library/Application Support/sbx` until you delete it.
 
+On Linux, `sbx daemon install` writes a systemd user unit,
+`~/.config/systemd/user/sbxd.service`, enables it and (re)starts it; its log
+is the journal (`journalctl --user -u sbxd`), and systemd allows sbxd 5
+minutes to stop its sandboxes. A user's units run while they are logged in:
+on a server, or to keep sandboxes running after you log out, run `sudo
+loginctl enable-linger $USER` (`install` reminds you when lingering is off).
+State lives in `~/.local/share/sbx`.
+
 ## Everyday commands
 
 ```bash
@@ -708,7 +716,8 @@ Where they come from, all through sbxd (`sbx` never reads its files):
   same folder has the same id). Allowed connections and lookups are left
   out (`sbx policy log` has them; refused ones are shown), and so is each
   program it runs (`sbx activity` has those). sbxd's own diagnostic output
-  (its stderr, `~/Library/Logs/sbx/` under launchd) is not included.
+  (its stderr, `~/Library/Logs/sbx/` under launchd, the journal under
+  systemd) is not included.
 
 `sbx rm` deletes a sandbox's console files with it; its audit records stay.
 
