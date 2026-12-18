@@ -1,6 +1,7 @@
 # Homebrew formula for SHE BASH Sandbox, rendered by scripts/package.sh
-# (@VERSION@ and @SHA256@ filled in) and published to the tap with each
-# release. It installs the release tarball's signed binaries and guest.
+# (which fills in the version and the tarball's sha256) and published to the
+# tap with each release. It installs the release tarball's signed binaries
+# and guest.
 class Sbx < Formula
   desc "Run coding agents in microVM sandboxes"
   homepage "https://github.com/shebashio/sandbox"
