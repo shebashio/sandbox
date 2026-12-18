@@ -6,8 +6,11 @@ CARGO_PROFILE_FLAG := $(if $(filter release,$(PROFILE)),--release,)
 BIN := target/$(PROFILE)
 SBX_HOME ?= $(HOME)/Library/Application Support/sbx
 ENTITLEMENTS := crates/sbxd/sbxd.entitlements
+PREFIX ?= $(HOME)/.local
+BINDIR := $(PREFIX)/bin
+INSTALL_BINS := sbx sbxd git-remote-sbx
 
-.PHONY: help build sbx sbxd pkg guest guest-install test lint deny smoke smoke-agent demo fuzz clean-guest template-lock template-scan
+.PHONY: help build sbx sbxd install install-daemon pkg guest guest-install test lint deny smoke smoke-agent demo fuzz clean-guest template-lock template-scan
 
 help: ## Show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -22,6 +25,21 @@ sbxd: ## Build sbxd and sign it with the virtualization entitlement (ad hoc)
 	codesign --force --sign - --entitlements $(ENTITLEMENTS) $(BIN)/sbxd
 	@codesign -d --entitlements - $(BIN)/sbxd 2>/dev/null | grep -q com.apple.security.virtualization \
 	  && echo "sbxd signed with com.apple.security.virtualization"
+
+install: build ## Copy sbx, sbxd and git-remote-sbx into $PREFIX/bin (default ~/.local)
+	install -d -m 755 "$(BINDIR)"
+	@# Through a new name and a rename: a running sbxd keeps its own file,
+	@# and a symlink left by an earlier setup is replaced, not followed.
+	@for b in $(INSTALL_BINS); do \
+	  install -m 755 "$(BIN)/$$b" "$(BINDIR)/.$$b.new" && mv -f "$(BINDIR)/.$$b.new" "$(BINDIR)/$$b" || exit 1; \
+	done
+	@codesign -d --entitlements - "$(BINDIR)/sbxd" 2>/dev/null | grep -q com.apple.security.virtualization \
+	  || { echo "$(BINDIR)/sbxd lacks the virtualization entitlement" >&2; exit 1; }
+	@echo "installed $(INSTALL_BINS) into $(BINDIR)"
+	@case ":$$PATH:" in *":$(BINDIR):"*) ;; *) echo "note: $(BINDIR) is not on PATH";; esac
+
+install-daemon: install ## make install, then restart sbxd from there (running sandboxes are saved and resume)
+	"$(BINDIR)/sbx" daemon install
 
 pkg: ## Release tarball, .pkg and Homebrew formula into target/dist (needs `make guest`)
 	scripts/package.sh
