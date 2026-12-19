@@ -25,7 +25,9 @@ sbx doctor
 
 `sbx daemon install --print` shows the agent's plist without installing it;
 `sbx daemon uninstall` stops and removes it (`brew services start sbx` is the
-Homebrew equivalent). Running `sbx daemon install` again replaces a running
+Homebrew equivalent). With a Homebrew install the agent runs sbxd through
+Homebrew's `opt/sbx` link rather than the versioned Cellar directory, so it
+keeps working after `brew upgrade sbx`. Running `sbx daemon install` again replaces a running
 sbxd, for example with a new build: it waits for the old one to save its
 running sandboxes and exit (launchd allows it 5 minutes), loads the new one,
 and returns once it answers, so the next `sbx` command finds it up. Sandboxes
