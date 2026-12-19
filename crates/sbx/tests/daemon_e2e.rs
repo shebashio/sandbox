@@ -141,8 +141,26 @@ async fn lifecycle_and_exec() {
     let again = c.create(req).await.unwrap().into_inner();
     assert_eq!(again.id, s.id);
 
-    let list = c.list(ListRequest {}).await.unwrap().into_inner();
+    let list = c.list(ListRequest::default()).await.unwrap().into_inner();
     assert_eq!(list.sandboxes.len(), 1);
+
+    let running = c
+        .list(ListRequest {
+            state: State::Running.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(running.sandboxes.is_empty());
+    let invalid = c
+        .list(ListRequest {
+            state: 999,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
 
     // Exec on a stopped sandbox is refused with a hint.
     let start_msg = ExecInput {
@@ -776,7 +794,12 @@ async fn named_policies_per_sandbox() {
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
     assert!(err.message().contains("nope"), "{}", err.message());
-    let none = h.client.sandboxes.list(ListRequest {}).await.unwrap();
+    let none = h
+        .client
+        .sandboxes
+        .list(ListRequest::default())
+        .await
+        .unwrap();
     assert!(none.into_inner().sandboxes.is_empty());
 
     // Given a policy at create; the list shows it.
@@ -791,7 +814,12 @@ async fn named_policies_per_sandbox() {
         .unwrap()
         .into_inner();
     assert_eq!(s.policy, "deny-all");
-    let listed = h.client.sandboxes.list(ListRequest {}).await.unwrap();
+    let listed = h
+        .client
+        .sandboxes
+        .list(ListRequest::default())
+        .await
+        .unwrap();
     assert_eq!(listed.into_inner().sandboxes[0].policy, "deny-all");
 
     let p = &mut h.client.policies;
@@ -1363,7 +1391,7 @@ async fn published_ports_follow_the_sandbox() {
         .into_inner();
     assert_eq!(started.ports[0].state, "active");
     assert_eq!(started.ports[0].bound_port, u32::from(fixed));
-    let listed = sb.list(ListRequest {}).await.unwrap().into_inner();
+    let listed = sb.list(ListRequest::default()).await.unwrap().into_inner();
     let mine = listed.sandboxes.iter().find(|x| x.id == s.id).unwrap();
     assert_eq!(
         sbx::ports::display(&mine.ports[0]),
@@ -3052,7 +3080,7 @@ mod hosted {
         )
         .await;
         let mut c = sbx::connect(&paths.socket).await.unwrap();
-        c.sandboxes.list(ListRequest {}).await.unwrap();
+        c.sandboxes.list(ListRequest::default()).await.unwrap();
         let _ = stop.send(());
         server.await.unwrap().unwrap();
 
@@ -3067,7 +3095,7 @@ mod hosted {
         )
         .await;
         let mut c = sbx::connect(&paths.socket).await.unwrap();
-        let e = c.sandboxes.list(ListRequest {}).await.unwrap_err();
+        let e = c.sandboxes.list(ListRequest::default()).await.unwrap_err();
         assert_eq!(e.code(), Code::PermissionDenied);
         let _ = stop.send(());
         server.await.unwrap().unwrap();
@@ -3107,4 +3135,37 @@ mod hosted {
                 .is_ok()
         );
     }
+}
+
+#[tokio::test]
+async fn history_cli_samples_running_guest() {
+    let mut h = harness().await;
+    let req = h.create_req();
+    let c = &mut h.client.sandboxes;
+    let s = c.create(req).await.unwrap().into_inner();
+    c.start(StartRequest {
+        sandbox: s.id.clone(),
+    })
+    .await
+    .unwrap();
+    for count in ["0", "121", "2"] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .arg("--home")
+            .arg(h.paths.socket.parent().unwrap())
+            .args(["history", &s.name, "--samples", count, "--json"])
+            .output()
+            .await
+            .unwrap();
+        if count != "2" {
+            assert_eq!(output.status.code(), Some(2));
+            continue;
+        }
+        assert!(output.status.success(), "{output:?}");
+        let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(history["sandboxId"], s.id);
+        assert_eq!(history["samples"].as_array().unwrap().len(), 2);
+        assert_eq!(history["samples"][0]["memoryTotalBytes"], 1 << 30);
+        assert_eq!(history["samples"][1]["network"]["events"], 0);
+    }
+    h.shutdown().await;
 }

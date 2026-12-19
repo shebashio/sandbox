@@ -11,7 +11,9 @@
 pub mod assets;
 pub mod auth;
 pub mod backend;
+pub mod bulk;
 pub mod error;
+pub mod history;
 mod rpc;
 pub mod security;
 mod streams;
@@ -38,7 +40,7 @@ use tower_http::trace::TraceLayer;
 pub use auth::{Authenticator, LocalToken, Principal};
 pub use backend::{Backend, Call, Hold, LocalBackend, Mode, Params};
 pub use error::ApiError;
-pub use rpc::METHODS;
+pub use rpc::{METHODS, Method, catalog, query_local};
 pub use security::Guard;
 
 /// Largest request body accepted.
@@ -174,8 +176,10 @@ impl MakeRequestId for RandomId {
 fn router(state: Arc<AppState>, extra: Router) -> Router {
     let api = Router::new()
         .route("/api/v1/me", get(me))
+        .route("/api/v1/methods", get(|| async { Json(catalog()) }))
         .route("/api/v1/rpc/{service}/{method}", post(rpc::handle))
         .route("/api/v1/stream/stats", get(streams::stats))
+        .route("/api/v1/stream/history", get(streams::history))
         .route("/api/v1/stream/activity", get(streams::activity))
         .route("/api/v1/stream/network", get(streams::network))
         .route("/api/v1/stream/logs/{sandbox}", get(streams::logs))

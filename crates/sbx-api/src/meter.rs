@@ -57,7 +57,7 @@ impl Meter {
             let sandboxes = match tenants.client_for(t.n).await {
                 Ok(mut c) => c
                     .sandboxes
-                    .list(ListRequest {})
+                    .list(ListRequest::default())
                     .await
                     .map(|r| r.into_inner().sandboxes),
                 Err(e) => Err(tonic::Status::unavailable(e.message)),

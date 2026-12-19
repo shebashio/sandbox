@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import { sessionEnded } from './api/session'
 import AppSidebar from './components/AppSidebar.vue'
+import CommandPalette from './components/CommandPalette.vue'
+import NotFoundView from './views/NotFoundView.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import NoTenant from './components/NoTenant.vue'
 import SessionEnded from './components/SessionEnded.vue'
@@ -11,9 +13,16 @@ import Toasts from './components/Toasts.vue'
 import TopBar from './components/TopBar.vue'
 import { useMe } from './composables/useMe'
 
-const { noTenant } = useMe()
+const palette = ref<InstanceType<typeof CommandPalette>>()
+const { noTenant, hosted } = useMe()
 const menuOpen = ref(false)
 const route = useRoute()
+const closeMenu = () => { menuOpen.value = false }
+onMounted(() => window.addEventListener('resize', closeMenu))
+onUnmounted(() => window.removeEventListener('resize', closeMenu))
+watch(menuOpen, (open) => {
+  document.querySelector<HTMLElement>(open ? '#sidebar .active' : '[aria-controls="sidebar"]')?.focus()
+}, { flush: 'post' })
 watch(
   () => route.fullPath,
   () => (menuOpen.value = false),
@@ -22,21 +31,23 @@ watch(
 
 <template>
   <SessionEnded v-if="sessionEnded" />
-  <div v-else class="shell">
+  <div v-else class="shell" @keydown.esc="menuOpen = false">
     <a href="#main" class="skip">Skip to content</a>
     <AppSidebar :open="menuOpen" @navigate="menuOpen = false" />
     <div v-if="menuOpen" class="scrim" aria-hidden="true" @click="menuOpen = false" />
-    <div class="frame">
-      <TopBar :menu-open="menuOpen" @toggle-menu="menuOpen = !menuOpen" />
+    <div class="frame" :inert="menuOpen">
+      <TopBar @commands="palette?.show()" :menu-open="menuOpen" @toggle-menu="menuOpen = !menuOpen" />
       <SuspendedBanner />
       <main id="main" class="main" tabindex="-1">
         <RouterView v-slot="{ Component, route: current }">
           <!-- An admin without a tenant: tenant pages would only answer 403. -->
           <NoTenant v-if="noTenant && current.meta.tenant" />
+          <NotFoundView v-else-if="current.meta.local && hosted" />
           <component :is="Component" v-else />
         </RouterView>
       </main>
     </div>
+    <CommandPalette ref="palette" />
     <ConfirmDialog />
     <Toasts />
   </div>
@@ -49,7 +60,7 @@ watch(
 .frame {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: 100dvh;
   margin-left: var(--sidebar-w);
 }
 .main {

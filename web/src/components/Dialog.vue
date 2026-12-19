@@ -142,4 +142,8 @@ function onBackdrop(e: MouseEvent) {
     opacity: 0;
   }
 }
+@media (max-width:560px) {
+  .dialog { --sp-5:16px; max-height:calc(100dvh - 24px) }
+  .dialog-drawer { max-height:100dvh }
+}
 </style>

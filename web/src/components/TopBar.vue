@@ -3,36 +3,24 @@ import { computed } from 'vue'
 import { useMe } from '../composables/useMe'
 import { usePolicies } from '../composables/usePolicies'
 import { useStats } from '../composables/useStats'
-import { bytes, percent } from '../lib/format'
+import { useRoute } from 'vue-router'
 import Icon from './Icon.vue'
 import LiveDot from './LiveDot.vue'
 
 defineProps<{ menuOpen: boolean }>()
-const emit = defineEmits<{ toggleMenu: [] }>()
+const emit = defineEmits<{ toggleMenu: []; commands: [] }>()
 
-const { summary, status, loaded } = useStats()
-const { policies, defaultPolicy, loaded: policiesLoaded } = usePolicies()
-const { me, noTenant } = useMe()
+const { status } = useStats()
+const { defaultPolicy, loaded: policiesLoaded } = usePolicies()
+const { noTenant, mode } = useMe()
 
 const policyText = computed(() => {
   if (!policiesLoaded.value) return '—'
-  const custom = policies.value.filter((p) => !p.builtin).length
   const d = defaultPolicy.value?.name
-  return `${d ? `default ${d}` : 'no default'} · ${custom} custom`
+  return d ? `Default policy · ${d}` : 'Set default policy'
 })
-const facts = computed(() => [
-  {
-    k: 'Sandboxes',
-    v: loaded.value ? `${summary.value.running} running / ${summary.value.total}` : '—',
-  },
-  { k: 'CPU', v: summary.value.avgCpu === null ? '—' : `${percent(summary.value.avgCpu)} avg` },
-  {
-    k: 'Memory',
-    v: summary.value.reporting ? `${bytes(summary.value.memUsed)} / ${bytes(summary.value.memTotal)}` : '—',
-  },
-  { k: 'Policy', v: policyText.value },
-  { k: 'Version', v: me.value?.version ?? '—' },
-])
+const route = useRoute()
+const shortcut = /mac/i.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
 </script>
 
 <template>
@@ -47,84 +35,43 @@ const facts = computed(() => [
     >
       <Icon name="menu" :size="18" />
     </button>
-    <dl class="facts" aria-label="Summary">
-      <div v-for="f in facts" :key="f.k" class="fact">
-        <dt>{{ f.k }}</dt>
-        <dd class="num">{{ f.v }}</dd>
-      </div>
-    </dl>
-    <!-- No tenant (hosted admin): there is no stream to be live. -->
-    <LiveDot v-if="!noTenant" :status="status" class="live" />
+    <RouterLink class="home" to="/">{{ mode === 'hosted' ? 'Hosted' : 'Local' }} workspace</RouterLink>
+    <Icon name="chevron" :size="14" />
+    <span class="ellipsis">{{ route.params.name || route.meta.title }}</span>
+    <div class="context">
+      <RouterLink v-if="!noTenant" class="policy" to="/policies">
+        <Icon name="policies" :size="16" /> {{ policyText }}
+      </RouterLink>
+      <button class="btn commands" aria-label="Open command palette" aria-keyshortcuts="Meta+k Control+k" @click="emit('commands')">
+        <Icon name="search" /><span>Commands</span><kbd>{{ shortcut }}</kbd>
+      </button>
+      <LiveDot v-if="!noTenant" :status="status" accent />
+      <span v-else>{{ mode }}</span>
+    </div>
   </header>
 </template>
-
 <style scoped>
+.topbar, .context, .policy { display:flex; align-items:center; gap:12px }
 .topbar {
-  position: sticky;
-  top: 0;
-  z-index: 30;
-  display: flex;
-  align-items: center;
-  gap: var(--sp-4);
-  height: var(--topbar-h);
   padding: 0 var(--sp-6);
-  background: rgba(0, 0, 0, 0.85);
-  backdrop-filter: blur(8px);
+  min-height: var(--topbar-h);
   border-bottom: 1px solid var(--rule);
 }
-.menu {
-  display: none;
+a { color: var(--muted); text-decoration:none }
+a:hover { color:var(--text) }
+.context { margin-left:auto; gap:22px; flex:none }
+.policy { max-width:30vw; overflow:hidden; white-space:nowrap; font-size:var(--fs-sm); gap:7px; padding-right:22px; border-right:1px solid var(--rule) }
+.menu { display:none }
+.commands { color:var(--text-2); font-weight:400; gap:9px }
+@media(max-width:1100px) { .policy { display:none } }
+@media(max-width:640px) {
+  .commands span, .commands kbd, .home, .home + svg { display:none }
+  .commands { padding:0 8px }
+  .context { gap:10px }
 }
-.facts {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-6);
-  margin: 0;
-  min-width: 0;
-  overflow: hidden;
-}
-.fact {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  white-space: nowrap;
-}
-dt {
-  color: var(--muted);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-dd {
-  margin: 0;
-  color: var(--text);
-  font-size: var(--fs-sm);
-}
-.live {
-  margin-left: auto;
-  flex: none;
-}
-@media (max-width: 1200px) {
-  .fact:nth-child(4),
-  .fact:nth-child(5) {
-    display: none;
-  }
-}
-@media (max-width: 900px) {
-  .topbar {
-    padding: 0 var(--sp-4);
-  }
-  .menu {
-    display: inline-flex;
-  }
-  .fact:nth-child(3) {
-    display: none;
-  }
-}
-@media (max-width: 560px) {
-  .fact:nth-child(2) {
-    display: none;
-  }
+@media(max-width:900px) {
+  .topbar { padding:0 16px; gap:6px }
+  .menu { display:inline-flex }
+  .policy { display:none }
 }
 </style>

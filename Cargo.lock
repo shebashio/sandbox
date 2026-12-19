@@ -4069,6 +4069,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "clap",
  "crossterm",
  "futures",
@@ -4081,6 +4082,7 @@ dependencies = [
  "sbx-proto",
  "sbx-web",
  "sbxd",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

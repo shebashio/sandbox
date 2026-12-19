@@ -197,7 +197,7 @@ impl Tenants {
     async fn current(c: &mut Client) -> Result<(Vec<Sandbox>, quota::Current), ApiError> {
         let list = c
             .sandboxes
-            .list(ListRequest {})
+            .list(ListRequest::default())
             .await?
             .into_inner()
             .sandboxes;

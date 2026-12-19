@@ -47,6 +47,10 @@ const tone = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  padding: 4px 9px;
+  background: var(--panel-raised);
+  border-radius: 20px;
+  text-transform: capitalize;
   font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--text-2);
@@ -60,7 +64,8 @@ const tone = computed(() => {
   flex: none;
 }
 .state-running {
-  color: var(--text);
+  color: var(--green);
+  background: #1c3425;
 }
 .state-running .dot {
   background: var(--green);

@@ -165,3 +165,53 @@ Verified on Apple Silicon, macOS 27.2: `make lint test deny` green (193 tests), 
 - Audit log: chain, rotation, torn-tail recovery and tamper detection unit-tested; vm-smoke checks `sbx audit verify`, the expected event kinds, owner-only mode, and that a stored secret's value is absent.
 - launchd agent: plist generated and linted (`plutil`) in tests; not loaded on this Mac.
 - Release workflow: actionlint clean; not run (no tag pushed). Signing and notarization need Developer ID certificates and notary credentials as repository secrets; the tap needs a `shebashio/homebrew-tap` repository.
+
+## Portal redesign
+- [x] Isolate work on main and trace the existing web routes and live stats.
+- [x] Refresh shared navigation, typography, actions and mobile layout.
+- [x] Build a live fleet view with filtering, sorting and quick terminal access.
+- [x] Test interactions, build the production bundle and review browser previews.
+
+### Review
+
+Production bundle and type check passed. All 82 web tests passed. Chromium verified four real stopped sandboxes, search reset, view switching, creation dialog, details and all six local navigation destinations at phone width. No VM state was changed. Running guest actions and hosted administration were not exercised against a live server.
+
+### Interactive preview
+- [x] Embed the current production bundle and start the loopback server.
+- [x] Verify the signed-in dashboard and leave it open for local testing.
+
+Verified the live dashboard in the in-app browser with four stopped sandboxes.
+
+- [x] Recheck the listener, reload and navigate into a sandbox and back.
+- [x] Open a separate authenticated local browser fallback. Health returned 200 and the served index matched the production build.
+
+### Fleet queries across CLI, portal and API
+- [x] Add optional search, state, template and policy filters to Sandboxes.List. Preserve unfiltered callers and reject invalid states.
+- [x] Add sbx ls filters, JSON and ID-only output with compatibility for older daemons.
+- [x] Extend live web filters, copy a shell-safe CLI query and export matching rows.
+- [x] Verify the daemon, HTTP, CLI and web paths, document examples and refresh the local preview.
+
+### Fleet query review
+85 web tests, type checking, production build, workspace Clippy, rustfmt, five web integration tests and the daemon lifecycle test passed. The rebuilt CLI and in-app browser both selected three Claude sandboxes out of four. Both session-local previews served the production index. No installed binaries or VMs were changed.
+
+### Operations release
+- [x] Bulk start, stop and checkpoint with explicit targets and per-item outcomes.
+- [x] Keyboard palette for navigation and sandbox actions.
+- [x] Bounded resource history with CPU, memory and network activity.
+- [x] Reusable blueprints with validated configuration and explicit workspaces.
+- [x] Searchable audit history with isolation and verification.
+- [x] Authenticated API explorer with schema discovery and safe execution.
+- [x] Opt-in lifecycle webhooks with bounded delivery and safe destinations.
+- [x] Integrate, test and verify a fresh authenticated interactive browser preview.
+
+### Operations review
+
+- 550 Rust tests passed, six ignored. All 95 web tests, production build, rustfmt and workspace Clippy passed.
+- Rebuilt CLI listed 33 methods. Local list and history queries succeeded.
+- Verified the command palette, resource readings, bulk selection, blueprint list, disabled hooks, authenticated list request, audit verification and full reload in the signed-in browser. Both preview builds matched web/dist.
+- No live bulk mutations, new VM launches or outbound webhook deliveries. Webhooks are opt-in and sampled. Resource history is per connection.
+
+### Portal PR
+- [x] Confirm the branch base matches current main and review the intended files.
+- [ ] Verify the staged patch and signed commit, publish and open the PR.
+- [ ] Review every CI result, fix regressions and verify the final revision.

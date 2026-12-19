@@ -140,6 +140,16 @@ pub async fn run(home: Option<&Path>, socket: PathBuf, args: WebArgs) -> Result<
         Guard::new(hosts_for(local, &args.allow_hosts), false),
         env!("CARGO_PKG_VERSION"),
     );
+    let audit = crate::audit::routes(crate::audit::dir_for(home)?, server.state().clone());
+    let server = server.with_routes(audit);
+    let routes = crate::blueprints::routes(home, server.state().clone())?;
+    let server = server.with_routes(routes);
+
+    let server = if local.ip().is_loopback() {
+        crate::hooks::mount(server, &socket)
+    } else {
+        server
+    };
 
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

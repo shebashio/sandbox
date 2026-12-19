@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
+import { downloadBlueprint, listBlueprints, memoryOptions as MEMORY, parseBlueprint, saveBlueprint, type Blueprint } from '../api/blueprints'
 import { rpc } from '../api/client'
 import type { CreateRequest, Sandbox } from '../api/types'
 import { useAction } from '../composables/useAction'
@@ -7,8 +8,8 @@ import { useMe } from '../composables/useMe'
 import { usePolicies } from '../composables/usePolicies'
 import Dialog from './Dialog.vue'
 
-const props = defineProps<{ open: boolean }>()
-const emit = defineEmits<{ close: []; created: [sandbox: Sandbox] }>()
+const props = defineProps<{ open: boolean; blueprint?: Blueprint; expandBlueprints?: boolean }>()
+const emit = defineEmits<{ close: []; saved: []; created: [sandbox: Sandbox] }>()
 
 const TEMPLATES = [
   { id: 'claude', label: 'Claude' },
@@ -16,7 +17,7 @@ const TEMPLATES = [
   { id: 'gemini', label: 'Gemini' },
   { id: 'base', label: 'Base' },
 ] as const
-const MEMORY = [0, 2048, 4096, 8192, 16384]
+
 
 const { hosted } = useMe()
 const { policies, defaultPolicy } = usePolicies()
@@ -35,13 +36,75 @@ const form = reactive({
 })
 const submitted = ref(false)
 
+const choices = ref<Blueprint[]>([])
+const blueprintName = ref('')
+const notice = ref('')
+const saving = ref(false)
+
+function apply(b: Blueprint) {
+  const { template, cpus, memoryMib, policy, idleStop } = b
+  Object.assign(form, { template, cpus, memoryMib, policy, idleStop, gitClone: !hosted.value && b.gitClone,
+    workspace: '', name: '', repository: '' })
+  blueprintName.value = b.name
+  submitted.value = false
+  notice.value = hosted.value && b.gitClone ? 'Hosted sandboxes ignore local clone settings.' : ''
+}
+
+function choose(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const b = choices.value.find(item => item.name === select.value)
+  if (b) apply(b)
+  select.value = ''
+}
+
+async function importFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    if (file.size > 4096) throw Error('Blueprint exceeds 4 KiB.')
+    apply(parseBlueprint(await file.text()))
+  } catch (e) { notice.value = String(e) }
+}
+
+async function save(download: boolean) {
+  saving.value = true
+  try {
+    const { template, cpus, memoryMib, policy, gitClone } = form
+    const b = parseBlueprint(JSON.stringify({ name: blueprintName.value, template, cpus, memoryMib,
+      policy, gitClone, idleStop: form.idleStop.trim() }))
+    if (download) {
+      downloadBlueprint(b)
+      notice.value = 'Exported ' + b.name
+    } else {
+      await saveBlueprint(b)
+      choices.value.push(b)
+      notice.value = 'Saved ' + b.name
+      emit('saved')
+    }
+  } catch (e) { notice.value = String(e) }
+  finally { saving.value = false }
+}
+
 watch(
   () => props.open,
-  (o) => {
-    if (o) {
-      submitted.value = false
-    }
+  async (open, _, cleanup) => {
+    if (!open) return
+    submitted.value = false
+    notice.value = blueprintName.value = ''
+    choices.value = []
+    if (props.blueprint) apply(props.blueprint)
+    else Object.assign(form, { workspace: '', repository: '', name: '' })
+    if (hosted.value) return
+    let active = true
+    cleanup(() => { active = false })
+    try {
+      const items = await listBlueprints()
+      if (active) choices.value = items
+    } catch (e) { if (active) notice.value = String(e) }
   },
+  { immediate: true },
 )
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
@@ -105,6 +168,24 @@ async function submit() {
     @close="emit('close')"
   >
     <form id="new-sandbox" class="form" novalidate @submit.prevent="submit">
+      <details :open="expandBlueprints">
+        <summary>Blueprints{{ blueprintName ? ' · ' + blueprintName : '' }}</summary>
+        <div class="field">
+          <span class="hint">Only template, resources, policy, idle stop and local clone preference are saved. Applying clears workspace, repository and sandbox name.</span>
+          <select v-if="!hosted && choices.length" class="select" aria-label="Apply blueprint" @change="choose">
+            <option value="">Apply saved settings…</option>
+            <option v-for="b in choices" :key="b.name" :value="b.name">{{ b.name }}</option>
+          </select>
+          <label>Import JSON <input type="file" accept=".json" @change="importFile" /></label>
+          <label for="bp-name">Blueprint name</label>
+          <input id="bp-name" v-model="blueprintName" class="input" placeholder="dev" @keydown.enter.prevent />
+          <div>
+            <button v-if="!hosted" type="button" class="btn" :disabled="saving" @click="save(false)">Save blueprint</button>
+            <button type="button" class="btn" @click="save(true)">Export JSON</button>
+          </div>
+        </div>
+      </details>
+      <span v-if="notice" role="status" class="hint">{{ notice }}</span>
       <fieldset class="field">
         <legend class="label">Agent template</legend>
         <div class="segmented" role="radiogroup" aria-label="Agent template">
@@ -135,8 +216,8 @@ async function submit() {
             :aria-invalid="!!show('workspace')"
             aria-describedby="ns-workspace-hint"
           />
-          <span v-if="show('workspace')" class="error">{{ show('workspace') }}</span>
-          <span v-else id="ns-workspace-hint" class="hint">Mounted into the sandbox at the same path.</span>
+          <span v-if="show('workspace')" id="ns-workspace-hint" class="error">{{ show('workspace') }}</span>
+          <span v-else id="ns-workspace-hint" class="hint">{{ form.gitClone ? 'The sandbox works on a separate Git clone.' : 'Mounted into the sandbox at the same path.' }}</span>
           <label class="check">
             <input v-model="form.gitClone" type="checkbox" />
             Clone the repository instead of mounting it
@@ -175,6 +256,7 @@ async function submit() {
           <label for="ns-policy">Egress policy</label>
           <select id="ns-policy" v-model="form.policy" class="select">
             <option value="">Default{{ defaultPolicy?.name ? ` (${defaultPolicy.name})` : '' }}</option>
+            <option v-if="form.policy && !policies.some(p => p.name === form.policy)" :value="form.policy">{{ form.policy }} (unavailable)</option>
             <option v-for="p in policies" :key="p.name" :value="p.name">{{ p.name }}{{ p.builtin ? ' · built-in' : '' }}</option>
           </select>
         </div>
@@ -224,12 +306,22 @@ async function submit() {
 </template>
 
 <style scoped>
+details { padding:12px; border:1px solid var(--rule); border-radius:var(--radius); min-width:0 }
+details .field { margin-top:10px; gap:9px }
+details .field > div { display:flex; gap:8px; flex-wrap:wrap }
+details input[type=file] { max-width:100% }
+summary { cursor:pointer; font-weight:600; overflow-wrap:anywhere }
 .form {
   display: flex;
   flex-direction: column;
   gap: var(--sp-5);
 }
+summary { cursor: pointer; font-weight: 600; }
+details[open] summary { margin-bottom: var(--sp-3); }
+.segmented { display:grid; grid-template-columns: repeat(4, 1fr) }
+.segmented button { padding:0 3px; height:36px }
 fieldset {
+  min-width:0;
   margin: 0;
   padding: 0;
   border: 0;
