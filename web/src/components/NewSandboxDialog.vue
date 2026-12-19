@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { remote } from '../api/target'
 import { computed, reactive, ref, watch } from 'vue'
 import { downloadBlueprint, listBlueprints, memoryOptions as MEMORY, parseBlueprint, saveBlueprint, type Blueprint } from '../api/blueprints'
 import { rpc } from '../api/client'
@@ -114,7 +115,7 @@ const errors = computed(() => {
   const e: Partial<Record<'name' | 'workspace' | 'repository' | 'idleStop' | 'cpus', string>> = {}
   if (form.name && !NAME_RE.test(form.name)) e.name = 'Letters, digits, dot, dash and underscore; start with a letter or digit.'
   if (!hosted.value) {
-    if (!form.workspace.trim()) e.workspace = 'Required: the folder on this machine the agent works in.'
+    if (!form.workspace.trim()) e.workspace = remote ? 'Enter an absolute path on ' + remote.name : 'Required: the folder on this machine the agent works in.'
     else if (!form.workspace.trim().startsWith('/')) e.workspace = 'Use an absolute path, e.g. /Users/you/code/project.'
   } else if (form.repository.trim()) {
     try {
@@ -171,7 +172,7 @@ async function submit() {
       <details :open="expandBlueprints">
         <summary>Blueprints{{ blueprintName ? ' · ' + blueprintName : '' }}</summary>
         <div class="field">
-          <span class="hint">Only template, resources, policy, idle stop and local clone preference are saved. Applying clears workspace, repository and sandbox name.</span>
+          <span class="hint"><template v-if="remote">Blueprints are stored on the controller. </template>Only template, resources, policy, idle stop and local clone preference are saved. Applying clears workspace, repository and sandbox name.</span>
           <select v-if="!hosted && choices.length" class="select" aria-label="Apply blueprint" @change="choose">
             <option value="">Apply saved settings…</option>
             <option v-for="b in choices" :key="b.name" :value="b.name">{{ b.name }}</option>
@@ -204,12 +205,12 @@ async function submit() {
 
       <div class="form-grid">
         <div v-if="!hosted" class="field span-2">
-          <label for="ns-workspace">Workspace path</label>
+          <label for="ns-workspace">Workspace path{{ remote ? ' on ' + remote.name : '' }}</label>
           <input
             id="ns-workspace"
             v-model="form.workspace"
             class="input mono"
-            placeholder="/Users/you/code/project"
+            :placeholder="remote ? '/home/user/project' : '/Users/you/code/project'"
             autocomplete="off"
             spellcheck="false"
             required
@@ -217,7 +218,7 @@ async function submit() {
             aria-describedby="ns-workspace-hint"
           />
           <span v-if="show('workspace')" id="ns-workspace-hint" class="error">{{ show('workspace') }}</span>
-          <span v-else id="ns-workspace-hint" class="hint">{{ form.gitClone ? 'The sandbox works on a separate Git clone.' : 'Mounted into the sandbox at the same path.' }}</span>
+          <span v-else id="ns-workspace-hint" class="hint"><template v-if="remote">Use an absolute path on remote host {{ remote.name }}. </template>{{ form.gitClone ? 'The sandbox works on a separate Git clone.' : 'Mounted into the sandbox at the same path.' }}</span>
           <label class="check">
             <input v-model="form.gitClone" type="checkbox" />
             Clone the repository instead of mounting it

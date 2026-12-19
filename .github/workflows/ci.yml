@@ -160,6 +160,7 @@ jobs:
       - name: VM smoke (kvm, x86_64)
         env:
           SBX_SMOKE_REQUIRE_RESUME: "1"
+          SBX_SMOKE_FLEET: "1"
         run: |
           export SBX_CH="${HOME}/vmm/cloud-hypervisor" SBX_VIRTIOFSD="${HOME}/vmm/virtiofsd"
           PATH="${PWD}/target/debug:${PATH}" scripts/vm-smoke.sh

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { remote } from '../api/target'
 import { nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import Icon from './Icon.vue'
 
@@ -64,7 +65,7 @@ function onBackdrop(e: MouseEvent) {
     <template v-if="open">
       <header class="head">
         <div>
-          <h2 :id="`${id}-title`">{{ title }}</h2>
+          <h2 :id="`${id}-title`">{{ title }}<span v-if="remote" class="muted"> · {{ remote.name }}</span></h2>
           <p v-if="description" :id="`${id}-desc`" class="desc">{{ description }}</p>
         </div>
         <button type="button" class="icon-btn" aria-label="Close" @click="emit('close')">

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::Extension;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -188,10 +188,16 @@ fn lookup(service: &str, method: &str) -> Option<(Call, bool)> {
         })
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct RpcPath {
+    service: String,
+    method: String,
+}
+
 pub(crate) async fn handle(
-    State(app): State<Arc<AppState>>,
+    Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
-    Path((service, method)): Path<(String, String)>,
+    Path(RpcPath { service, method }): Path<RpcPath>,
     Query(params): Query<Params>,
     body: Bytes,
 ) -> Response {
@@ -216,6 +222,11 @@ pub(crate) async fn invoke(
 ) -> Result<Vec<u8>, ApiError> {
     let (call, mutates) = lookup(service, method)
         .ok_or_else(|| ApiError::not_found(format!("no method {service}.{method}")))?;
+    if app.scoped && call.service == "Secrets" && mutates {
+        return Err(ApiError::forbidden(
+            "cannot change secrets through a host route",
+        ));
+    }
     check_params(app.backend.mode(), call, params)?;
     let result = async {
         if let Some(id) = exact_id {

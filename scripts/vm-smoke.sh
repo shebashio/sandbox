@@ -9,7 +9,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 target="${CARGO_TARGET_DIR:-${root}/target}"
 bin="${target}/${PROFILE:-debug}"
-guest="${root}/target/guest"
+guest="${SBX_SMOKE_GUEST_DIR:-${root}/target/guest}"
 # The guest follows the host's architecture (vz on Apple Silicon, kvm on
 # Linux arm64 or x86_64), and so does its kernel's file name.
 case "$(uname -m)" in
@@ -290,7 +290,11 @@ activity_has() { sbx activity "${name}" --json -n 1000 | python3 -c "$1" "${toke
 for _ in $(seq 20); do activity_has '
 import json, sys
 ev = [json.loads(l) for l in sys.stdin]
-assert any(e["kind"] == "exec" and e["argv"][:1] == ["curl"] for e in ev)
+# Earlier network checks also ran curl. Wait for the final command of
+# this monitor probe and its matching exit before asserting the sequence.
+completed = {e["exec_seq"] for e in ev if e["kind"] == "exit"}
+assert any(e["kind"] == "exec" and e["argv"] == ["uname", "-m"]
+           and e["seq"] in completed for e in ev)
 ' 2>/dev/null && break; sleep 0.25; done
 activity_has '
 import json, sys
@@ -418,6 +422,11 @@ sbx stop "${cname}" >/dev/null && sbx start "${cname}" >/dev/null || fail "resta
 [[ "$(sbx exec -T "${cname}" -- git log -1 --format=%s < /dev/null)" == two ]] || fail "clone did not survive stop/start"
 sbx rm --force "${cname}" >/dev/null || fail "rm clone"
 ! g config --get "remote.${remote}.url" >/dev/null || fail "rm left remote ${remote} behind"
+
+if [[ ${SBX_SMOKE_FLEET:-0} == 1 ]]; then
+  echo "==> SSH fleet (loopback, authenticated API, CLI, save/resume)"
+  SBX_BIN="${bin}/sbx" "${root}/scripts/fleet-loopback.sh" "${SBX_HOME}/sbxd.sock" || fail "fleet smoke"
+fi
 
 echo "==> audit"
 # Everything above went into the hash-chained audit log; the chain holds and

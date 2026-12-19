@@ -94,11 +94,16 @@ pub fn session_cookie(id: &str, secure: bool) -> String {
 /// Local `sbx web`: a 256-bit launch token, handed to the browser in the URL
 /// fragment (never sent to a server, never in a log), traded once per tab
 /// for a session cookie. Only the user who started `sbx web` sees the token.
-#[derive(Debug)]
 pub struct LocalToken {
     token: String,
     /// Live session ids, newest last. Bounded: the oldest is forgotten.
     sessions: Mutex<VecDeque<String>>,
+}
+
+impl std::fmt::Debug for LocalToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalToken").finish_non_exhaustive()
+    }
 }
 
 /// Most sessions kept at once (browser tabs that traded the token).

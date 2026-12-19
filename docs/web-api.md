@@ -253,3 +253,80 @@ are refused from then on, and its running sandboxes are stopped (saved).
 | `GET /readyz` | `200` when sbxd (when hosted, the tenant router) answers; otherwise `503` |
 
 Neither needs authentication. Neither returns anything about sandboxes.
+
+## Remote daemons from a local controller
+
+Only a loopback `sbx web` controller exposes the fleet API. The hosted service
+and non-loopback listeners do not mount it. Each profile grants the controller
+the remote user's sbxd authority. Only approve trusted machines, SSH aliases,
+configuration files and sockets. Verify the host fingerprint independently
+and pin it in known_hosts first. The SSH client requires a noninteractive login
+and strict host key checking. It never forwards the authentication agent.
+
+On the controller, substitute your SSH alias and the remote user's absolute
+Unix socket path. Use the same `--home` for the CLI and the web process.
+
+```sh
+sbx host approve dev my-ssh-alias --socket /home/user/.local/share/sbx/sbxd.sock
+sbx host add lab dev
+sbx host probe lab --json
+sbx host list --json
+sbx --host lab ls
+sbx --host lab run base /home/user/project --name demo -- uname -a
+sbx --host lab stop demo
+sbx --host lab start demo
+sbx --host lab exec demo -- pwd
+```
+
+Use `--config /absolute/path` on approval for a dedicated SSH configuration.
+SSH configuration can execute local commands. Approval records the effective SSH host name, user, port and host-key alias.
+A reconnect fails if any of these settings changed. Host keys are verified
+through OpenSSH known_hosts. Keep that trust store and SSH configuration
+under your control. Remove aliases and revoke the profile before retargeting,
+then verify the new host and approve it again. Profiles created before endpoint
+verification also require reapproval.
+Remote workspaces and published ports are on the selected machine. The CLI
+requires an absolute remote workspace and disallows local Git clone integration.
+Use `sbx --host lab api Sandboxes/List --data '{}'` for a read-only query.
+For scripts, take the registration generation from `sbx host list --json`
+and pass `--host lab --host-generation "$generation"` before the command.
+The CLI refuses a stale registration before opening SSH. Portal command
+snippets include this check. Omit `--host` for the local daemon. No host selection persists between commands.
+
+In **Hosts**, register an approved profile, probe it, then open it. Each tab
+keeps its own target. Blueprints live on the controller. Remote secret changes
+are disabled. All endpoints below require the controller session and the usual
+request protection for writes.
+
+| Method | Path under `/api/v1` | Result |
+| --- | --- | --- |
+| GET | `/hosts` | Registered hosts and approved profile names |
+| POST | `/hosts` | Send `{"name":"lab","profile":"dev"}` to receive name, profile and generation |
+| POST | `/hosts/{name}/{generation}/probe` | Send `{}` to query the daemon version and driver |
+| DELETE | `/hosts/{name}/{generation}` | Unregister the alias without deleting any VM |
+| POST | `/hosts/{name}/{generation}/rpc/Sandboxes/List` | Send `{}` for remote inventory |
+
+Use the same host prefix for other RPC, stream and terminal routes. Always
+use the generation returned by registration. A reused name has a new generation.
+Old URLs fail closed. The controller shares up to 16 SSH tunnels, evicting
+unused connections at capacity. If all are active, close a remote tab and retry.
+For connection failures run `sbx host probe lab` and check the host key, login,
+Unix socket permissions and daemon status on the remote host.
+
+Run `sbx host remove lab` followed by `sbx host revoke dev` to withdraw access.
+Remove every alias referencing the profile first. Web processes recheck
+registrations on every request and close withdrawn tunnels on a three-second
+poll. Already issued CLI commands run independently. Unregistering a host
+does not stop its running sandboxes.
+
+The SSH client checks for a stalled connection using a ten-second keepalive
+interval and three unanswered probes. A subsequent request can open a new
+connection. After an interrupted write, inspect the sandbox before retrying.
+The controller does not automatically replay writes.
+
+See the [real-host fleet smoke test](fleet-smoke.md) for lifecycle validation.
+To exercise SSH loss and revocation separately, set `SBX_TEST_HOME` to the
+controller home and `SBX_TEST_HOST` to an existing registered name, then run
+`cargo test -p sbx --lib live_ssh_reconnect_and_revoke -- --ignored`.
+The test copies the approval to a temporary registry and disconnects only
+its own SSH process.

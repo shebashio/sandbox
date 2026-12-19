@@ -1,3 +1,4 @@
+import { remote, scoped } from './target'
 import { markSessionEnded } from './session'
 import type { ErrorBody, Me } from './types'
 
@@ -55,9 +56,9 @@ export async function errorFrom(res: Response): Promise<ApiError> {
 async function send(url: string, init: RequestInit): Promise<Response> {
   let res: Response
   try {
-    res = await fetch(url, { credentials: 'same-origin', ...init })
+    res = await fetch(scoped(url), { credentials: 'same-origin', ...init })
   } catch {
-    throw new ApiError('UNAVAILABLE', 'The sandbox server did not answer. Is `sbx web` still running?', 0)
+    throw new ApiError('UNAVAILABLE', remote ? 'The controller did not answer. Check your connection and try again.' : 'The sandbox server did not answer. Is `sbx web` still running?', 0)
   }
   if (res.status === 401) markSessionEnded()
   if (!res.ok) throw await errorFrom(res)
