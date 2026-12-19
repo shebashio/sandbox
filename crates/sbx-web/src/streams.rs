@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Extension;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt, stream};
@@ -108,7 +108,7 @@ pub(crate) struct HistoryQuery {
 }
 
 pub(crate) async fn history(
-    State(app): State<Arc<AppState>>,
+    Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
     Query(query): Query<HistoryQuery>,
 ) -> Response {
@@ -147,7 +147,7 @@ pub(crate) async fn history(
 /// `GET /api/v1/stream/stats`: every second, every sandbox and the live
 /// counters of the running ones, as `snapshot` events.
 pub(crate) async fn stats(
-    State(app): State<Arc<AppState>>,
+    Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
 ) -> Response {
     #[derive(Serialize)]
@@ -195,7 +195,7 @@ pub(crate) async fn stats(
 /// `GET /api/v1/stream/activity`: programs the sandboxes ran, held ones
 /// first, then live.
 pub(crate) async fn activity(
-    State(app): State<Arc<AppState>>,
+    Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
     Query(f): Query<Filter>,
 ) -> Response {
@@ -217,7 +217,7 @@ pub(crate) async fn activity(
 /// `GET /api/v1/stream/network`: a `snapshot` of the connection log, then
 /// each new `entry`.
 pub(crate) async fn network(
-    State(app): State<Arc<AppState>>,
+    Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
     Query(f): Query<Filter>,
 ) -> Response {
@@ -253,9 +253,9 @@ pub(crate) async fn network(
 
 /// `GET /api/v1/stream/logs/{sandbox}`: what a sandbox logged, then live.
 pub(crate) async fn logs(
-    State(app): State<Arc<AppState>>,
+    Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
-    Path(sandbox): Path<String>,
+    Path(crate::SandboxPath { sandbox }): Path<crate::SandboxPath>,
     Query(t): Query<Tail>,
 ) -> Response {
     let req = SandboxLogsRequest {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { remote } from '../api/target'
 import { RouterLink, useRoute } from 'vue-router'
 import { useMe } from '../composables/useMe'
 import Icon from './Icon.vue'
@@ -42,8 +43,9 @@ const isActive = (n: NavItem) =>
       </ul>
     </nav>
     <div class="foot">
-      <span class="pill">{{ mode === 'hosted' ? 'Hosted' : 'Local' }}</span>
-      <span v-if="me?.email" class="who ellipsis" :title="me.email">{{ me.email }}</span>
+      <span class="pill">{{ remote ? 'Remote' : mode === 'hosted' ? 'Hosted' : 'Local' }}</span>
+      <span v-if="remote" class="who ellipsis" :title="remote.name">{{ remote.name }}</span>
+      <span v-else-if="me?.email" class="who ellipsis" :title="me.email">{{ me.email }}</span>
       <span v-else class="who muted">sbx {{ me?.version || 'web' }}</span>
     </div>
   </aside>

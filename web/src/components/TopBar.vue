@@ -5,6 +5,7 @@ import { usePolicies } from '../composables/usePolicies'
 import { useStats } from '../composables/useStats'
 import { useRoute } from 'vue-router'
 import Icon from './Icon.vue'
+import HostSwitcher from './HostSwitcher.vue'
 import LiveDot from './LiveDot.vue'
 
 defineProps<{ menuOpen: boolean }>()
@@ -12,7 +13,7 @@ const emit = defineEmits<{ toggleMenu: []; commands: [] }>()
 
 const { status } = useStats()
 const { defaultPolicy, loaded: policiesLoaded } = usePolicies()
-const { noTenant, mode } = useMe()
+const { noTenant, mode, me } = useMe()
 
 const policyText = computed(() => {
   if (!policiesLoaded.value) return '—'
@@ -35,7 +36,8 @@ const shortcut = /mac/i.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
     >
       <Icon name="menu" :size="18" />
     </button>
-    <RouterLink class="home" to="/">{{ mode === 'hosted' ? 'Hosted' : 'Local' }} workspace</RouterLink>
+    <HostSwitcher v-if="me?.mode === 'local'" />
+    <RouterLink v-else class="home" to="/">{{ mode === 'hosted' ? 'Hosted' : 'Local' }} workspace</RouterLink>
     <Icon name="chevron" :size="14" />
     <span class="ellipsis">{{ route.params.name || route.meta.title }}</span>
     <div class="context">

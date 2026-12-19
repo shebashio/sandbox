@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { remote } from '../../api/target'
 import { computed, ref, watch } from 'vue'
 import { errorMessage, rpc } from '../../api/client'
 import type { PortsResponse, PublishedPort, Sandbox } from '../../api/types'
@@ -101,7 +102,7 @@ const linkFor = (p: PublishedPort) => {
           :aria-invalid="!!specError"
         />
         <span v-if="specError" class="error">{{ specError }}</span>
-        <span v-else class="hint">Listens on 127.0.0.1 unless you name another address. The service must listen on 0.0.0.0 in the sandbox.</span>
+        <span v-else class="hint">Listens on 127.0.0.1{{ remote ? ' on ' + remote.name : '' }} unless you name another address. The service must listen on 0.0.0.0 in the sandbox.</span>
       </div>
       <button type="submit" class="btn btn-primary" :disabled="!spec.trim() || isBusy('publish')">
         <Icon name="plus" :size="14" /> Publish
@@ -119,12 +120,12 @@ const linkFor = (p: PublishedPort) => {
       <template #cell-protocol="{ row }">{{ row.protocol || 'tcp4' }}</template>
       <template #cell-actions="{ row }">
         <div class="actions">
-          <a v-if="linkFor(row)" :href="linkFor(row) ?? undefined" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost">Open</a>
+          <a v-if="!remote && linkFor(row)" :href="linkFor(row) ?? undefined" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost">Open</a>
           <button v-if="!hosted" type="button" class="btn btn-sm" @click="unpublish(row)">Unpublish</button>
         </div>
       </template>
       <template #empty>
-        <EmptyState icon="plug" title="No ports published" :text="hosted ? 'This sandbox has no published ports.' : 'Publish a port to reach a server running in the sandbox from this machine.'" />
+        <EmptyState icon="plug" title="No ports published" :text="remote ? 'Ports are published on ' + remote.name + '.' : hosted ? 'This sandbox has no published ports.' : 'Publish a port to reach a server running in the sandbox from this machine.'" />
       </template>
     </DataTable>
   </div>

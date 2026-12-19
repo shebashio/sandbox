@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { unavailable } from './api/target'
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import { sessionEnded } from './api/session'
@@ -14,7 +15,7 @@ import TopBar from './components/TopBar.vue'
 import { useMe } from './composables/useMe'
 
 const palette = ref<InstanceType<typeof CommandPalette>>()
-const { noTenant, hosted } = useMe()
+const { noTenant, hosted, me } = useMe()
 const menuOpen = ref(false)
 const route = useRoute()
 const closeMenu = () => { menuOpen.value = false }
@@ -42,7 +43,7 @@ watch(
         <RouterView v-slot="{ Component, route: current }">
           <!-- An admin without a tenant: tenant pages would only answer 403. -->
           <NoTenant v-if="noTenant && current.meta.tenant" />
-          <NotFoundView v-else-if="current.meta.local && hosted" />
+          <NotFoundView v-else-if="unavailable(current.matched[0]?.path ?? '') || (current.meta.local && hosted) || (current.name === 'hosts' && me?.mode !== 'local')" />
           <component :is="Component" v-else />
         </RouterView>
       </main>

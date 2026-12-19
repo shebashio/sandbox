@@ -1,3 +1,4 @@
+import { scoped } from './target'
 import type { Terminal } from '@xterm/xterm'
 import type { TerminalServerMessage } from './types'
 
@@ -28,7 +29,7 @@ export function terminalUrl(
 ): string {
   const scheme = loc.protocol === 'https:' ? 'wss:' : 'ws:'
   const q = new URLSearchParams({ mode, cols: String(cols), rows: String(rows) })
-  return `${scheme}//${loc.host}/api/v1/terminal/${encodeURIComponent(sandbox)}?${q.toString()}`
+  return `${scheme}//${loc.host}${scoped("/api/v1/terminal/")}${encodeURIComponent(sandbox)}?${q.toString()}`
 }
 
 /** Parses one text frame from the server; null when it is not one we know. */

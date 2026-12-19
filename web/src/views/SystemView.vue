@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { hostCommand } from '../lib/fleet'
+import { remote } from '../api/target'
 import { computed, ref } from 'vue'
 import { errorMessage, rpc } from '../api/client'
 import type { InfoResponse } from '../api/types'
@@ -32,7 +34,7 @@ const facts = computed<FieldRow[]>(() => [
   { label: 'sbxd version', value: info.value?.version ?? '' },
   { label: 'Driver', value: info.value?.driver ?? '' },
   { label: 'Web server', value: me.value?.version ?? '' },
-  { label: 'Mode', value: mode.value === 'hosted' ? 'hosted (sbx-api)' : 'local (sbx web)' },
+  { label: 'Mode', value: remote ? 'remote · ' + remote.name : mode.value === 'hosted' ? 'hosted (sbx-api)' : 'local (sbx web)' },
   ...(me.value?.email ? [{ label: 'Signed in as', value: me.value.email }] : []),
   ...(me.value?.tenant ? [{ label: 'Tenant', value: me.value.tenant, mono: true }] : []),
 ])
@@ -40,7 +42,7 @@ const facts = computed<FieldRow[]>(() => [
 
 <template>
   <section class="view" aria-labelledby="sys-title">
-    <PageHeader heading-id="sys-title" title="System" subtitle="The sandbox daemon and the host checks behind sbx doctor.">
+    <PageHeader heading-id="sys-title" title="System" :subtitle="`The sandbox daemon and the host checks behind ${hostCommand('doctor')}.`">
       <button type="button" class="btn" :disabled="loading" @click="load"><Icon name="refresh" :size="14" /> Re-run checks</button>
     </PageHeader>
     <p v-if="error" class="danger-text" role="alert">{{ error }}</p>

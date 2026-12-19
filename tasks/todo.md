@@ -215,3 +215,47 @@ Verified the live dashboard in the in-app browser with four stopped sandboxes.
 - [x] Confirm the branch base matches current main and review the intended files.
 - [ ] Verify the staged patch and signed commit, publish and open the PR.
 - [ ] Review every CI result, fix regressions and verify the final revision.
+
+### P0 fleet and isolation
+- [x] Add a private registry for explicit SSH targets and host aliases, with health checks and pinned host verification.
+- [x] Route host-scoped CLI calls and authenticated web/API lifecycle requests without changing global defaults or falling back to local.
+- [x] Harden session, routing and transport boundaries. Add independent negative tests.
+- [x] Verify real SSH to the Lima KVM testbed, sandbox lifecycle and isolation. Rebuild and reload the interactive preview.
+
+### Acceptance
+Local mode keeps its existing API and hosted tenants cannot reach the local host registry. Browser sessions can register approved targets only. No host credentials cross the API. Confirm remote routing with read and mutation tests using disposable VMs only.
+
+### Fleet review
+Verified the controller against the local daemon and a Lima Ubuntu ARM64 KVM daemon through pinned SSH. Created a disposable guest via CLI, saved and resumed it via HTTP, recovered a marker from guest shared memory via CLI, and opened and disconnected its shell from the browser. Left the guest running for the interactive preview in a separate registry. Existing VMs were untouched.
+
+570 Rust and 100 frontend tests passed. Workspace Clippy, rustfmt, the production web build and diff checks passed. Network and login-keychain tests remain opt-in. Independent routing tests cover separate daemon state, stale targets, hosted access, authentication, streams and terminal requests. This does not constitute an external security audit.
+
+### Continuous fleet plan
+Goal — a developer can safely run an agent on a selected local or remote machine, inspect it, recover from a disconnect, and resume work from the CLI, portal or API. Every iteration starts with a reproducible case, fixes it, runs focused checks, then records evidence here.
+
+- [x] 1. Protect host identity through removal, alias reuse and reconnect. Test revocation with active connections, dead SSH recovery and stale writes. Never replay a mutation or redirect to local.
+- [x] 2. Make inventory and health usable for humans and scripts. Expose consistent machine-readable CLI results, help the portal recover from a failed probe, and check host-specific commands.
+- [x] 3. Make the real-host smoke repeatable with opt-in, disposable resources. Verify local separation, remote exec, save/resume, removal and cleanup. Document prerequisites and recovery.
+- [x] 4. Run workspace tests, lint, release web build and a real browser walkthrough. Refresh the signed-in preview and record validation boundaries.
+
+### Fleet iteration review
+Retain existing sandbox data and unrelated changes. Keep approval local. Completion requires passing automated checks plus a live Ubuntu KVM run and a usable portal. Track x86_64 and external audit separately from evidence obtained here.
+
+The Ubuntu ARM64 KVM smoke passed through API create, CLI start, guest shared memory retention, stop and verified removal. A separate SSH test terminated its own connection, verified reconnection and withdrew access with an active lease. Added generation pins for copied commands and matching CLI/HTTP inventory and probe fields.
+
+The final build rejects duplicate generations and changed SSH endpoints. Verified 575 default Rust tests, 103 browser-app tests, the opt-in live SSH reconnect test and a second real-host lifecycle smoke. Clippy with warnings denied, formatting, diff checks and the production UI build passed. Checked driver and version in the signed-in portal, reloaded the remote inventory and verified the copied CLI command includes its registration generation.
+
+### Fleet Linux validation
+- [x] Check prior x86_64 evidence and PR status.
+- [x] Exercise real SSH fleet lifecycle on the existing Linux KVM CI fixture using an isolated test account or local loopback endpoint.
+- [x] Verify script safety, cleanup, workflow and available live tests.
+
+### Linux review
+PR #45 at be38c55 passed the original GitHub x86_64 vm-smoke-linux check (run 50425533792, job 155586078602). The extended job remains local. On Ubuntu ARM64 with kernel 6.8.0-147-generic, the complete VM smoke passed with resume required, loopback SSH fleet checks enabled, the rebuilt sbx and sbxd, and installed guest assets. Fixed a command-monitor race by waiting for the final probe command and matching exit. Verified temporary server and directory cleanup on success and injected failure. Verified portal health and the remote KVM probe afterward.
+
+The macOS workspace passed 575 tests and Ubuntu passed 241 sbx and sbx-web tests. Clippy passed on both. Actionlint, formatting, both new scripts under ShellCheck, the existing VM smoke at ShellCheck warning level, and diff whitespace checks passed.
+
+### Publish fleet
+- [x] Confirm the portal parent and check branch availability.
+- [ ] Sign and push the fleet changes, then open a PR against the portal branch.
+- [ ] Check Linux x86_64 KVM and all other CI jobs, fix failures and verify the published revision.

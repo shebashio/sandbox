@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { remote } from '../api/target'
 import { computed } from 'vue'
 import { useMe } from '../composables/useMe'
 
@@ -21,8 +22,9 @@ const reload = () => window.location.reload()
     </template>
     <template v-else>
       <h1 id="ended-title">Session ended</h1>
-      <p>This browser session is no longer valid. Run <code>sbx web</code> again in your terminal to open a new one.</p>
-      <pre class="cmd"><span class="muted">$</span> sbx web</pre>
+      <p v-if="remote">Sign in again on the controller, then reload this tab to return to {{ remote.name }}.</p>
+      <p v-else>This browser session is no longer valid. Run <code>sbx web</code> again in your terminal to open a new one.</p>
+      <pre v-if="!remote" class="cmd"><span class="muted">$</span> sbx web</pre>
     </template>
   </main>
 </template>

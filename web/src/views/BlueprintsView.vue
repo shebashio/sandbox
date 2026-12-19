@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { remote } from '../api/target'
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteBlueprint, downloadBlueprint, listBlueprints, type Blueprint } from '../api/blueprints'
@@ -47,7 +48,9 @@ function created(s: Sandbox) {
 
 <template>
   <section class="blueprints">
-    <PageHeader title="Blueprints" subtitle="Reuse an agent, resources and policy. Choose a workspace each time you launch.">
+    <PageHeader title="Blueprints" :subtitle="remote
+      ? 'Blueprints are stored on the controller. Launches run on ' + remote.name + '.'
+      : 'Reuse an agent, resources and policy. Choose a workspace each time you launch.'">
       <button class="btn btn-primary" @click="launch()"><Icon name="plus" /> New or import</button>
     </PageHeader>
     <p v-if="error" role="alert">{{ error }} <button class="btn" @click="refresh">Retry</button></p>
