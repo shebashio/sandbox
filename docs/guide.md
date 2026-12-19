@@ -336,6 +336,24 @@ boundary. `sbx exec` and `sbx shell` on the same sandbox run commands as
 usual. The agent templates follow the image's `latest` tag (signature-checked,
 digest recorded on the sandbox); `base` is pinned by digest.
 
+**Updating an agent.** Run `npm install -g @anthropic-ai/claude-code@latest`
+or `npm install -g @openai/codex@latest` in the corresponding guest shell.
+Restart the CLI to use the new version. Check with `claude --version` or
+`codex --version`. No sudo is needed.
+
+For non-root sessions in agent templates, sbxd defaults `NPM_CONFIG_PREFIX`
+to `/home/agent/.local`. A prefix supplied in the exec environment takes
+precedence. On an older daemon, if `npm prefix -g` prints `/usr/local` and npm
+reports `EACCES`, run `npm config set prefix "$HOME/.local" --location=user`
+inside the guest. This setting persists on the state disk.
+
+npm 12 can report a successful install while skipping Claude Code’s native
+installer. The Claude launcher seeds a new user npmrc with permission for
+that package only. It leaves existing user configuration intact. If your
+configuration blocks that script, use a one-time explicit install with
+`npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@latest`
+and verify the CLI starts.
+
 **Docker in the sandbox.** sbx-init starts `dockerd` at boot in templates
 that have it, restarts it if it dies, and stops it cleanly (containers get
 5 s) before the VM powers off. Its socket is `/var/run/docker.sock`, owned by

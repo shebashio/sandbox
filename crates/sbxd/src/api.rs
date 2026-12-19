@@ -373,6 +373,7 @@ impl Sandboxes for Api {
         for (k, v) in self.d.sandbox_env(&rec.id).await {
             start.env.entry(k).or_insert(v);
         }
+        crate::agents::default_npm_prefix(&rec.template, &mut start);
         // argv can carry secrets, so only the program name is logged.
         info!(
             event = "sandbox.exec",

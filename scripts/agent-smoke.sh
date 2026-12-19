@@ -60,6 +60,22 @@ for _ in $(seq 50); do [[ -S "${SBX_HOME}/sbxd.sock" ]] && break; sleep 0.1; don
 sbx() { "${bin}/sbx" "$@"; }
 sbx policy init balanced >/dev/null || fail "policy init"
 
+# Exercise ordinary global installs without the bootstrap flags. A successful
+# npm exit alone is insufficient: a skipped postinstall can leave a broken CLI.
+check_update() {
+  local sandbox=$1 package=$2 command=$3
+  sbx exec -T "${sandbox}" -- sh -ec '
+    cd "$HOME"
+    test "$(id -u)" -ne 0
+    test "$(npm prefix -g)" = "$HOME/.local"
+    test -w "$(npm root -g)"
+    npm install -g --no-audit --no-fund "$1@latest"
+    "$2" --version
+    npm update -g --no-audit --no-fund "$1"
+    "$2" --version
+  ' sh "${package}" "${command}" < /dev/null || fail "global npm update: ${command}"
+}
+
 echo "==> sbx run claude (builds the disk, boots, installs Claude Code from npm)"
 start=$(date +%s)
 out="$(sbx run claude "${work}" -- --version < /dev/null 2>"${home}/run.err")" || fail "run claude: $(cat "${home}/run.err")"
@@ -69,6 +85,8 @@ grep -q "installing Claude Code" "${home}/run.err" || fail "no install on first 
 name="$(sbx ls | awk 'NR>1 {print $1; exit}')"
 [[ "$(sbx exec -T "${name}" -- sh -c 'command -v claude' < /dev/null)" == "/home/agent/.local/bin/claude" ]] \
   || fail "claude not installed in the agent's home"
+
+check_update "${name}" @anthropic-ai/claude-code claude
 
 echo "==> docker engine"
 dx() { sbx exec -T "${name}" -- "$@" < /dev/null; }
@@ -116,6 +134,8 @@ for agent in codex gemini; do
   out="$(sbx run "${agent}" "${work}" -- --version < /dev/null 2>"${home}/run.err")" || fail "run ${agent}: $(cat "${home}/run.err")"
   [[ "${out}" =~ [0-9]+\.[0-9]+\.[0-9]+ ]] || fail "${agent} --version printed: ${out}"
   echo "    ${agent}: ${out}"
-  sbx rm --force "$(sbx ls | awk -v a="-${agent}" 'NR>1 && index($1, a) {print $1; exit}')" >/dev/null || fail "rm ${agent}"
+  name="$(sbx ls | awk -v a="-${agent}" 'NR>1 && index($1, a) {print $1; exit}')"
+  if [[ ${agent} == codex ]]; then check_update "${name}" @openai/codex codex; fi
+  sbx rm --force "${name}" >/dev/null || fail "rm ${agent}"
 done
 echo "PASS"
