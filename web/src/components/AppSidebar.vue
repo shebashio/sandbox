@@ -1,31 +1,14 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { useMe } from '../composables/useMe'
 import Icon from './Icon.vue'
-import type { IconName } from './icons'
+import { useNavigation, type NavItem } from '../composables/useNavigation'
 
 defineProps<{ open: boolean }>()
 const emit = defineEmits<{ navigate: [] }>()
-const { me, mode, admin } = useMe()
+const { me, mode } = useMe()
 const route = useRoute()
-interface NavItem {
-  to: string
-  label: string
-  icon: IconName
-  also?: string
-}
-const NAV: readonly NavItem[] = [
-  { to: '/', label: 'Sandboxes', icon: 'sandboxes', also: '/sandboxes/' },
-  { to: '/network', label: 'Network', icon: 'network' },
-  { to: '/activity', label: 'Activity', icon: 'activity' },
-  { to: '/policies', label: 'Policies', icon: 'policies' },
-  { to: '/secrets', label: 'Secrets', icon: 'secrets' },
-  { to: '/system', label: 'System', icon: 'system' },
-]
-const ADMIN: NavItem = { to: '/admin', label: 'Admin', icon: 'tenants' }
-// Admin is for hosted admins only; the server refuses everybody else.
-const nav = computed(() => (admin.value && mode.value === 'hosted' ? [...NAV, ADMIN] : NAV))
+const nav = useNavigation()
 
 // A section stays lit on its detail pages (/policies/x, /sandboxes/x).
 const isActive = (n: NavItem) =>
@@ -37,12 +20,12 @@ const isActive = (n: NavItem) =>
     <div class="brand">
       <RouterLink to="/" class="brand-link" aria-label="SHE BASH Sandbox home" @click="emit('navigate')">
         <img src="/shebash-inline-white.png" alt="SHE BASH" class="logo" width="130" height="14" />
-        <span class="product">Sandbox</span>
       </RouterLink>
     </div>
     <nav>
       <ul>
         <li v-for="n in nav" :key="n.to">
+          <div v-if="n.group" class="group">{{ n.group }}</div>
           <RouterLink
             :to="n.to"
             class="nav-link"
@@ -61,7 +44,7 @@ const isActive = (n: NavItem) =>
     <div class="foot">
       <span class="pill">{{ mode === 'hosted' ? 'Hosted' : 'Local' }}</span>
       <span v-if="me?.email" class="who ellipsis" :title="me.email">{{ me.email }}</span>
-      <span v-else class="who muted">sbx web</span>
+      <span v-else class="who muted">sbx {{ me?.version || 'web' }}</span>
     </div>
   </aside>
 </template>
@@ -74,7 +57,7 @@ const isActive = (n: NavItem) =>
   display: flex;
   flex-direction: column;
   width: var(--sidebar-w);
-  background: var(--black);
+  background: #11151a;
   border-right: 1px solid var(--rule);
 }
 .brand {
@@ -92,21 +75,18 @@ const isActive = (n: NavItem) =>
 }
 .logo {
   display: block;
-  height: 14px;
+  height: 15px;
   width: auto;
 }
-.product {
-  padding-left: 12px;
-  border-left: 1px solid var(--rule-strong);
-  font-family: var(--font-head);
-  font-weight: 400;
-  font-size: 15px;
-  line-height: 18px;
-  color: var(--text);
+.group {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  margin: 16px 12px 7px;
 }
+li:first-child .group { margin-top: 0; }
 nav {
   flex: 1;
-  padding: 16px 12px;
+  padding: 18px 12px;
   overflow-y: auto;
 }
 ul {
@@ -122,7 +102,7 @@ ul {
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 36px;
+  height: 39px;
   padding: 0 12px;
   border-radius: var(--radius);
   color: var(--muted);
@@ -135,8 +115,8 @@ ul {
   background: var(--hover);
 }
 .nav-link.active {
-  color: var(--text);
-  background: var(--panel-raised);
+  color: var(--green);
+  background: #203326;
 }
 .nav-link.active::before {
   content: '';
@@ -146,7 +126,7 @@ ul {
   bottom: 8px;
   width: 2px;
   border-radius: 2px;
-  background: var(--white);
+  background: var(--green);
 }
 .foot {
   display: flex;
@@ -161,11 +141,13 @@ ul {
 }
 @media (max-width: 900px) {
   .sidebar {
+    visibility: hidden;
     transform: translateX(-100%);
     transition: transform 200ms var(--ease);
     box-shadow: var(--shadow);
   }
   .sidebar.open {
+    visibility: visible;
     transform: none;
   }
 }

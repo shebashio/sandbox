@@ -61,6 +61,27 @@ person's tenant, and there is no way to name another.
 - A tenant whose sandbox service is down (or whose socket is not served by
   the tenant's own user): `503` `{"code":"UNAVAILABLE",…}`.
 
+## Method discovery
+
+Authenticated `GET /api/v1/methods` returns the RPC allowlist as an array.
+Each entry has `service`, `method`, `mutates` and a `schema` containing input
+and output message names plus request fields as JSON name, type and repeated
+flag tuples. The web API explorer lists both reads and writes. Its request
+editor runs only reads using the current session.
+
+```sh
+sbx api
+sbx api --json
+sbx api Sandboxes/List
+sbx api Sandboxes/List --data '{"state":"STATE_RUNNING"}'
+```
+
+The first three commands work offline. The last dispatches a read through
+the local daemon socket. Use dedicated commands for writes. The catalog
+includes [bulk actions](bulk.md), an HTTP composite over individual RPCs.
+Other HTTP routes are documented separately for [resource streams](analytics.md),
+[blueprints](blueprints.md), [audit search](audit.md) and [webhooks](hooks.md).
+
 ## Unary calls
 
 ```
@@ -96,6 +117,22 @@ Hosted mode changes some requests before they reach sbxd. In
   inside the sandbox after it starts.
 
 `PublishPorts` is refused when hosted.
+
+### Filter sandboxes
+
+`POST /api/v1/rpc/Sandboxes/List` accepts an empty object for all sandboxes
+or any combination of these optional fields.
+
+```json
+{"search":"demo","state":"STATE_RUNNING","template":"base","policy":"balanced"}
+```
+
+All filters must match. Template and policy are exact names. State uses
+the protobuf enum, with `STATE_UNSPECIFIED` selecting every state.
+Search ignores case and matches a substring of the name, ID, workspace,
+template, policy, state or published port mapping. As with other proto3 JSON
+responses, an empty result omits the repeated field. Read `sandboxes ?? []`.
+The CLI and portal exports produce the array directly.
 
 ## Errors
 

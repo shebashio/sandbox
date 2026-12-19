@@ -193,7 +193,14 @@ message GetRequest {
   string sandbox = 1;
 }
 
-message ListRequest {}
+// Filters combine with AND. Defaults select every sandbox.
+message ListRequest {
+  // Case-insensitive substring of name, id, workspace, template, state, policy or ports.
+  string search = 1;
+  State state = 2;
+  string template = 3;
+  string policy = 4;
+}
 
 message SandboxStatsRequest {}
 

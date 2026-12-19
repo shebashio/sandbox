@@ -102,6 +102,13 @@ export interface PortsResponse {
   ports?: PublishedPort[]
 }
 
+export interface ListRequest {
+  search?: string
+  state?: State
+  policy?: string
+  template?: string
+}
+
 export interface ListResponse {
   sandboxes?: Sandbox[]
 }

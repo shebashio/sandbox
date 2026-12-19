@@ -93,7 +93,7 @@ function onRowClick(e: MouseEvent, row: T) {
   overflow: auto;
   border: 1px solid var(--rule);
   border-radius: var(--radius-lg);
-  background: var(--black);
+  background: var(--panel);
   max-height: 70vh;
 }
 .table-wrap.fill {

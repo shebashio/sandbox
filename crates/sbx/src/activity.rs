@@ -478,7 +478,7 @@ pub fn follow_line(
 
 async fn names(c: &mut SandboxesClient<Channel>) -> Result<HashMap<String, String>> {
     let list = c
-        .list(ListRequest {})
+        .list(ListRequest::default())
         .await
         .map_err(crate::status_error)?
         .into_inner();

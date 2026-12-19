@@ -5,9 +5,14 @@
 
 pub mod activity;
 pub mod audit;
+pub mod blueprints;
+pub mod bulk;
 pub mod checkpoint;
 pub mod exec;
+pub mod explorer;
 pub mod git;
+pub mod history;
+pub mod hooks;
 pub mod idle;
 pub mod inspect;
 pub mod launchd;

@@ -22,6 +22,7 @@
 //! `audit-<first seq, 20 digits>.jsonl` and the chain continues in a new one.
 //! Rotated files are never deleted by sbxd.
 
+pub mod explorer;
 mod layer;
 mod otlp;
 pub mod time;
@@ -146,7 +147,9 @@ fn decode(line: &str) -> Result<Record, String> {
         return Err("not an audit line".to_owned());
     }
     let split = line.len() - HASH_SUFFIX_LEN;
-    let (head, suffix) = line.split_at(split);
+    let (head, suffix) = line
+        .split_at_checked(split)
+        .ok_or("invalid hash boundary")?;
     let claimed = suffix
         .strip_prefix(HASH_KEY)
         .and_then(|s| s.strip_suffix("\"}"))
@@ -156,7 +159,7 @@ fn decode(line: &str) -> Result<Record, String> {
     if actual != claimed {
         return Err(format!("hash mismatch (line hashes to {actual})"));
     }
-    let record: Record = serde_json::from_str(line).map_err(|e| format!("bad JSON: {e}"))?;
+    let record: Record = serde_json::from_str(line).map_err(|_| "bad audit JSON")?;
     if record.hash != claimed {
         return Err("hash member does not match the line".to_owned());
     }
@@ -408,6 +411,10 @@ pub struct VerifyError {
 /// Checks every line of the log in `dir`: each line's own hash, `seq`
 /// increasing by one, and `prev` naming the line before, across files.
 pub fn verify(dir: &Path) -> Result<Report, VerifyError> {
+    visit(dir, |_| {})
+}
+
+fn visit(dir: &Path, mut accept: impl FnMut(&Record)) -> Result<Report, VerifyError> {
     let fail = |file: &Path, line: usize, reason: String| VerifyError {
         file: file.to_owned(),
         line,
@@ -424,16 +431,30 @@ pub fn verify(dir: &Path) -> Result<Report, VerifyError> {
         from_genesis: true,
     };
     for path in &paths {
+        let file = File::open(path).map_err(|e| fail(path, 0, e.to_string()))?;
+        // Snapshot the length so a busy daemon cannot keep the scan running.
+        let len = file
+            .metadata()
+            .map_err(|e| fail(path, 0, e.to_string()))?
+            .len();
+        let mut reader = BufReader::new(file.take(len));
         let mut text = String::new();
-        File::open(path)
-            .and_then(|mut f| f.read_to_string(&mut text))
-            .map_err(|e| fail(path, 0, e.to_string()))?;
-        if !text.is_empty() && !text.ends_with('\n') {
-            let n = text.lines().count();
-            return Err(fail(path, n, "incomplete last line".to_owned()));
-        }
-        for (i, line) in text.lines().enumerate() {
-            let n = i + 1;
+        for n in 1.. {
+            text.clear();
+            if reader
+                .read_line(&mut text)
+                .map_err(|e| fail(path, n, e.to_string()))?
+                == 0
+            {
+                if reader.get_ref().limit() != 0 {
+                    return Err(fail(path, n, "file shortened during verification".into()));
+                }
+                break;
+            }
+            let line = text
+                .strip_suffix('\n')
+                .ok_or_else(|| fail(path, n, "incomplete last line".into()))?;
+            let line = line.strip_suffix('\r').unwrap_or(line);
             let record = decode(line).map_err(|r| fail(path, n, r))?;
             match &tip {
                 None => {
@@ -444,7 +465,7 @@ pub fn verify(dir: &Path) -> Result<Report, VerifyError> {
                     }
                 }
                 Some((seq, hash)) => {
-                    if record.seq != seq + 1 {
+                    if seq.checked_add(1) != Some(record.seq) {
                         return Err(fail(path, n, format!("seq {} follows {seq}", record.seq)));
                     }
                     if record.prev != *hash {
@@ -456,6 +477,7 @@ pub fn verify(dir: &Path) -> Result<Report, VerifyError> {
                     }
                 }
             }
+            accept(&record);
             report.records += 1;
             report.last_seq = record.seq;
             tip = Some((record.seq, record.hash));

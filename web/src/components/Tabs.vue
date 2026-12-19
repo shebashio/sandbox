@@ -50,7 +50,8 @@ function onKey(e: KeyboardEvent, i: number) {
   gap: 2px;
   border-bottom: 1px solid var(--rule);
   overflow-x: auto;
-  scrollbar-width: none;
+  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 .tab {
   position: relative;
@@ -79,9 +80,9 @@ function onKey(e: KeyboardEvent, i: number) {
   position: absolute;
   left: 8px;
   right: 8px;
-  bottom: -1px;
+  bottom: 0;
   height: 2px;
-  background: var(--white);
+  background: var(--green);
   border-radius: 2px;
 }
 .count {

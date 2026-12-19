@@ -660,7 +660,7 @@ async fn poll(
     let mut tick: u32 = 0;
     let mut woken = true;
     loop {
-        let msg = match sandboxes.list(ListRequest {}).await {
+        let msg = match sandboxes.list(ListRequest::default()).await {
             Ok(list) => {
                 // An older daemon has no Stats: show no usage, not an error.
                 let stats = sandboxes

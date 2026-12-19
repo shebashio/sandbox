@@ -79,7 +79,7 @@ const resources = computed<FieldRow[]>(() => {
 
 <template>
   <div class="overview">
-    <section class="card card-pad live" aria-labelledby="ov-usage">
+    <section v-if="sandbox.state === 'STATE_RUNNING'" class="card card-pad live" aria-labelledby="ov-usage">
       <h2 id="ov-usage" class="section-title">Live usage</h2>
       <div class="meters">
         <div class="meter">
@@ -101,6 +101,10 @@ const resources = computed<FieldRow[]>(() => {
       </div>
       <p v-if="!u" class="muted note">Usage appears while the sandbox runs and its guest reports it.</p>
     </section>
+    <div v-else class="live muted">
+      Created <RelTime :at="unixSeconds(sandbox.createdAtUnix)" />
+      <span v-if="sandbox.state === 'STATE_STOPPED' || sandbox.state === 'STATE_CREATED'"> · Start the sandbox to see live usage.</span>
+    </div>
 
     <section class="card card-pad" aria-labelledby="ov-id">
       <h2 id="ov-id" class="section-title">Sandbox</h2>
@@ -274,14 +278,14 @@ const resources = computed<FieldRow[]>(() => {
 }
 @media (max-width: 900px) {
   .overview {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .live,
   .policy {
     grid-column: auto;
   }
   .meters {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>
