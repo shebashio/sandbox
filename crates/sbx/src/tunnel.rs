@@ -82,7 +82,8 @@ pub fn validate(config: Option<&Path>, destination: &str, remote_socket: &str) -
         valid(host) && user.is_none_or(valid),
         "expected SSH alias or user@alias"
     );
-    // -L has its own escaping and field separators even with direct argv.
+    // -L receives one argv element, so internal spaces (macOS Application
+    // Support) are literal. Keep OpenSSH escapes and field separators out.
     ensure!(
         remote_socket.starts_with('/')
             && remote_socket.len() < 104
@@ -90,9 +91,10 @@ pub fn validate(config: Option<&Path>, destination: &str, remote_socket: &str) -
                 .split('/')
                 .skip(1)
                 .all(|part| !matches!(part, "" | "." | "..")
+                    && part.trim() == part
                     && part
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))),
+                        .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))),
         "expected an absolute Unix socket path shorter than 104 bytes"
     );
     Ok(())
@@ -266,6 +268,11 @@ mod tests {
             "s",
             "/",
             "/a:b",
+            "/Library/ Application Support/s",
+            "/Library/Application Support /s",
+            "/Library/Application Support/s:other",
+            "/Library/Application Support/../s",
+            "/Library/Application Support/%h",
             "/a/../s",
             "/a\nb",
             "/%h",
@@ -275,6 +282,32 @@ mod tests {
             assert!(validate(None, "vm", bad).is_err());
         }
         assert!(validate(Some(Path::new("config")), "vm", remote).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn forwards_macos_default_socket_as_one_argument() -> Result<()> {
+        let remote = "/Users/dev/Library/Application Support/sbx/sbxd.sock";
+        let config = Some(Path::new("/dev/null"));
+        validate(config, "mac", remote)?;
+        let ssh = command(
+            config,
+            "mac",
+            remote,
+            Path::new("/tmp/local"),
+            &endpoint(config, "mac")?,
+        );
+        let output = std::process::Command::new("ssh")
+            .arg("-G")
+            .args(ssh.as_std().get_args())
+            .output()?;
+        ensure!(output.status.success(), "ssh -G failed");
+        let expected = format!("localforward /tmp/local {remote}");
+        assert!(
+            String::from_utf8(output.stdout)?
+                .lines()
+                .any(|line| line == expected)
+        );
         Ok(())
     }
 

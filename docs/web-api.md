@@ -278,6 +278,13 @@ sbx --host lab start demo
 sbx --host lab exec demo -- pwd
 ```
 
+For a macOS host, quote the absolute socket path to preserve the space
+in the default data directory. Use the remote account’s home directory.
+
+```sh
+sbx host approve studio mac-alias --socket "/Users/dev/Library/Application Support/sbx/sbxd.sock"
+```
+
 Use `--config /absolute/path` on approval for a dedicated SSH configuration.
 SSH configuration can execute local commands. Approval records the effective SSH host name, user, port and host-key alias.
 A reconnect fails if any of these settings changed. Host keys are verified
