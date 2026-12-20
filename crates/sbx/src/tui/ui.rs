@@ -7,9 +7,7 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::canvas::{Canvas, Points};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState, Wrap,
 };
@@ -28,13 +26,9 @@ const DARK_GREY: Color = Color::Rgb(0x35, 0x35, 0x34);
 const GREY: Color = Color::Rgb(0xd1, 0xd1, 0xd1);
 const MUTED: Color = Color::Rgb(0x8a, 0x8a, 0x88);
 const RED: Color = Color::Rgb(0xff, 0x5f, 0x56);
-/// The dark end of the brand's slash gradient: the far face of the mark.
-const DEEP_GREEN: Color = Color::Rgb(0x2b, 0x59, 0x1a);
 
 /// Rows the banner (facts and the spinning mark) takes above the tabs.
 const BANNER: u16 = 6;
-/// Columns the spinning mark takes.
-const MARK_WIDTH: u16 = 28;
 /// Below this many rows the banner gives its room to the panels.
 const BANNER_MIN_ROWS: u16 = 26;
 
@@ -196,8 +190,11 @@ fn panel(f: &mut Frame, app: &App, body: Rect) {
 /// The k9s-style banner: facts about the whole box on the left, the
 /// spinning SBX mark on the right.
 fn banner(f: &mut Frame, app: &App, area: Rect, now: Instant) {
-    let [facts_area, mark_area] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(MARK_WIDTH)]).areas(area);
+    let [facts_area, mark_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(logo::width(area.width)),
+    ])
+    .areas(area);
     let running: Vec<&Sandbox> = app
         .sandboxes
         .iter()
@@ -249,32 +246,10 @@ fn banner(f: &mut Frame, app: &App, area: Rect, now: Instant) {
         fact("Version", env!("CARGO_PKG_VERSION").to_owned()),
     ];
     f.render_widget(Paragraph::new(facts), facts_area);
-    mark(f, mark_area, now.saturating_duration_since(app.started));
-}
-
-/// The SBX mark, turned as far as `elapsed` into its spin: the far face
-/// in the gradient's dark green, the near face over it in green.
-fn mark(f: &mut Frame, area: Rect, elapsed: std::time::Duration) {
-    // Braille cells are two dots wide and four tall.
-    let (w, h) = (f64::from(area.width) * 2.0, f64::from(area.height) * 4.0);
-    let (far, near) = logo::project(logo::angle(elapsed), 2.6);
-    let canvas = Canvas::default()
-        .marker(Marker::Braille)
-        .background_color(Color::Black)
-        .x_bounds([-w / 2.0, w / 2.0])
-        .y_bounds([-h / 2.0, h / 2.0])
-        .paint(|ctx| {
-            ctx.draw(&Points {
-                coords: &far,
-                color: DEEP_GREEN,
-            });
-            ctx.layer();
-            ctx.draw(&Points {
-                coords: &near,
-                color: GREEN,
-            });
-        });
-    f.render_widget(canvas, area);
+    f.render_widget(
+        logo::Logo(now.saturating_duration_since(app.started)),
+        mark_area,
+    );
 }
 
 /// The tabs; with `brief` (no banner above) also the title and counts.

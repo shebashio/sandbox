@@ -11,7 +11,7 @@ const reload = () => window.location.reload()
 <template>
   <main class="ended" aria-labelledby="ended-title">
     <div class="hero" aria-hidden="true" />
-    <img src="/shebash-inline-white.png" alt="SHE BASH" class="logo" width="200" height="22" />
+    <img src="/sbx.svg" alt="SBX" class="logo" width="159" height="48" />
     <template v-if="hosted">
       <h1 id="ended-title">Not signed in</h1>
       <p>
@@ -53,7 +53,6 @@ const reload = () => window.location.reload()
   pointer-events: none;
 }
 .logo {
-  height: 22px;
   width: auto;
   margin-bottom: var(--sp-5);
 }

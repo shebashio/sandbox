@@ -19,8 +19,8 @@ const isActive = (n: NavItem) =>
 <template>
   <aside id="sidebar" class="sidebar" :class="{ open }" aria-label="Main">
     <div class="brand">
-      <RouterLink to="/" class="brand-link" aria-label="SHE BASH Sandbox home" @click="emit('navigate')">
-        <img src="/shebash-inline-white.png" alt="SHE BASH" class="logo" width="130" height="14" />
+      <RouterLink to="/" class="brand-link" aria-label="SBX · SHE BASH Sandbox home" @click="emit('navigate')">
+        <img src="/sbx.svg" alt="SBX" class="logo" width="120" height="36" />
       </RouterLink>
     </div>
     <nav>
@@ -77,7 +77,6 @@ const isActive = (n: NavItem) =>
 }
 .logo {
   display: block;
-  height: 15px;
   width: auto;
 }
 .group {

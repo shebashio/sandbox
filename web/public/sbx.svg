@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 212 64" fill="#fff">
+  <title>SBX</title>
+  <!-- The prompt wraps around the front edge of the sandbox. -->
+  <path fill="#73ef4b" d="M0 16 28 0l28 16v32L28 64 0 48Z"/>
+  <path fill="#b4ff94" d="M0 16 28 0l28 16-28 16Z"/>
+  <path fill="#43b830" d="M28 32 56 16v32L28 64Z"/>
+  <path fill="#091206" d="M6 24 22 41v6L6 50v-8l8-1-8-9Zm28 25 16-9v7l-16 9Z"/>
+  <!-- Chamfered lettering, with the rising slash cut through the X. -->
+  <g transform="translate(77 13) skewX(-9)">
+    <path d="M8 0h32l-2 9H11v5h22l7 7v9l-8 8H0l2-9h27v-5H7l-7-7V8Z"/>
+    <path fill-rule="evenodd" d="M46 0h33l7 7v8l-4 4 4 4v8l-7 7H46Zm11 9v6h18V9Zm0 14v6h18v-6Z"/>
+    <path d="M89 0h14l6 8-7 9Zm24 30 7-9 13 17h-14ZM118 0h14l-28 38H90Z"/>
+  </g>
+</svg>
