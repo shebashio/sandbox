@@ -187,14 +187,8 @@ fn panel(f: &mut Frame, app: &App, body: Rect) {
     }
 }
 
-/// The k9s-style banner: facts about the whole box on the left, the
-/// spinning SBX mark on the right.
+/// Keep the spinning SBX mark on the left and the aligned facts on the right.
 fn banner(f: &mut Frame, app: &App, area: Rect, now: Instant) {
-    let [facts_area, mark_area] = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Length(logo::width(area.width)),
-    ])
-    .areas(area);
     let running: Vec<&Sandbox> = app
         .sandboxes
         .iter()
@@ -245,6 +239,21 @@ fn banner(f: &mut Frame, app: &App, area: Rect, now: Instant) {
         fact("Policy", policy),
         fact("Version", env!("CARGO_PKG_VERSION").to_owned()),
     ];
+    // Let long policies use the gap without shifting the logo or clipping the stats.
+    let mark_width = logo::width(area.width);
+    let available = area.width - mark_width;
+    let facts_width = if mark_width == 0 {
+        available
+    } else {
+        let longest = facts.iter().map(Line::width).max().unwrap_or_default();
+        longest.clamp(usize::from(logo::FACTS_WIDTH), usize::from(available)) as u16
+    };
+    let [mark_area, _, facts_area] = Layout::horizontal([
+        Constraint::Length(mark_width),
+        Constraint::Min(0),
+        Constraint::Length(facts_width),
+    ])
+    .areas(area);
     f.render_widget(Paragraph::new(facts), facts_area);
     f.render_widget(
         logo::Logo(now.saturating_duration_since(app.started)),
@@ -1950,6 +1959,34 @@ mod tests {
             memory_mib: 2048,
             workspace: "/src/app".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn banner_keeps_the_mark_left_and_the_info_in_one_right_column() {
+        let app = App::new("/".into());
+        let labels = [
+            "SHE BASH Sandbox",
+            "Sandboxes",
+            "CPU",
+            "Memory",
+            "Policy",
+            "Version",
+        ];
+        for (width, mark_width) in [(120, 28), (66, 28), (60, 10), (48, 10), (40, 0)] {
+            let screen = render(&app, width, 32);
+            let info = if mark_width == 0 {
+                1
+            } else {
+                usize::from(width - logo::FACTS_WIDTH) + 1
+            };
+            let mut occupied = 0;
+            for (row, label) in screen.lines().zip(labels) {
+                let (left, _) = row.split_once(label).unwrap();
+                assert_eq!(left.chars().count(), info, "{row}");
+                occupied = occupied.max(left.trim_end().chars().count());
+            }
+            assert_eq!(occupied, mark_width);
         }
     }
 

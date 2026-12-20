@@ -14,9 +14,11 @@ const TURN: Duration = Duration::from_secs(8);
 const CUBE: u16 = 10;
 const FULL: u16 = 28;
 
-/// Leave enough room for a policy name and sandbox counts on small terminals.
+/// Reserve enough space for the policy name and sandbox counts.
+pub const FACTS_WIDTH: u16 = 38;
+
 pub fn width(columns: u16) -> u16 {
-    match columns.saturating_sub(38) {
+    match columns.saturating_sub(FACTS_WIDTH) {
         FULL.. => FULL,
         CUBE.. => CUBE,
         _ => 0,
