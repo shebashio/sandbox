@@ -135,7 +135,7 @@ kbd {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 32px;
+  height: 36px;
   padding: 0 12px;
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
@@ -168,22 +168,13 @@ kbd {
   padding: 0 8px;
   font-size: var(--fs-xs);
 }
-.btn-primary {
-  background: var(--white);
-  border-color: var(--white);
-  color: var(--black);
-}
-.btn-primary:hover:not(:disabled) {
-  background: var(--grey);
-  border-color: var(--grey);
-  color: var(--black);
-}
-/* Hacker Green: the one accent of a view. */
+.btn-primary,
 .btn-accent {
   background: var(--green);
   border-color: var(--green);
   color: var(--black);
 }
+.btn-primary:hover:not(:disabled),
 .btn-accent:hover:not(:disabled) {
   background: #8ff56d;
   border-color: #8ff56d;
@@ -265,7 +256,7 @@ kbd {
   padding: 0 10px;
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
-  background: var(--black);
+  background: var(--panel);
   color: var(--text);
   font-family: var(--font-body);
   font-size: var(--fs-md);
@@ -364,8 +355,8 @@ kbd {
 }
 .segmented button[aria-pressed='true'],
 .segmented button[aria-checked='true'] {
-  background: var(--card);
-  color: var(--text);
+  background: #203326;
+  color: var(--green);
 }
 
 /* ---- Cards and panels ---------------------------------------------------- */
@@ -382,9 +373,7 @@ kbd {
   font-family: var(--font-head);
   font-weight: 700;
   font-size: var(--fs-sm);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--muted);
+  color: var(--text-2);
 }
 
 /* ---- Pills ----------------------------------------------------------------- */

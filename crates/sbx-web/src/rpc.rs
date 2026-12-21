@@ -77,7 +77,7 @@ macro_rules! table {
 table! {
     "Sandboxes" "Create"            sandboxes.create(CreateRequest) true;
     "Sandboxes" "Get"               sandboxes.get(GetRequest) false;
-    "Sandboxes" "List"              sandboxes.list(ListRequest) false;
+    "Sandboxes" "List"              sandboxes.filtered_list(ListRequest) false;
     "Sandboxes" "Start"             sandboxes.start(StartRequest) true;
     "Sandboxes" "Stop"              sandboxes.stop(StopRequest) true;
     "Sandboxes" "Remove"            sandboxes.remove(RemoveRequest) true;
@@ -109,6 +109,68 @@ table! {
     "Secrets"   "Remove"            secrets.remove(RemoveSecretRequest) true;
 }
 
+/// The web allowlist, annotated with proto3 JSON request types. Never
+/// advertise private daemon methods merely because a descriptor exists.
+#[derive(Debug, Serialize)]
+pub struct Method {
+    pub service: &'static str,
+    pub method: &'static str,
+    pub mutates: bool,
+    pub schema: sbx_proto::catalog::Schema,
+}
+
+pub fn catalog() -> Vec<Method> {
+    // Bulk is an HTTP composite, not a daemon RPC.
+    let bulk = Method {
+        service: "Sandboxes",
+        method: "Bulk",
+        mutates: true,
+        schema: sbx_proto::catalog::Schema {
+            input: "BulkRequest",
+            output: "BulkResponse",
+            fields: &[
+                ("action", "start | stop | checkpoint", false),
+                ("ids", "string", true),
+            ],
+        },
+    };
+    METHODS
+        .iter()
+        .filter_map(|&(service, method, mutates)| {
+            let schema = sbx_proto::catalog::schema(service, method)?;
+            Some(Method {
+                service,
+                method,
+                mutates,
+                schema,
+            })
+        })
+        .chain([bulk])
+        .collect()
+}
+
+/// Run a read-only query as the local CLI user through the same typed
+/// dispatch path as the web client. Authorization is the local socket's.
+pub async fn query_local(
+    socket: std::path::PathBuf,
+    service: &str,
+    method: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, ApiError> {
+    use crate::{Backend, LocalBackend};
+    let (call, writes) =
+        lookup(service, method).ok_or_else(|| ApiError::not_found("Unknown RPC"))?;
+    if writes {
+        return Err(ApiError::forbidden(
+            "Use the dedicated CLI command for writes",
+        ));
+    }
+    let backend = LocalBackend::new(socket);
+    let principal = Principal::local();
+    let client = backend.client(&principal).await?;
+    dispatch(&backend, &principal, client, call, &Params::new(), body).await
+}
+
 /// The table's entry for `service`/`method`, with `'static` names.
 fn lookup(service: &str, method: &str) -> Option<(Call, bool)> {
     METHODS
@@ -133,21 +195,46 @@ pub(crate) async fn handle(
     Query(params): Query<Params>,
     body: Bytes,
 ) -> Response {
-    let Some((call, mutates)) = lookup(&service, &method) else {
-        return ApiError::not_found(format!("no method {service}.{method}")).into_response();
-    };
-    if let Err(e) = check_params(app.backend.mode(), call, &params) {
-        return e.into_response();
+    if service == "Sandboxes" && method == "Bulk" {
+        return crate::bulk::handle(app, p, params, &body).await;
     }
+    let result = invoke(&app, &p, &service, &method, &params, &body, None).await;
+    match result {
+        Ok(json) => ([(CONTENT_TYPE, "application/json")], json).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+pub(crate) async fn invoke(
+    app: &AppState,
+    p: &Principal,
+    service: &str,
+    method: &str,
+    params: &Params,
+    body: &[u8],
+    exact_id: Option<&str>,
+) -> Result<Vec<u8>, ApiError> {
+    let (call, mutates) = lookup(service, method)
+        .ok_or_else(|| ApiError::not_found(format!("no method {service}.{method}")))?;
+    check_params(app.backend.mode(), call, params)?;
     let result = async {
-        let c = app.backend.client(&p).await?;
-        dispatch(app.backend.as_ref(), &p, c, call, &params, &body).await
+        if let Some(id) = exact_id {
+            let (get, _) = lookup("Sandboxes", "Get")
+                .ok_or_else(|| ApiError::internal("missing Get method"))?;
+            let client = app.backend.client(p).await?;
+            let bytes = dispatch(app.backend.as_ref(), p, client, get, params, body).await?;
+            if decode::<Sandbox>(&bytes)?.id != id {
+                return Err(ApiError::not_found("sandbox ID not found"));
+            }
+        }
+        let c = app.backend.client(p).await?;
+        dispatch(app.backend.as_ref(), p, c, call, params, body).await
     }
     .await;
     if mutates {
-        let target = target(&body);
+        let target = target(body);
         app.backend
-            .audit(&p, call, &target, result.as_ref().map(|_| ()));
+            .audit(p, call, &target, result.as_ref().map(|_| ()));
         info!(
             event = "web.call",
             principal = %p.id,
@@ -156,10 +243,7 @@ pub(crate) async fn handle(
             ok = result.is_ok(),
         );
     }
-    match result {
-        Ok(json) => ([(CONTENT_TYPE, "application/json")], json).into_response(),
-        Err(e) => e.into_response(),
-    }
+    result
 }
 
 /// Query parameters are refused except `repository` on a hosted

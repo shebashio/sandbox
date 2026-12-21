@@ -53,11 +53,37 @@ root: the VMM is confined with Landlock to its own sandbox's files (on Linux
 6.2 or later; before that it has its seccomp filter only), and virtiofsd to
 the shared folder.
 
+## Portal operations
+
+Run `sbx web` and use the signed-in tab it opens. A plain loopback address
+will not sign in a different browser. These controls operate on real VMs.
+
+Press **⌘K** on macOS or **Ctrl+K** elsewhere, or click **Commands**. Search
+by page, action and sandbox name. Use the arrows and Enter to select a
+result or Escape to close. The palette asks for confirmation before starting
+or stopping a VM and leaves the terminal's own shortcuts alone.
+
+| Task | Portal | CLI |
+| --- | --- | --- |
+| [Bulk operations](bulk.md) | Select sandbox cards or rows | `sbx bulk start ID ID` |
+| [Resource history](analytics.md) | Resources | `sbx history NAME --samples 30` |
+| [Blueprints](blueprints.md) | Blueprints or New sandbox | `sbx blueprint list` |
+| [Verified audit search](audit.md) | Audit log | `sbx audit search --q exec` |
+| [Method discovery](web-api.md#method-discovery) | API explorer | `sbx api Sandboxes/List` |
+| [Lifecycle delivery](hooks.md) | Webhooks | `sbx hooks status` |
+
+Audit and stored blueprints are local. Hosted users can transfer blueprint
+JSON through New sandbox. Webhook configuration requires a loopback listener.
+Delivery needs a separate `sbx hooks run` worker.
+
 ## Everyday commands
 
 ```bash
 sbx run base ~/code/myproject                 # create or resume, boot, open a shell
 sbx ls
+sbx ls --state running --template base        # exact filters combine
+sbx ls --policy balanced --search demo --json # JSON array of matching records
+sbx ls --state stopped -q                     # one ID per line
 sbx inspect myproject-base                    # how it was made, what can change; --json
 sbx exec myproject-base -- uname -a
 sbx exec -u root myproject-base -- id
@@ -68,6 +94,11 @@ sbx rm myproject-base                         # deletes its disks; --force if ru
 # extra workspaces: PATH[:TARGET][:ro]
 sbx run base ~/code/myproject ~/code/lib:ro ~/data:/opt/data
 ```
+
+In the web dashboard, use **CLI & API** to copy your current filters as a
+shell command or JSON request, or export the latest matching records. The
+command targets your local daemon even if you copied it from a hosted portal.
+The export includes filesystem paths, so review it before sharing.
 
 `sbx run` in the same folder resumes the same sandbox (its id is a hash of the
 workspace path and template). Its name is `<folder>-<template>` unless you

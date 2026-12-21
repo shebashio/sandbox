@@ -212,7 +212,7 @@ pub async fn stop_all(tenants: &Tenants, n: i64) -> usize {
     let Ok(mut c) = tenants.client_for(n).await else {
         return 0;
     };
-    let Ok(list) = c.sandboxes.list(ListRequest {}).await else {
+    let Ok(list) = c.sandboxes.list(ListRequest::default()).await else {
         return 0;
     };
     let mut stopped = 0;

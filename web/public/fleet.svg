@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 114" fill="none">
+ <defs>
+  <pattern id="grid" width="60" height="30" patternUnits="userSpaceOnUse">
+   <path d="M0 0L60 30M60 0L0 30" stroke="#66d5ab" stroke-opacity=".27" stroke-width=".7"/>
+  </pattern>
+  <linearGradient id="fade"><stop stop-color="white" stop-opacity="0"/><stop offset=".55" stop-color="white"/></linearGradient>
+  <mask id="mask"><path fill="url(#fade)" d="M0 0h340v114H0z"/></mask>
+  <linearGradient id="side" x2="0" y2="1"><stop stop-color="#3c9974"/><stop offset="1" stop-color="#122d2a"/></linearGradient>
+  <g id="box" stroke="#89f9b4" stroke-linejoin="round">
+   <path fill="url(#side)" d="M-30 0v33l30 15 30-15V0Z"/>
+   <path fill="#1d493a" d="M0 15v33l30-15V0Z"/>
+   <path fill="#65d897" d="M-30 0 0-15 30 0 0 15Z"/>
+   <path d="M-24 12l12 6m-12 0 12 6" stroke-width="2"/>
+  </g>
+ </defs>
+ <path fill="url(#grid)" mask="url(#mask)" d="M0 0h340v114H0z"/>
+ <path d="M60 90l90-45 60 30 90-45 40 20M180 120l120-60 40 20" stroke="#79f6b0" opacity=".65"/>
+ <g fill="#99ffb5"><circle cx="60" cy="90" r="2"/><circle cx="300" cy="30" r="2"/><circle cx="300" cy="60" r="2"/></g>
+ <use href="#box" x="150" y="40" opacity=".65"/>
+ <use href="#box" x="232" y="18" opacity=".7"/>
+ <use href="#box" x="214" y="53"/>
+ <path d="M184 46l30-15 30 15-30 15Z" fill="#a2ffb4" stroke="#caffcd"/>
+</svg>

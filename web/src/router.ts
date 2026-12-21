@@ -5,6 +5,7 @@ declare module 'vue-router' {
     title?: string
     /** Served by the signed-in person's tenant: an admin without one sees a note instead. */
     tenant?: boolean
+    local?: boolean
   }
 }
 
@@ -17,6 +18,11 @@ export const routes: RouteRecordRaw[] = [
     props: true,
     meta: { title: 'Sandbox', tenant: true },
   },
+  { path: '/resources', name: 'resources', component: () => import('./views/ResourcesView.vue'), meta: { title: 'Resources', tenant: true } },
+  { path: '/blueprints', name: 'blueprints', component: () => import('./views/BlueprintsView.vue'), meta: { title: 'Blueprints', tenant: true, local: true } },
+  { path: '/hooks', name: 'hooks', component: () => import('./views/HooksView.vue'), meta: { title: 'Webhooks', tenant: true, local: true } },
+  { path: '/audit', name: 'audit', component: () => import('./views/AuditView.vue'), meta: { title: 'Audit log', tenant: true, local: true } },
+  { path: '/api', name: 'api', component: () => import('./views/ExplorerView.vue'), meta: { title: 'API explorer', tenant: true } },
   { path: '/network', name: 'network', component: () => import('./views/NetworkView.vue'), meta: { title: 'Network', tenant: true } },
   { path: '/activity', name: 'activity', component: () => import('./views/ActivityView.vue'), meta: { title: 'Activity', tenant: true } },
   { path: '/policies', name: 'policies', component: () => import('./views/PoliciesView.vue'), meta: { title: 'Policies', tenant: true } },

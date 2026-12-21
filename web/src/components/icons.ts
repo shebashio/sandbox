@@ -1,5 +1,13 @@
 // Hand-drawn 24×24 stroke icons (no icon pack).
 export const PATHS = {
+  blueprints: 'M4 4h16v16H4zM4 12h9m0-8v16m0-11h7',
+  resources: 'M3 3v18h18M8 16v-4m5 4V6m5 10V9',
+  audit: 'M5 3h14v12l-6 6H5zM13 21v-6h6M8 8h8m-8 4h3',
+  api: 'm7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16',
+  hooks: 'M14 8a4 4 0 1 0-6 1l-3 6m1-4a4 4 0 1 0 4 5h7m-3 3a4 4 0 1 0 2-7l-4-6',
+  layers: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+  grid: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  list: 'M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12',
   sandboxes: 'M12 3 3.5 7.5v9L12 21l8.5-4.5v-9L12 3Zm0 0v9m0 0 8.5-4.5M12 12 3.5 7.5',
   network: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm-9 9h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z',
   activity: 'M3 12h4l2.5-6 5 12 2.5-6h4',

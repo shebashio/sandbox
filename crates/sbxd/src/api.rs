@@ -286,13 +286,15 @@ impl Sandboxes for Api {
         Ok(Response::new(self.sandbox(v)))
     }
 
-    async fn list(&self, _req: Request<ListRequest>) -> Result<Response<ListResponse>, Status> {
+    async fn list(&self, req: Request<ListRequest>) -> Result<Response<ListResponse>, Status> {
+        let matches = req.get_ref().predicate()?;
         let sandboxes = self
             .d
             .list()
             .await
             .into_iter()
             .map(|v| self.sandbox(v))
+            .filter(matches)
             .collect();
         Ok(Response::new(ListResponse { sandboxes }))
     }

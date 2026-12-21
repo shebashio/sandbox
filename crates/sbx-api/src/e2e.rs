@@ -496,7 +496,7 @@ async fn admins_change_quotas_and_suspend() {
     let mut c = h.tenants.client_for(1).await.unwrap();
     let list = c
         .sandboxes
-        .list(sbx_proto::v1::ListRequest {})
+        .list(sbx_proto::v1::ListRequest::default())
         .await
         .unwrap()
         .into_inner();

@@ -29,6 +29,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Discover web RPCs, inspect request fields and run read-only queries.
+    Api(sbx::explorer::ApiArgs),
+    /// Save, share and launch reusable sandbox settings.
+    #[command(subcommand, alias = "blueprints")]
+    Blueprint(sbx::blueprints::Command),
     /// Create or resume the sandbox for a folder and attach to it.
     Run {
         /// Template: a built-in name (`base`, or an agent: `claude`,
@@ -83,6 +88,11 @@ enum Cmd {
     /// The dashboard in your browser: serves the web UI on this machine and
     /// opens it.
     Web(sbx::web::WebArgs),
+    /// Configure or run local sandbox lifecycle webhooks.
+    Hooks {
+        #[command(subcommand)]
+        cmd: sbx::hooks::HooksCmd,
+    },
     /// Attach to a sandbox's agent session, starting the sandbox if needed.
     Attach {
         sandbox: String,
@@ -91,7 +101,26 @@ enum Cmd {
         args: Vec<String>,
     },
     /// List sandboxes.
-    Ls,
+    Ls {
+        /// Match names, IDs, workspaces, templates, policies, states or ports.
+        #[arg(long, default_value = "")]
+        search: String,
+        /// Match a lifecycle state.
+        #[arg(long, value_parser = ["created", "starting", "running", "stopping", "stopped", "error"])]
+        state: Option<String>,
+        /// Exact agent template or image reference.
+        #[arg(long, default_value = "")]
+        template: String,
+        /// Exact policy name.
+        #[arg(long, default_value = "")]
+        policy: String,
+        /// Print a JSON array, including an empty array when nothing matches.
+        #[arg(long, conflicts_with = "quiet")]
+        json: bool,
+        /// Print only sandbox IDs, one per line.
+        #[arg(short, long)]
+        quiet: bool,
+    },
     /// Show how a sandbox was made (template, image, resources, workspace)
     /// and what can still change (ports, network rules, secrets).
     Inspect {
@@ -99,6 +128,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Start, stop or checkpoint selected sandbox IDs.
+    Bulk(sbx::bulk::BulkArgs),
     /// Start a sandbox.
     Start { sandbox: String },
     /// Stop a sandbox (clean guest shutdown unless --force).
@@ -142,6 +173,8 @@ enum Cmd {
     /// What programs ran in sandboxes: every program each one started, who
     /// started it, and how it ended (the command monitor).
     Activity(sbx::activity::ActivityArgs),
+    /// Sample CPU, memory and network activity for a sandbox.
+    History(sbx::history::HistoryArgs),
     /// Rebuild a stopped sandbox's root disk with the current guest (for
     /// example, to get the command monitor). /root, /home and
     /// /var/lib/docker, settings, ports, policy and secrets are kept.
@@ -290,6 +323,27 @@ async fn run(cli: Cli) -> Result<i32> {
             return Ok(2);
         }
     };
+    let cmd = match cmd {
+        Cmd::Blueprint(command) => {
+            let Some((b, workspace, name)) = command.execute(cli.home.as_deref())? else {
+                return Ok(0);
+            };
+            Cmd::Run {
+                template: b.template,
+                paths: vec![workspace],
+                clone: b.git_clone,
+                name,
+                cpus: Some(b.cpus),
+                memory: Some(b.memory_mib),
+                publish: vec![],
+                policy: (!b.policy.is_empty()).then_some(b.policy),
+                idle_stop: Some(b.idle_stop),
+                workdir: None,
+                command: vec![],
+            }
+        }
+        other => other,
+    };
     match cmd {
         Cmd::Audit { cmd } => {
             return sbx::audit::run(&sbx::audit::dir_for(cli.home.as_deref())?, cmd);
@@ -298,8 +352,14 @@ async fn run(cli: Cli) -> Result<i32> {
         _ => {}
     }
     let socket = socket_for(cli.home.as_deref())?;
+    if let Cmd::Api(args) = cmd {
+        return sbx::explorer::run(socket, args).await;
+    }
     if let Cmd::Doctor = cmd {
         return doctor(&socket).await;
+    }
+    if let Cmd::Hooks { cmd } = cmd {
+        return sbx::hooks::run(socket, cmd).await;
     }
     if let Cmd::Web(args) = cmd {
         return sbx::web::run(cli.home.as_deref(), socket, args).await;
@@ -388,14 +448,42 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             Ok(exec::run(&mut c.sandboxes, &s.id, session).await?.code)
         }
-        Cmd::Ls => {
+        Cmd::Ls {
+            search,
+            state,
+            template,
+            policy,
+            json,
+            quiet,
+        } => {
+            let state = match state {
+                Some(name) => sbx_proto::v1::State::from_str_name(&format!(
+                    "STATE_{}",
+                    name.to_ascii_uppercase()
+                ))
+                .ok_or_else(|| anyhow::anyhow!("unknown state {name}"))?,
+                None => sbx_proto::v1::State::Unspecified,
+            };
             let list = c
                 .sandboxes
-                .list(ListRequest {})
+                .filtered_list(ListRequest {
+                    search,
+                    state: state as i32,
+                    template,
+                    policy,
+                })
                 .await
                 .map_err(status_error)?
                 .into_inner();
-            print_table(&list.sandboxes);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list.sandboxes)?);
+            } else if quiet {
+                for s in list.sandboxes {
+                    println!("{}", s.id);
+                }
+            } else {
+                print_table(&list.sandboxes);
+            }
             Ok(0)
         }
         Cmd::Inspect { sandbox, json } => {
@@ -407,6 +495,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Bulk(args) => sbx::bulk::run(&mut c, args).await,
         Cmd::Start { sandbox } => {
             let s = c
                 .sandboxes
@@ -419,6 +508,7 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Activity(args) => sbx::activity::run(&mut c, args).await,
+        Cmd::History(args) => sbx::history::run(&mut c, args).await,
         Cmd::Upgrade { sandbox } => {
             eprintln!("Upgrading {sandbox}… (a template disk may be built first)");
             let s = c
@@ -493,7 +583,13 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
         Cmd::Logs(args) => sbx::logs::run(&mut c, args).await,
         Cmd::Idle { sandbox, setting } => sbx::idle::run(&mut c, sandbox, setting).await,
-        Cmd::Doctor | Cmd::Audit { .. } | Cmd::Daemon { .. } | Cmd::Web(_) => {
+        Cmd::Blueprint(_)
+        | Cmd::Api(_)
+        | Cmd::Doctor
+        | Cmd::Audit { .. }
+        | Cmd::Daemon { .. }
+        | Cmd::Web(_)
+        | Cmd::Hooks { .. } => {
             unreachable!("handled above")
         }
     }

@@ -102,6 +102,48 @@ pub(crate) struct Tail {
     tail: Option<u32>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct HistoryQuery {
+    sandbox: String,
+}
+
+pub(crate) async fn history(
+    State(app): State<Arc<AppState>>,
+    Extension(p): Extension<Principal>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    if query.sandbox.trim().is_empty() {
+        return ApiError::bad_request("sandbox is required").into_response();
+    }
+    let backend = app.backend.clone();
+    let who = p.clone();
+    let mut tick = tokio::time::interval(STATS_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let events = stream::try_unfold(
+        (tick, None, query.sandbox),
+        move |(mut tick, window, sandbox)| {
+            let backend = backend.clone();
+            let p = who.clone();
+            async move {
+                tick.tick().await;
+                let mut client = backend.client(&p).await?;
+                let mut window = match window {
+                    Some(window) => window,
+                    None => crate::history::History::open(&mut client, sandbox.clone()).await?,
+                };
+                window.poll(&mut client).await?;
+                Ok::<_, ApiError>(Some((
+                    json_event("snapshot", &window),
+                    (tick, Some(window), sandbox),
+                )))
+            }
+        },
+    )
+    .map(|result| result.unwrap_or_else(|e| error_event(&e)))
+    .boxed();
+    respond(&app, &p, events)
+}
+
 /// `GET /api/v1/stream/stats`: every second, every sandbox and the live
 /// counters of the running ones, as `snapshot` events.
 pub(crate) async fn stats(
@@ -125,7 +167,7 @@ pub(crate) async fn stats(
                 let mut c = backend.client(&p).await?;
                 let sandboxes = c
                     .sandboxes
-                    .list(ListRequest {})
+                    .list(ListRequest::default())
                     .await?
                     .into_inner()
                     .sandboxes;

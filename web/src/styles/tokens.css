@@ -4,44 +4,44 @@
   --white: #ffffff;
   --dark-grey: #353534;
   --grey: #d1d1d1;
-  --green: #73ef4b;
+  --green: #81ed77;
   --green-deep: #2b591a;
-  --slash: linear-gradient(-43deg, #2b591a, #73ef4b);
+  --slash: linear-gradient(-43deg, #2b591a, #81ed77);
   --red: #ff5f56;
   --amber: #e8b45a;
 
   /* Surfaces */
-  --bg: var(--black);
-  --panel: #121212;
-  --panel-raised: #1a1a1a;
+  --bg: #0d1014;
+  --panel: #15191f;
+  --panel-raised: #1e242d;
   --card: var(--dark-grey);
-  --hover: #1c1c1c;
-  --selected: #232323;
+  --hover: #222932;
+  --selected: #293340;
   --rule: rgba(209, 209, 209, 0.14);
   --rule-strong: rgba(209, 209, 209, 0.28);
 
   /* Text */
   --text: var(--white);
   --text-2: var(--grey);
-  --muted: #8e8e8c;
-  --faint: #5f5f5d;
+  --muted: #9ca9b9;
+  --faint: #748296;
 
   /* Type */
   --font-head: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-body: 'Montserrat', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-body: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --fs-xs: 11px;
-  --fs-sm: 12.5px;
-  --fs-md: 13.5px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
   --fs-lg: 16px;
-  --fs-xl: 22px;
+  --fs-xl: 28px;
   --fs-2xl: 30px;
 
   /* Shape and rhythm */
   --radius-sm: 4px;
-  --radius: 6px;
-  --radius-lg: 10px;
+  --radius: 8px;
+  --radius-lg: 13px;
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
@@ -50,11 +50,11 @@
   --sp-6: 32px;
   --sp-7: 48px;
 
-  --sidebar-w: 232px;
-  --topbar-h: 56px;
-  --row-h: 40px;
+  --sidebar-w: 222px;
+  --topbar-h: 64px;
+  --row-h: 50px;
 
-  --focus: 0 0 0 2px var(--black), 0 0 0 4px var(--white);
+  --focus: 0 0 0 2px #0d1014, 0 0 0 4px var(--white);
   --shadow: 0 12px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px var(--rule);
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }

@@ -4,6 +4,20 @@
 //! `System`), spoken by the CLI to `sbxd`, and the guest channel (`Guest`),
 //! spoken by `sbxd` to `sbx-init` over vsock.
 
+mod fleet;
+
+/// Request fields (JSON name, type, repeated) for unary RPC discovery.
+#[cfg(feature = "json")]
+pub mod catalog {
+    #[derive(Debug, serde::Serialize)]
+    pub struct Schema {
+        pub input: &'static str,
+        pub output: &'static str,
+        pub fields: &'static [(&'static str, &'static str, bool)],
+    }
+    include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
+}
+
 /// Generated protobuf and gRPC types for `sbx.v1`.
 pub mod v1 {
     #![allow(missing_debug_implementations, clippy::all)]

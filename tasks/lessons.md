@@ -22,3 +22,6 @@
   Rule: before every push to a PR branch, check `gh pr view --json state`;
   if it is not OPEN, branch from the new `main` and open a new PR. Before
   tagging, confirm the change the tag depends on is on `origin/main`.
+
+## Interactive local previews
+- A loopback link alone does not transfer the sbx session to another browser. Verify a reload and a real navigation, and use the native sign-in flow for a separate browser.
