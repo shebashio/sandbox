@@ -21,6 +21,9 @@ import { toast } from '../composables/useToasts'
 import { absolute, bytes, duration } from '../lib/format'
 import { destination, logKey, mergeEntries, ruleTarget, target } from '../lib/network'
 
+// SandboxDetailView keys this view by ID so a switch also drops the old
+// stream, connection drawer, filters and counts. The global route omits it.
+const { sandboxId } = defineProps<{ sandboxId?: string }>()
 const { sandboxes } = useStats()
 const { named, refresh: refreshPolicies } = usePolicies()
 const { run, isBusy } = useAction()
@@ -42,16 +45,21 @@ function flushSoon() {
   })
 }
 
-const { status, lastError } = useEventStream('/api/v1/stream/network?limit=200', {
+const query = new URLSearchParams({ limit: '200' })
+if (sandboxId) query.set('sandbox', sandboxId)
+const inScope = (e: LogEntry) => !sandboxId || e.sandboxId === sandboxId
+const { status, lastError } = useEventStream(`/api/v1/stream/network?${query}`, {
   snapshot: (d) => {
     // A (re)connect starts with the whole log: it replaces what is shown.
     const m = new Map<string, LogEntry>()
-    mergeEntries(m, (d as LogResponse).entries ?? [])
+    mergeEntries(m, ((d as LogResponse).entries ?? []).filter(inScope))
     rowsMap.value = m
     opened.value = true
   },
   entry: (d) => {
-    mergeEntries(rowsMap.value, [d as LogEntry])
+    const entry = d as LogEntry
+    if (!inScope(entry)) return
+    mergeEntries(rowsMap.value, [entry])
     flushSoon()
   },
 })
@@ -79,6 +87,7 @@ const COLUMNS: Column[] = [
   { key: 'rule', label: 'Rule', wide: true },
   { key: 'actions', label: 'Actions', srOnly: true, width: '190px', align: 'right' },
 ]
+const columns = sandboxId ? COLUMNS.filter(c => c.key !== 'sandbox') : COLUMNS
 
 async function addRule(e: LogEntry, allow: boolean) {
   const resource = ruleTarget(e)
@@ -91,13 +100,12 @@ async function addRule(e: LogEntry, allow: boolean) {
     toast(`${e.sandboxName || e.sandboxId} is gone; no rule made`, 'error')
     return
   }
-  // Into its policy when that is custom; a built-in is read-only, so the
-  // rule becomes the sandbox's own.
-  const p = named(sb.policy)
+  // Actions in a VM's tab must never modify a policy shared with other VMs.
+  const p = sandboxId ? undefined : named(sb.policy)
   const intoPolicy = p && !p.builtin ? (p.name ?? '') : ''
   const where = intoPolicy
     ? `into policy ${intoPolicy}${p?.sandboxes?.length ? ` (used by ${p.sandboxes.join(', ')})` : ''}`
-    : `as a rule of ${sb.name}'s own, on top of its ${sb.policy || 'default'} policy`
+    : `for ${sb.name} only, on top of its ${sb.policy || 'default'} policy`
   const ok = await confirm({
     title: allow ? 'Allow host?' : 'Block host?',
     message: `${allow ? 'Allow' : 'Block'} this destination ${where}. It applies to the next lookup and connection.`,
@@ -136,8 +144,8 @@ const detail = computed<FieldRow[]>(() => {
 </script>
 
 <template>
-  <section class="view" aria-labelledby="net-title">
-    <PageHeader heading-id="net-title" title="Network" subtitle="What sandboxes tried to reach, and what the egress policy decided.">
+  <section class="view" :aria-labelledby="sandboxId ? 'tab-network' : 'net-title'">
+    <PageHeader v-if="!sandboxId" heading-id="net-title" title="Network" subtitle="What sandboxes tried to reach, and what the egress policy decided.">
       <LiveDot :status="status" accent />
     </PageHeader>
 
@@ -148,7 +156,7 @@ const detail = computed<FieldRow[]>(() => {
         <button type="button" :aria-pressed="verdict === 'blocked'" @click="verdict = 'blocked'">Blocked <span class="num muted">{{ blockedCount }}</span></button>
         <button type="button" :aria-pressed="verdict === 'allowed'" @click="verdict = 'allowed'">Allowed</button>
       </div>
-      <label>
+      <label v-if="!sandboxId">
         <span class="sr-only">Sandbox</span>
         <select v-model="pickSandbox" class="select sel">
           <option value="">All sandboxes</option>
@@ -156,12 +164,14 @@ const detail = computed<FieldRow[]>(() => {
         </select>
       </label>
       <span class="spacer" />
+      <LiveDot v-if="sandboxId" :status="status" accent />
       <span class="muted count num">{{ rows.length }} of {{ rowsMap.size }}</span>
     </div>
     <p v-if="lastError" class="danger-text small" role="alert">{{ lastError }}</p>
 
     <DataTable
-      :columns="COLUMNS"
+      :class="{ 'vm-network': sandboxId }"
+      :columns="columns"
       :rows="rows"
       :row-key="logKey"
       :loading="!opened"
@@ -189,7 +199,9 @@ const detail = computed<FieldRow[]>(() => {
         <EmptyState
           icon="network"
           :title="rowsMap.size ? 'Nothing matches' : 'No connections yet'"
-          :text="rowsMap.size ? 'Try another filter.' : 'Every DNS lookup and connection a sandbox makes is listed here, blocked first.'"
+          :text="rowsMap.size ? 'Try another filter.' : sandboxId
+            ? 'DNS lookups and connections from this sandbox will appear here.'
+            : 'DNS lookups and connections from all sandboxes will appear here.'"
         />
       </template>
     </DataTable>
@@ -257,5 +269,21 @@ const detail = computed<FieldRow[]>(() => {
   display: flex;
   gap: var(--sp-2);
   margin-top: var(--sp-5);
+}
+.vm-network .mono {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  /* Keep Seen, Verdict and Destination. The drawer includes hits, rule and actions. */
+  .vm-network :deep(tr > :nth-child(n + 4)) {
+    display: none;
+  }
+  .vm-network :deep(th),
+  .vm-network :deep(td) {
+    padding-inline: 8px;
+  }
+  .vm-network :deep(th:nth-child(3)) {
+    width: 100%;
+  }
 }
 </style>

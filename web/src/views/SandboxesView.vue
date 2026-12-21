@@ -17,6 +17,7 @@ import Sparkline from '../components/Sparkline.vue'
 import StateBadge from '../components/StateBadge.vue'
 import type { Column } from '../components/types'
 import { useSandboxActions } from '../composables/useSandboxActions'
+import { creation } from '../composables/useSandboxCreation'
 import { useStats } from '../composables/useStats'
 import { bytes, mib, percent } from '../lib/format'
 
@@ -118,7 +119,7 @@ function onCreated(s: Sandbox) {
   <section class="view" aria-labelledby="sandboxes-title">
     <PageHeader heading-id="sandboxes-title" title="Sandboxes">
       <button class="btn" @click="sharing = true"><Icon name="terminal" /> CLI &amp; API</button>
-      <button type="button" class="btn btn-primary" @click="creating = true">
+      <button type="button" class="btn btn-primary" :disabled="!!creation" @click="creating = true">
         <Icon name="plus" :size="15" /> New sandbox
       </button>
     </PageHeader>
@@ -129,7 +130,9 @@ function onCreated(s: Sandbox) {
 
     <BulkActions v-model:selected="selected" v-model:pending="bulkPending" :rows="rows" />
     <FleetSummary v-if="loaded && sandboxes.length" />
-    <EmptyState v-if="loaded && !sandboxes.length" icon="sandboxes" title="Create your first sandbox"
+    <EmptyState v-if="loaded && !sandboxes.length && creation" icon="sandboxes" title="Setting up your first sandbox"
+      text="The sandbox will appear here after the host creates it." />
+    <EmptyState v-else-if="loaded && !sandboxes.length" icon="sandboxes" title="Create your first sandbox"
       text="Choose an agent, a workspace and a network policy to launch an isolated microVM.">
       <button class="btn" @click="creating = true"><Icon name="plus" /> New sandbox</button>
     </EmptyState>

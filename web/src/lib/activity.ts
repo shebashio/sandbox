@@ -59,8 +59,27 @@ export function status(e: Ended | null): string {
   return String(e.code)
 }
 
+// Docker probes for a missing rule with iptables -C. Match the operation,
+// not an arbitrary argument (for example a rule comment containing "-C").
+// As in the CLI, use argv[0] because exe can be xtables-legacy-multi.
+function systemRuleCheck(r: Run): boolean {
+  if (r.session !== 'system' || r.uid !== 0 || r.omittedArgs !== 0) return false
+  const cmd = r.argv[0]?.split('/').pop()
+  if (cmd !== 'iptables' && cmd !== 'ip6tables') return false
+  for (let i = 1; i < r.argv.length; i++) {
+    const arg = r.argv[i]
+    if (arg === '-w' || arg === '--wait') {
+      if (/^\d+$/.test(r.argv[i + 1] ?? '')) i++
+    } else if (arg === '-t' || arg === '--table') i++
+    else return (arg === '-C' || arg === '--check') && i + 1 < r.argv.length
+  }
+  return false
+}
+
 export function failed(r: Run): boolean {
-  return !!r.ended && !r.ended.replaced && (r.ended.code !== 0 || r.ended.signal !== 0)
+  const end = r.ended
+  if (!end || end.replaced) return false
+  return end.signal !== 0 || (end.code !== 0 && !(end.code === 1 && systemRuleCheck(r)))
 }
 
 /** uid 0 is root; the agent user has the host user's uid, which the browser cannot know. */

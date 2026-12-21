@@ -37,7 +37,7 @@ checks `Origin` on those requests and on the WebSocket upgrade.
 `GET /api/v1/me` returns:
 
 ```json
-{"mode": "local" | "hosted", "email": "…", "tenant": "…", "admin": false, "version": "0.3.0"}
+{"mode": "local" | "hosted", "email": "…", "tenant": "…", "admin": false, "version": "0.4.0"}
 ```
 
 `email` and `tenant` are present only in hosted mode.
@@ -107,16 +107,52 @@ Any other method gets `404`. `Exec` is reached only through the terminal
 WebSocket, and the streaming methods only through the server-sent event
 endpoints below.
 
+`Sandboxes.Create` returns a stopped sandbox on first creation. If the same
+workspace and template already exist, the response includes `reused: true`
+and preserves the current state. The web dialog submits a server-managed
+creation job for automatic startup.
+
 Hosted mode changes some requests before they reach sbxd. In
 `Sandboxes.Create`:
 
-- `workspace` is ignored. The server picks a directory in the tenant's own
+- A nonempty `workspace` is refused. The server picks a directory in the tenant's own
   space, and the response's `workspace` shows which.
 - `mounts` and `gitClone` are refused (`400`).
 - An optional `repository` query parameter, an `https://` git URL, is cloned
   inside the sandbox after it starts.
 
 `PublishPorts` is refused when hosted.
+
+### Create and start in the background
+
+`POST /api/v1/creations` takes the same JSON, session, CSRF header and
+optional hosted `repository` query as `Sandboxes.Create`. A `202` response
+contains a job snapshot. The controller keeps working if the browser closes.
+Only a new sandbox is started. For a hosted repository, `cloneQueued: true`
+indicates that the hosted backend took over startup and cloning.
+
+- `GET /api/v1/creations/{id}` returns the current snapshot.
+- `GET /api/v1/creations` returns the latest snapshot under `job`, or
+  `{"job":null}`. Use this after reopening the portal or losing the POST
+  response. A second concurrent submission in the same scope returns
+  `409`. Check the existing job before submitting again.
+- For a remote host use `/api/v1/hosts/{host}/{generation}/creations` for
+  both submission and polling. Each snapshot is private to its user,
+  tenant and selected host generation.
+
+Snapshots include `id`, `template`, `startedAtMs`, `stage` (`List`, `Create`,
+`Start`, `Done` or `Failed`), `downloadedBytes` and `totalBytes`. When
+`totalBytes` is positive, divide downloaded by total for the fraction of
+uncached compressed layers transferred. Verification and disk preparation
+can continue at 100%. Older daemons set `progressUnavailable` and omit live
+measurements. After creation, `sandbox` includes `id`, `name`, `state` and
+`reused`. A failure includes `error` and may include a created sandbox
+whose startup failed.
+
+Jobs live in the controller process. Keep it and the host daemon running.
+The controller admits up to 32 active jobs and retains up to 256 snapshots
+in total, expiring finished jobs after 30 minutes. If a job expires or the
+controller restarts, check the sandbox list before retrying.
 
 ### Filter sandboxes
 
@@ -256,12 +292,85 @@ Neither needs authentication. Neither returns anything about sandboxes.
 
 ## Remote daemons from a local controller
 
-Only a loopback `sbx web` controller exposes the fleet API. The hosted service
-and non-loopback listeners do not mount it. Each profile grants the controller
-the remote user's sbxd authority. Only approve trusted machines, SSH aliases,
-configuration files and sockets. Verify the host fingerprint independently
-and pin it in known_hosts first. The SSH client requires a noninteractive login
-and strict host key checking. It never forwards the authentication agent.
+Only a loopback `sbx web` controller exposes the fleet API. Use the same
+`--home` for the CLI and portal. Keep the authenticated session private.
+It can initiate SSH logins with your credentials and manage remote sandboxes
+with the remote user's authority. All writes require `X-SBX-Request: 1`.
+
+### Add a host over SSH
+
+Choose **Hosts → Add host** or run `sbx host connect`. Give the host a local
+name, then enter its DNS name or IP address, SSH port and login. Use a
+noninteractive SSH login with your agent or a key on the controller.
+`--identity` takes a basename in `~/.ssh` with a matching `.pub` file.
+Private keys stay on the controller. Direct connections use a dedicated SSH
+configuration with strict key checking and no agent forwarding.
+
+For a saved SSH alias, enter it in **SSH address** and select **Fill from
+SSH config**, or use `sbx host connect build-west --ssh-alias build`. This
+copies a literal `HostName`, `Port` and `User` from one exact `Host` block
+in the controller's `~/.ssh/config`. Review the values and choose your key
+separately. The importer does not evaluate commands, includes, wildcard
+defaults or key paths. For jump hosts or proxies use an approved profile.
+
+Verify the fingerprint independently. For example, on a trusted console of
+the destination, run the following for an Ed25519 host key. Use the key type
+shown by the wizard.
+
+```sh
+ssh-keygen -l -E sha256 -f /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+The controller checks the key before logging in and probes the daemon before
+saving the registration. A running daemon is reused. Starting or installing
+one requires confirmation. For scripts, supply the verified fingerprint
+in `HOST_FINGERPRINT` and omit `--install` to require a running daemon.
+
+```sh
+sbx host connect build-west --address build.example.org --port 22 --user dev \
+  --fingerprint "$HOST_FINGERPRINT" --install --json
+sbx host sandboxes --json
+sbx --host build-west ls
+```
+
+* **Linux** requires x86_64 or ARM64, kernel 6.8+, read/write access to
+  `/dev/kvm` and a non-root systemd user session for automatic setup. The
+  installer uses `~/.local` and enables `sbxd.service`. If it stops on logout,
+  check user lingering with the administrator. See [Linux setup](linux.md)
+  for AppArmor and host prerequisites.
+* **macOS** requires Apple Silicon with macOS 14+ and the SSH user signed
+  in to the desktop. The installer checks code signatures and virtualization
+  entitlement, installs under `~/Library/Application Support/io.shebash.sbxd`
+  and registers a user LaunchAgent.
+
+Setup runs without sudo. The controller uses OpenSSH tools and downloads the
+matching version from the project's GitHub release over HTTPS. It checks the
+release SHA-256 manifest locally and verifies the transfer on the remote host.
+The manifest and archive share the same source of trust. For offline setup,
+set `SBX_FLEET_BUNDLE_DIR` on the controller to a trusted directory containing
+`sbx-<version>-linux-<arch>.tar.gz` and `SHA256SUMS-linux-<arch>` (use
+`x86_64` or `aarch64`), or `sbx-<version>-darwin-arm64.tar.gz` and `SHA256SUMS`.
+
+**Fleet** and `sbx host sandboxes` show the local daemon first. An offline
+host gets its own error while reachable hosts remain visible. Links include
+the host registration generation so an old link cannot select a replacement
+host. To retire a connection, use **Forget host** or `sbx host remove build-west`.
+This removes the direct host's pin and leaves its daemon and VMs in place.
+
+| Method | Path under `/api/v1` | Request and result |
+| --- | --- | --- |
+| GET | `/hosts/identities` | Returns `identities`, the eligible controller key basenames |
+| POST | `/hosts/lookup` | Send `alias` to read a simple saved `address`, `port` and optional `user` without contacting the destination |
+| POST | `/hosts/scan` | Send `address` and numeric `port` for `algorithm` and `fingerprint`. No login occurs. |
+| POST | `/hosts/inspect` | Send `name`, `address`, `port`, `user`, verified `fingerprint` and optional `identity`. Returns `os`, `arch`, `kernel`, `virtualization`, `daemon`, `canInstall` and any `issue`. |
+| POST | `/hosts/connect` | Same fields plus `install` (defaults to false). Returns `host`, `version` and `driver` after verification. |
+| GET | `/fleet/sandboxes` | Returns `hosts` with each host's `name`, `generation`, `error` and `sandboxes` summaries. Local generation is null. |
+
+### Existing SSH profiles
+
+For a custom SSH configuration or socket, approve a trusted alias on the
+controller. Verify its fingerprint independently and pin it in known_hosts.
+Use a noninteractive login with strict host key checking.
 
 On the controller, substitute your SSH alias and the remote user's absolute
 Unix socket path. Use the same `--home` for the CLI and the web process.

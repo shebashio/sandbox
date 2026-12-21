@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { remote } from '../api/target'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { downloadBlueprint, listBlueprints, memoryOptions as MEMORY, parseBlueprint, saveBlueprint, type Blueprint } from '../api/blueprints'
-import { rpc } from '../api/client'
 import type { CreateRequest, Sandbox } from '../api/types'
-import { useAction } from '../composables/useAction'
+import { creation, submitCreation } from '../composables/useSandboxCreation'
+import CreationProgress from './CreationProgress.vue'
 import { useMe } from '../composables/useMe'
 import { usePolicies } from '../composables/usePolicies'
+import { toast } from '../composables/useToasts'
 import Dialog from './Dialog.vue'
 
 const props = defineProps<{ open: boolean; blueprint?: Blueprint; expandBlueprints?: boolean }>()
@@ -19,10 +20,20 @@ const TEMPLATES = [
   { id: 'base', label: 'Base' },
 ] as const
 
-
 const { hosted } = useMe()
-const { policies, defaultPolicy } = usePolicies()
-const { run, isBusy } = useAction()
+const { policies, defaultPolicy, loaded: policiesLoaded, error: policyError } = usePolicies()
+const noDefault = computed(() => !hosted.value && policiesLoaded?.value && !policyError.value && !defaultPolicy.value)
+const failure = ref('')
+const failedSandbox = ref<Sandbox>()
+let restoreFailedDraft = false
+function hideProgress() {
+  if (creation.value) creation.value.background = true
+}
+function close() {
+  hideProgress()
+  emit('close')
+}
+onBeforeUnmount(hideProgress)
 
 const form = reactive({
   template: 'claude' as string,
@@ -90,8 +101,18 @@ async function save(download: boolean) {
 
 watch(
   () => props.open,
-  async (open, _, cleanup) => {
-    if (!open) return
+  async (open, wasOpen, cleanup) => {
+    if (!open) {
+      if (wasOpen) hideProgress()
+      return
+    }
+    if (creation.value) return
+    if (restoreFailedDraft) {
+      restoreFailedDraft = false
+      return
+    }
+    failure.value = ''
+    failedSandbox.value = undefined
     submitted.value = false
     notice.value = blueprintName.value = ''
     choices.value = []
@@ -133,6 +154,9 @@ const valid = computed(() => Object.keys(errors.value).length === 0)
 const show = (k: keyof typeof errors.value) => (submitted.value ? errors.value[k] : undefined)
 
 async function submit() {
+  if (creation.value) return
+  failure.value = ''
+  failedSandbox.value = undefined
   submitted.value = true
   if (!valid.value) return
   const body: CreateRequest = { template: form.template }
@@ -141,22 +165,22 @@ async function submit() {
   if (form.cpus > 0) body.cpus = form.cpus
   if (form.memoryMib > 0) body.memoryMib = String(form.memoryMib)
   if (form.idleStop.trim()) body.idleStop = form.idleStop.trim()
-  const query: Record<string, string> = {}
-  if (hosted.value) {
-    if (form.repository.trim()) query.repository = form.repository.trim()
-  } else {
+  if (!hosted.value) {
     body.workspace = form.workspace.trim()
     if (form.gitClone) body.gitClone = true
   }
-  const r = await run(
-    'create',
-    () => rpc<Sandbox>('Sandboxes', 'Create', body, { query }),
-    (s) => `Created ${s.name ?? 'sandbox'}`,
-  )
-  if (r.ok) {
-    form.name = ''
-    emit('created', r.value)
+  const outcome = await submitCreation(body, hosted.value ? form.repository.trim() : undefined)
+  if (!outcome) return
+  if (outcome.error || !outcome.sandbox) {
+    restoreFailedDraft = !props.open
+    failure.value = outcome.error || 'Could not confirm sandbox setup.'
+    failedSandbox.value = outcome.sandbox
+    return
   }
+  if (!props.open) return
+  form.name = ''
+  if (outcome.message) toast(outcome.message, outcome.sandbox.reused || outcome.cloneQueued ? 'info' : 'success')
+  emit('created', outcome.sandbox)
 }
 </script>
 
@@ -164,11 +188,12 @@ async function submit() {
   <Dialog
     :open="open"
     title="New sandbox"
-    description="A microVM with its own disk, network policy and secrets."
+    :description="creation ? undefined : 'New sandboxes start automatically. Existing sandboxes open without changing their state.'"
     :width="600"
-    @close="emit('close')"
+    @close="close"
   >
-    <form id="new-sandbox" class="form" novalidate @submit.prevent="submit">
+    <CreationProgress v-if="creation" />
+    <form v-show="!creation" id="new-sandbox" class="form" novalidate @submit.prevent="submit">
       <details :open="expandBlueprints">
         <summary>Blueprints{{ blueprintName ? ' · ' + blueprintName : '' }}</summary>
         <div class="field">
@@ -256,10 +281,13 @@ async function submit() {
         <div class="field">
           <label for="ns-policy">Egress policy</label>
           <select id="ns-policy" v-model="form.policy" class="select">
-            <option value="">Default{{ defaultPolicy?.name ? ` (${defaultPolicy.name})` : '' }}</option>
+            <option v-if="noDefault" value="">No default · network off</option>
+            <option v-else value="">Default{{ defaultPolicy?.name ? ` (${defaultPolicy.name})` : '' }}</option>
             <option v-if="form.policy && !policies.some(p => p.name === form.policy)" :value="form.policy">{{ form.policy }} (unavailable)</option>
             <option v-for="p in policies" :key="p.name" :value="p.name">{{ p.name }}{{ p.builtin ? ' · built-in' : '' }}</option>
           </select>
+          <span v-if="!form.policy && noDefault" class="policy-hint">No network access. Choose a policy here for this sandbox only.</span>
+          <span v-if="policyError" class="error">{{ policyError }}</span>
         </div>
         <div class="field">
           <label for="ns-cpus">CPUs</label>
@@ -298,15 +326,28 @@ async function submit() {
       </div>
     </form>
     <template #footer>
-      <button type="button" class="btn" @click="emit('close')">Cancel</button>
-      <button type="submit" form="new-sandbox" class="btn btn-primary" :disabled="isBusy('create')">
-        {{ isBusy('create') ? 'Creating…' : 'Create sandbox' }}
-      </button>
+      <div class="submit-area">
+        <p v-if="failure && !creation" role="alert" class="danger-text">{{ failure }}</p>
+        <div class="actions">
+          <button type="button" class="btn" @click="close">{{ creation ? 'Hide' : 'Cancel' }}</button>
+          <button v-if="failedSandbox && !creation" type="button" class="btn" @click="emit('created', failedSandbox)">
+            Open {{ failedSandbox.name || failedSandbox.id }}
+          </button>
+          <button v-show="!creation" type="submit" form="new-sandbox" class="btn btn-primary" :disabled="!!creation">
+            Create and start
+          </button>
+        </div>
+      </div>
     </template>
   </Dialog>
 </template>
 
 <style scoped>
+.submit-area { min-width:0; flex:1 }
+.submit-area p { margin:0 0 12px; max-height:6em; overflow:auto; overflow-wrap:anywhere }
+.actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:var(--sp-2) }
+.actions button { max-width:100%; white-space:normal; overflow-wrap:anywhere; height:auto; min-height:36px }
+.policy-hint { color:var(--amber); font-size:var(--fs-sm) }
 details { padding:12px; border:1px solid var(--rule); border-radius:var(--radius); min-width:0 }
 details .field { margin-top:10px; gap:9px }
 details .field > div { display:flex; gap:8px; flex-wrap:wrap }

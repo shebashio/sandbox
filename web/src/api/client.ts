@@ -66,7 +66,10 @@ async function send(url: string, init: RequestInit): Promise<Response> {
 }
 
 async function json<T>(res: Response): Promise<T> {
-  const text = await res.text()
+  // The transport can drop after the headers arrive, before the body is complete.
+  const text = await res.text().catch(() => {
+    throw new ApiError('UNAVAILABLE', 'The connection closed before the response was complete.', 0)
+  })
   if (!text) return {} as T
   try {
     return JSON.parse(text) as T
@@ -116,14 +119,20 @@ export async function request<T>(
   method: HttpMethod,
   path: string,
   body?: object,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; keepalive?: boolean; expectedStatus?: number; cache?: RequestCache } = {},
 ): Promise<T> {
   const init: RequestInit =
     method === 'GET'
       ? { method, headers: { Accept: 'application/json' } }
       : { method, headers: { ...MUTATING_HEADERS }, body: JSON.stringify(body ?? {}) }
   if (opts.signal) init.signal = opts.signal
-  return json<T>(await send(path, init))
+  if (opts.keepalive) init.keepalive = true
+  if (opts.cache) init.cache = opts.cache
+  const response = await send(path, init)
+  if (opts.expectedStatus !== undefined && response.status !== opts.expectedStatus) {
+    throw new ApiError('INTERNAL', 'Unexpected response from the server.', response.status)
+  }
+  return json<T>(response)
 }
 
 /** `GET /api/v1/me`: who is signed in and in which mode. */

@@ -34,6 +34,12 @@ put() {
 }
 
 echo "==> installing sbx ${version} into ${prefix}"
+# A per-user install shares this directory with the daemon socket and state.
+# Create it privately before install -d creates its parents with mode 755.
+if [[ "${prefix}/share/sbx" == "${XDG_DATA_HOME:-${HOME}/.local/share}/sbx" ]]; then
+  [[ ! -L "${prefix}/share/sbx" ]] || die "refusing a symlink for the daemon data directory"
+  install -d -m 700 "${prefix}/share/sbx"
+fi
 install -d -m 755 "${prefix}/bin" "${prefix}/libexec/sbx" "${prefix}/share/sbx/guest" \
   "${prefix}/share/sbx/apparmor" "${prefix}/share/doc/sbx" "${prefix}/lib/systemd/user"
 for f in sbx sbxd git-remote-sbx; do put 755 "${here}/bin/${f}" "${prefix}/bin"; done

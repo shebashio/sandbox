@@ -12,6 +12,7 @@ pub mod assets;
 pub mod auth;
 pub mod backend;
 pub mod bulk;
+mod creations;
 pub mod error;
 pub mod history;
 mod rpc;
@@ -77,7 +78,8 @@ pub struct AppState {
     pub shutdown: watch::Receiver<bool>,
     terminals: Arc<Semaphore>,
     max_terminals: Arc<std::sync::atomic::AtomicUsize>,
-    scoped: bool,
+    host: Option<(String, String)>,
+    creations: Arc<creations::Jobs>,
     version: String,
 }
 
@@ -116,7 +118,8 @@ impl Server {
                 shutdown,
                 terminals: Arc::new(Semaphore::new(MAX_TERMINALS)),
                 max_terminals: Arc::new(MAX_TERMINALS.into()),
-                scoped: false,
+                host: None,
+                creations: Arc::default(),
                 version: version.into(),
             }),
             stop,
@@ -203,6 +206,8 @@ impl MakeRequestId for RandomId {
 
 fn sandbox_routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/creations", post(creations::submit).get(creations::latest))
+        .route("/creations/{job}", get(creations::status))
         .route("/rpc/{service}/{method}", post(rpc::handle))
         .route("/stream/stats", get(streams::stats))
         .route("/stream/history", get(streams::history))
@@ -224,7 +229,7 @@ async fn select_host(
     }
     req.extensions_mut().insert(Arc::new(AppState {
         backend,
-        scoped: true,
+        host: Some((path.host, path.generation)),
         ..(*app).clone()
     }));
     Ok(next.run(req).await)

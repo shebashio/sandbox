@@ -1,5 +1,6 @@
-//! Only the loopback controller may resolve locally approved SSH targets.
+//! Authenticated loopback controller routes for direct SSH and approved aliases.
 use crate::{
+    onboard,
     registry::{Host, Inventory, Registry},
     tunnel::{self, Tunnel},
 };
@@ -189,7 +190,79 @@ async fn probe(
     ))
 }
 
-pub(crate) fn mount(server: Server, registry: Registry) -> Server {
+// The controller is authenticated, but repeated browser requests still
+// must not launch an unbounded number of SSH clients.
+static SETUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+fn permit() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    SETUP
+        .try_acquire()
+        .map_err(|_| ApiError::exhausted("Too many SSH checks. Retry shortly."))
+}
+
+fn setup_error(e: anyhow::Error) -> ApiError {
+    // The onboarding functions return fixed diagnostics, never SSH output.
+    ApiError::bad_request(e.to_string())
+}
+
+async fn identities() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"identities":onboard::identities()}))
+}
+
+async fn lookup(
+    Json(input): Json<onboard::alias::Lookup>,
+) -> Result<Json<onboard::alias::Endpoint>, ApiError> {
+    let _permit = permit()?;
+    onboard::alias::lookup(&input.alias)
+        .map(Json)
+        .map_err(setup_error)
+}
+
+async fn scan(Json(input): Json<onboard::Scan>) -> Result<Json<onboard::Key>, ApiError> {
+    let _permit = permit()?;
+    onboard::scan(input).await.map(Json).map_err(setup_error)
+}
+
+async fn inspect(
+    Json(input): Json<onboard::Connection>,
+) -> Result<Json<onboard::Inspection>, ApiError> {
+    let _permit = permit()?;
+    onboard::inspect(&input)
+        .await
+        .map(Json)
+        .map_err(setup_error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Setup {
+    #[serde(default)]
+    install: bool,
+    #[serde(flatten)]
+    connection: onboard::Connection,
+}
+
+async fn connect_host(
+    State(c): State<Shared>,
+    Json(input): Json<Setup>,
+) -> Result<Json<onboard::Connected>, ApiError> {
+    let _permit = permit()?;
+    onboard::connect(&c.registry, &input.connection, input.install)
+        .await
+        .map(Json)
+        .map_err(setup_error)
+}
+
+async fn sandboxes(
+    State(c): State<Shared>,
+    axum::Extension(socket): axum::Extension<PathBuf>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::inventory::collect(&c.registry, &socket)
+        .await
+        .map(Json)
+        .map_err(|_| ApiError::internal("Cannot read the fleet inventory"))
+}
+
+pub(crate) fn mount(server: Server, registry: Registry, socket: &std::path::Path) -> Server {
     let c = Arc::new(Controller {
         registry,
         connections: Mutex::default(),
@@ -203,6 +276,15 @@ pub(crate) fn mount(server: Server, registry: Registry) -> Server {
         }
     });
     let routes = Router::new()
+        .route(
+            "/api/v1/fleet/sandboxes",
+            get(sandboxes).layer(axum::Extension(socket.to_path_buf())),
+        )
+        .route("/api/v1/hosts/identities", get(identities))
+        .route("/api/v1/hosts/lookup", post(lookup))
+        .route("/api/v1/hosts/scan", post(scan))
+        .route("/api/v1/hosts/inspect", post(inspect))
+        .route("/api/v1/hosts/connect", post(connect_host))
         .route("/api/v1/hosts", get(list).post(register))
         .route("/api/v1/hosts/{host}/{generation}", delete(remove))
         .route("/api/v1/hosts/{host}/{generation}/probe", post(probe))
@@ -218,6 +300,27 @@ pub(crate) fn mount(server: Server, registry: Registry) -> Server {
 mod tests {
     use super::*;
     use crate::tunnel::private_dir as private_home;
+
+    #[test]
+    fn onboarding_never_accepts_local_paths_or_implicit_installation() -> anyhow::Result<()> {
+        let request = serde_json::json!({
+            "name":"lab", "address":"host.example", "port":22, "user":"test", "fingerprint":"expected"
+        });
+        assert!(!serde_json::from_value::<Setup>(request.clone())?.install);
+        for field in [
+            "config",
+            "socket",
+            "password",
+            "privateKey",
+            "command",
+            "url",
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = "/tmp/untrusted".into();
+            assert!(serde_json::from_value::<Setup>(invalid).is_err(), "{field}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn web_registration_does_not_grant_ssh_authority() -> anyhow::Result<()> {

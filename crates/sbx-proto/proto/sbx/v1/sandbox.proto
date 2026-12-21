@@ -10,6 +10,8 @@ import "sbx/v1/guest.proto";
 service Sandboxes {
   // Create a sandbox, or return the existing one with the same identity.
   rpc Create(CreateRequest) returns (Sandbox);
+  // Private controller RPC. Same operation as Create, with image pull updates.
+  rpc CreateWithProgress(CreateRequest) returns (stream CreateProgress);
   rpc Get(GetRequest) returns (Sandbox);
   rpc List(ListRequest) returns (ListResponse);
   rpc Start(StartRequest) returns (Sandbox);
@@ -110,6 +112,8 @@ message Sandbox {
   // While it runs with an idle period and no session is open: when it will
   // be saved and stopped if it stays idle (Unix seconds). 0 otherwise.
   int64 idle_stop_at_unix = 22;
+  // True only when Create returned a pre-existing sandbox under the creation lock.
+  bool reused = 23;
 }
 
 message SandboxActivityRequest {
@@ -186,6 +190,16 @@ message CreateRequest {
   // Idle auto-stop: a duration such as "30m", or "off"; empty follows the
   // daemon's default. Ignored when it already exists (use SetIdleStop).
   string idle_stop = 10;
+}
+
+message CreateProgress {
+  // Latest cumulative image download counters. Intermediate samples may be
+  // coalesced. Both are zero when no pull was needed.
+  uint64 downloaded_bytes = 1;
+  uint64 total_bytes = 2;
+  // Present exactly once, in the final message of a successful create.
+  // Failures end the stream with the same gRPC status as Create.
+  Sandbox sandbox = 3;
 }
 
 message GetRequest {

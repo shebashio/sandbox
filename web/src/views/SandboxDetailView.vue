@@ -10,6 +10,7 @@ import Tabs from '../components/Tabs.vue'
 import type { TabDef } from '../components/types'
 import { useSandboxActions } from '../composables/useSandboxActions'
 import { useStats } from '../composables/useStats'
+import NetworkView from './NetworkView.vue'
 import ActivityTab from './sandbox/ActivityTab.vue'
 import CheckpointsTab from './sandbox/CheckpointsTab.vue'
 import LogsTab from './sandbox/LogsTab.vue'
@@ -28,6 +29,7 @@ const TABS: TabDef[] = [
   { id: 'terminal', label: 'Terminal' },
   { id: 'logs', label: 'Logs' },
   { id: 'activity', label: 'Activity' },
+  { id: 'network', label: 'Network' },
   { id: 'ports', label: 'Ports' },
   { id: 'checkpoints', label: 'Checkpoints' },
   { id: 'settings', label: 'Settings' },
@@ -48,16 +50,25 @@ const fetched = ref<Sandbox | null>(null)
 const missing = ref(false)
 const fetchError = ref<string | null>(null)
 async function fetchOne() {
+  const name = props.name
   try {
-    fetched.value = await rpc<Sandbox>('Sandboxes', 'Get', { sandbox: props.name })
+    const result = await rpc<Sandbox>('Sandboxes', 'Get', { sandbox: name })
+    if (name !== props.name) return
+    fetched.value = result
     missing.value = false
     fetchError.value = null
   } catch (e) {
+    if (name !== props.name) return
     if (e instanceof ApiError && e.status === 404) missing.value = true
     else fetchError.value = e instanceof Error ? e.message : String(e)
   }
 }
-watch(() => props.name, fetchOne, { immediate: true })
+watch(() => props.name, () => {
+  fetched.value = null
+  missing.value = false
+  fetchError.value = null
+  void fetchOne()
+}, { immediate: true })
 
 const live = computed(() => byName(props.name))
 const sandbox = computed<Sandbox | null>(() => live.value ?? (loaded.value && !live.value && missing.value ? null : fetched.value))
@@ -98,7 +109,7 @@ async function onRemove() {
     <template v-else>
       <header class="head">
         <div class="title">
-          <h1 id="sb-title">{{ name }}</h1>
+          <h1 id="sb-title">{{ sandbox?.name || name }}</h1>
           <StateBadge v-if="sandbox" :state="sandbox.state" :busy="busy[id]" />
           <span v-if="sandbox?.template" class="pill">{{ sandbox.template }}</span>
         </div>
@@ -131,6 +142,10 @@ async function onRemove() {
             <OverviewTab v-if="current === 'overview'" :sandbox="sandbox" />
             <LogsTab v-else-if="current === 'logs'" :sandbox="sandbox" />
             <ActivityTab v-else-if="current === 'activity'" :sandbox="sandbox" />
+            <template v-else-if="current === 'network'">
+              <NetworkView v-if="id" :key="id" :sandbox-id="id" />
+              <p v-else class="danger-text" role="alert">Network history requires a sandbox ID.</p>
+            </template>
             <PortsTab v-else-if="current === 'ports'" :sandbox="sandbox" />
             <CheckpointsTab v-else-if="current === 'checkpoints'" :sandbox="sandbox" />
             <SettingsTab v-else-if="current === 'settings'" :sandbox="sandbox" />

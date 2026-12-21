@@ -33,6 +33,17 @@ pub struct Host {
     pub generation: String,
 }
 
+impl Host {
+    pub(crate) fn new(name: &str, profile: &str) -> Result<Self> {
+        Ok(Self {
+            name: name.into(),
+            profile: profile.into(),
+            generation: sbx_web::auth::random_hex(16)
+                .map_err(|_| anyhow::anyhow!("cannot generate host ID"))?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Target {
     pub host: Host,
@@ -40,6 +51,7 @@ pub struct Target {
     pub destination: String,
     pub socket: String,
     pub config: Option<PathBuf>,
+    pub(crate) pin: Option<crate::onboard::Pin>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +62,8 @@ struct Profile {
     destination: String,
     socket: String,
     config: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<crate::onboard::Pin>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -59,7 +73,7 @@ struct State {
     hosts: Vec<Host>,
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     ensure!(
         (1..=32).contains(&name.len())
             && name != "local"
@@ -232,6 +246,7 @@ impl Registry {
                 destination: destination.into(),
                 socket: socket.into(),
                 config: config.map(Path::to_owned),
+                pin: None,
             });
             Ok(())
         })
@@ -254,7 +269,12 @@ impl Registry {
         let state = self.load()?.2;
         Ok(Inventory {
             hosts: state.hosts,
-            profiles: state.profiles.into_iter().map(|p| p.name).collect(),
+            profiles: state
+                .profiles
+                .into_iter()
+                .filter(|p| p.pin.is_none())
+                .map(|p| p.name)
+                .collect(),
         })
     }
 
@@ -266,16 +286,43 @@ impl Registry {
         check_name(name)?;
         check_name(profile)?;
         self.update(|state| {
-            state.profile(profile)?;
-            let mut random = [0; 16];
-            File::open("/dev/urandom")?.read_exact(&mut random)?;
-            let host = Host {
-                name: name.into(),
-                profile: profile.into(),
-                generation: format!("{:032x}", u128::from_be_bytes(random)),
-            };
+            ensure!(
+                state.profile(profile)?.pin.is_none(),
+                "this SSH key is pinned to one registration"
+            );
+            let host = Host::new(name, profile)?;
             state.hosts.push(host.clone());
             Ok(host)
+        })
+    }
+
+    // Serialize onboarding without blocking ordinary registry readers while
+    // a remote service starts or an installer is downloading.
+    pub(crate) fn setup_lock(&self) -> Result<File> {
+        let lock = private_file(&self.dir.join("setup.lock"), true)?;
+        lock.try_lock()
+            .context("Another host setup is in progress")?;
+        Ok(lock)
+    }
+
+    /// Save the connection only after SSH authentication and a successful
+    /// daemon handshake. The profile and registration share a single commit.
+    pub(crate) fn save_connected(&self, target: Target) -> Result<Host> {
+        self.update(|state| {
+            ensure!(
+                !state.hosts.iter().any(|h| h.name == target.host.name),
+                "host already registered"
+            );
+            state.profiles.push(Profile {
+                name: target.host.profile.clone(),
+                endpoint: Some(target.endpoint),
+                destination: target.destination,
+                config: None,
+                socket: target.socket,
+                pin: target.pin,
+            });
+            state.hosts.push(target.host.clone());
+            Ok(target.host)
         })
     }
 
@@ -302,7 +349,10 @@ impl Registry {
                     "stale fleet host generation"
                 );
             }
-            state.hosts.remove(index);
+            let removed = state.hosts.remove(index);
+            state
+                .profiles
+                .retain(|p| p.pin.is_none() || p.name != removed.profile);
             Ok(())
         })
     }
@@ -331,6 +381,7 @@ impl Registry {
             destination: p.destination.clone(),
             socket: p.socket.clone(),
             config: p.config.clone(),
+            pin: p.pin.clone(),
         })
     }
 }

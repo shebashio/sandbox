@@ -13,6 +13,7 @@ export interface NavItem {
 }
 const NAV: readonly NavItem[] = [
   { to: '/', label: 'Sandboxes', group: 'Workspace', icon: 'sandboxes', also: '/sandboxes/' },
+  { to: '/inventory', label: 'Fleet', icon: 'layers', local: true },
   { to: '/blueprints', label: 'Blueprints', icon: 'blueprints', local: true },
   { to: '/resources', label: 'Resources', icon: 'resources' },
   { to: '/network', label: 'Network', icon: 'network' },
@@ -31,7 +32,7 @@ export function useNavigation() {
   const { mode, admin, me } = useMe()
   return computed(() => {
     if (mode.value === 'local') return NAV.filter(n =>
-      !unavailable(n.to) && (n.to !== '/hosts' || me.value?.mode === 'local'))
+      !unavailable(n.to) && (!['/hosts', '/inventory'].includes(n.to) || me.value?.mode === 'local'))
     const links = NAV.filter((n) => !n.local)
     if (admin.value) links.push(ADMIN)
     return links

@@ -149,6 +149,7 @@ pub async fn run(home: Option<&Path>, socket: PathBuf, args: WebArgs) -> Result<
         crate::fleet::mount(
             crate::hooks::mount(server, &socket),
             crate::registry::Registry::new(home)?,
+            &socket,
         )
     } else {
         server

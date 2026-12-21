@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sbx_driver::{Disk, Driver, VmSpec};
-use sbx_image::{Inject, Limits, Policy, Store, Verifier};
+use sbx_image::{Inject, Limits, Policy, Progress, Store, Verifier};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
@@ -93,6 +93,15 @@ pub trait Templates: Send + Sync + fmt::Debug {
     fn validate(&self, template: &str) -> Result<()>;
     /// Returns the template's disk, making it first if needed.
     async fn disk(&self, template: &str) -> Result<TemplateDisk>;
+    /// Report image downloads when the provider needs to pull a disk.
+    /// Prebuilt disks have no download to report.
+    async fn disk_with_progress(
+        &self,
+        template: &str,
+        _progress: Option<Progress>,
+    ) -> Result<TemplateDisk> {
+        self.disk(template).await
+    }
     /// Returns the disk of the image `digest` from `template`'s repository,
     /// as a sandbox made from it then would get now (with the current guest
     /// init), making it first if needed. For `sbx upgrade`.
@@ -449,6 +458,14 @@ impl Templates for OciTemplates {
     }
 
     async fn disk(&self, template: &str) -> Result<TemplateDisk> {
+        self.disk_with_progress(template, None).await
+    }
+
+    async fn disk_with_progress(
+        &self,
+        template: &str,
+        progress: Option<Progress>,
+    ) -> Result<TemplateDisk> {
         let reference = resolve(template, &self.aliases)?;
         for asset in [self.paths.kernel(), self.paths.builder_disk()] {
             if !asset.is_file() {
@@ -494,7 +511,7 @@ impl Templates for OciTemplates {
             let pinned = format!("{}@{digest}", parsed.repository);
             let image = self
                 .store
-                .pull(&pinned, Limits::default())
+                .pull_with_progress(&pinned, Limits::default(), progress)
                 .await
                 .map_err(|e| Error::Unavailable(format!("cannot pull {pinned}: {e}")))?;
             self.build(&image, &init, &key, &dest).await?;

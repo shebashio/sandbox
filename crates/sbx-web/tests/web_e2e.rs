@@ -827,3 +827,142 @@ async fn scoped_rpc_stream_and_terminal_use_only_the_selected_daemon() {
     h.shutdown().await;
     lab.shutdown().await;
 }
+
+impl Harness {
+    async fn creation_request(
+        &self,
+        cookie: &str,
+        path: &str,
+        submit: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let method = if submit.is_some() { "POST" } else { "GET" };
+        let (status, _, bytes) = self
+            .send(
+                self.req(method, path)
+                    .header(header::COOKIE, cookie)
+                    .header("x-sbx-request", "1")
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .body(submit.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+                    .unwrap(),
+            )
+            .await;
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn finished_creation(&self, cookie: &str, url: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (status, job) = self.creation_request(cookie, url, None).await;
+                assert_eq!(status, StatusCode::OK);
+                if job["stage"] == "Done" || job["stage"] == "Failed" {
+                    return job;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn creation_outlives_submission_and_is_bound_to_the_selected_host() {
+    let mut h = harness().await;
+    let lab = harness().await;
+    attach_fleet(&mut h, lab.server.as_ref().unwrap().state().backend.clone());
+    let cookie = h.sign_in().await;
+    let url = format!("{SCOPE}/creations");
+    let req = json!({"workspace":lab.workspace.path(),"template":"base","name":"demo"});
+    let (status, accepted) = h.creation_request(&cookie, &url, Some(req.clone())).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = accepted["id"].as_str().unwrap();
+    // No request or progress subscriber owns the job. Check the daemon directly.
+    let lab_cookie = lab.sign_in().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, vm) = lab
+                .rpc(&lab_cookie, "Sandboxes/Get", json!({"sandbox":"demo"}))
+                .await;
+            if vm["state"] == "STATE_RUNNING" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let done = h.finished_creation(&cookie, &format!("{url}/{id}")).await;
+    assert_eq!(done["stage"], "Done");
+    assert_eq!(done["sandbox"]["state"], "STATE_RUNNING");
+    assert_eq!(done["totalBytes"], 0);
+    assert!(done["sandbox"].get("workspace").is_none());
+    assert_eq!(h.creation_request(&cookie, &url, None).await.1["job"], done);
+    assert_eq!(
+        h.creation_request(&cookie, &format!("/api/v1/creations/{id}"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        h.rpc_at(&cookie, SCOPE, "Sandboxes/Stop", json!({"sandbox":"demo"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, reuse) = h.creation_request(&cookie, &url, Some(req)).await;
+    let done = h
+        .finished_creation(&cookie, &format!("{url}/{}", reuse["id"].as_str().unwrap()))
+        .await;
+    assert_eq!(done["sandbox"]["reused"], true);
+    assert_eq!(done["sandbox"]["state"], "STATE_STOPPED");
+    h.shutdown().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn creation_enforces_browser_guards_and_retains_failures() {
+    let h = harness().await;
+    let url = "/api/v1/creations";
+    assert_eq!(
+        h.send(h.req("GET", url).body(Body::empty()).unwrap())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie = h.sign_in().await;
+    assert_eq!(
+        h.send(
+            h.req("POST", url)
+                .header(header::COOKIE, &cookie)
+                .body(Body::from("{}"))
+                .unwrap()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.creation_request(&cookie, url, Some(json!({"unknown":true})))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (code, job) = h
+        .creation_request(
+            &cookie,
+            url,
+            Some(json!({"template":"invalid","workspace":h.workspace.path()})),
+        )
+        .await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    let failed = h
+        .finished_creation(&cookie, &format!("{url}/{}", job["id"].as_str().unwrap()))
+        .await;
+    assert_eq!(failed["stage"], "Failed");
+    assert!(failed["error"].as_str().unwrap().contains("template"));
+    assert!(failed.get("sandbox").is_none());
+    h.shutdown().await;
+}

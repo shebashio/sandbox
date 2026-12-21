@@ -4,7 +4,6 @@
 use anyhow::Result;
 use sbx_proto::v1::{GetRequest, Sandbox, SetIdleStopRequest, State};
 
-use crate::tui::ui::age;
 use crate::{Client, status_error};
 
 /// Sets a sandbox's idle period (`30m`, `off`, `default`), or with no
@@ -45,6 +44,17 @@ pub fn period(secs: u64) -> String {
     if out.is_empty() { "0s".into() } else { out }
 }
 
+/// Round up to the next minute so a fresh 2h timer still reads 2h.
+/// Never round past the configured period (e.g. 90s), and show exact
+/// seconds in the last minute.
+fn remaining(secs: u64, timeout: u64) -> String {
+    if secs < 60 {
+        return period(secs);
+    }
+    let rounded = secs.checked_next_multiple_of(60).unwrap_or(secs);
+    period(rounded.min(timeout))
+}
+
 /// The idle auto-stop line `sbx inspect` and the dashboard show: the period
 /// and where it comes from, and while it runs, when it would stop. `now`
 /// is Unix seconds.
@@ -66,7 +76,7 @@ pub fn describe(s: &Sandbox, now: i64) -> String {
         } else {
             out.push_str(&format!(
                 "; stops in {} if still idle",
-                age(now, s.idle_stop_at_unix)
+                remaining(s.idle_stop_at_unix.abs_diff(now), s.idle_stop_secs)
             ));
         }
     }
@@ -98,6 +108,44 @@ mod tests {
     }
 
     #[test]
+    fn countdown_rounds_up_to_minutes_and_keeps_the_last_seconds() {
+        let now = 10_000;
+        for (left, want) in [
+            (7200, "2h"),
+            (7199, "2h"),
+            (7140, "1h59m"),
+            (3601, "1h1m"),
+            (3600, "1h"),
+            (3599, "1h"),
+            (61, "2m"),
+            (60, "1m"),
+            (59, "59s"),
+            (1, "1s"),
+        ] {
+            let s = sandbox("2h", 7200, State::Running, now + left);
+            assert_eq!(
+                describe(&s, now),
+                format!("after 2h; stops in {want} if still idle"),
+                "{left} seconds left"
+            );
+        }
+    }
+
+    #[test]
+    fn inspection_rounds_only_the_countdown() {
+        use crate::inspect::{Inspection, json, table};
+
+        let now = 10_000;
+        let mut s = sandbox("", 7200, State::Running, now + 7199);
+        s.created_at_unix = now - 7199;
+        let i = Inspection::new(s, Default::default(), vec![]);
+        let text = table(&i, now);
+        assert!(text.contains("after 2h (daemon default); stops in 2h if still idle"));
+        assert!(text.contains("1h ago"));
+        assert_eq!(json(&i)["idle_stop"]["stops_at_unix"], now + 7199);
+    }
+
+    #[test]
     fn describes_the_setting_and_the_countdown() {
         let now = 10_000;
         for (s, want) in [
@@ -107,6 +155,10 @@ mod tests {
             (
                 sandbox("", 3600, State::Stopped, 0),
                 "after 1h (daemon default)",
+            ),
+            (
+                sandbox("90s", 90, State::Running, now + 89),
+                "after 1m30s; stops in 1m30s if still idle",
             ),
             (
                 sandbox("30m", 1800, State::Running, now + 720),

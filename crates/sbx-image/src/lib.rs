@@ -5,6 +5,7 @@ mod flatten;
 mod limited;
 pub mod trust;
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,10 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Successful writes of registry layer bytes, reported as (downloaded, total)
+/// before decompression. Cached blobs and repeated digests do not add bytes.
+pub type Progress = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// A parsed image reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +148,15 @@ pub struct Store {
     insecure: Vec<String>,
 }
 
+/// Keep the full manifest order and size for the image and its limits.
+/// Only the first occurrence of each uncached digest needs a download.
+struct PullPlan {
+    layers: Vec<Layer>,
+    total: u64,
+    missing: Vec<usize>,
+    download_bytes: u64,
+}
+
 impl Store {
     /// A store for guests of the host's architecture.
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -208,6 +222,18 @@ impl Store {
 
     /// Pulls `reference` anonymously and stores any layers not already held.
     pub async fn pull(&self, reference: &str, limits: Limits) -> Result<Image> {
+        self.pull_with_progress(reference, limits, None).await
+    }
+
+    /// Like [Self::pull], reporting the size once known and cumulative bytes as writes succeed.
+    /// A fully cached pull makes no calls. The last write precedes digest
+    /// verification, so only the returned result signals success.
+    pub async fn pull_with_progress(
+        &self,
+        reference: &str,
+        limits: Limits,
+        progress: Option<Progress>,
+    ) -> Result<Image> {
         let parsed: Reference =
             reference
                 .parse()
@@ -233,43 +259,28 @@ impl Store {
             })?;
         sha256_hex(&manifest_digest)?;
 
-        if manifest.layers.len() > limits.max_layers {
-            return Err(Error::Limit(format!(
-                "{} layers (max {})",
-                manifest.layers.len(),
-                limits.max_layers
-            )));
-        }
-        let mut total = 0u64;
-        for layer in &manifest.layers {
-            let size = declared_size(layer)?;
-            if size > limits.max_layer_bytes {
-                return Err(Error::Limit(format!(
-                    "layer {} is {size} bytes",
-                    layer.digest
-                )));
-            }
-            total = total.saturating_add(size);
-        }
-        if total > limits.max_total_bytes {
-            return Err(Error::Limit(format!("layers total {total} bytes")));
-        }
-
+        let PullPlan {
+            layers,
+            total,
+            missing,
+            download_bytes,
+        } = self.plan(&manifest.layers, limits)?;
         std::fs::create_dir_all(self.blob_dir())?;
-        let mut layers = Vec::with_capacity(manifest.layers.len());
-        for layer in &manifest.layers {
-            let compression = compression(&layer.media_type)?;
-            let size = declared_size(layer)?;
-            let path = self.blob_path(&layer.digest)?;
-            if !path.exists() {
-                self.fetch(&client, &parsed, layer, size, &path).await?;
-            }
-            layers.push(Layer {
-                digest: layer.digest.clone(),
-                size,
-                compression,
-                path,
-            });
+        if download_bytes > 0
+            && let Some(report) = &progress
+        {
+            report(0, download_bytes);
+        }
+        let mut download = limited::Download::new(download_bytes, progress);
+        for i in missing {
+            self.fetch(
+                &client,
+                &parsed,
+                &manifest.layers[i],
+                &layers[i],
+                &mut download,
+            )
+            .await?;
         }
         info!(
             event = "image.pulled",
@@ -286,17 +297,66 @@ impl Store {
         })
     }
 
+    fn plan(&self, descriptors: &[OciDescriptor], limits: Limits) -> Result<PullPlan> {
+        if descriptors.len() > limits.max_layers {
+            return Err(Error::Limit(format!(
+                "{} layers (max {})",
+                descriptors.len(),
+                limits.max_layers
+            )));
+        }
+        let mut layers = Vec::with_capacity(descriptors.len());
+        let mut total = 0u64;
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        let mut download_bytes = 0;
+        for (index, layer) in descriptors.iter().enumerate() {
+            let size = declared_size(layer)?;
+            if size > limits.max_layer_bytes {
+                return Err(Error::Limit(format!(
+                    "layer {} is {size} bytes",
+                    layer.digest
+                )));
+            }
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| Error::Limit("layer sizes overflow u64".into()))?;
+            let path = self.blob_path(&layer.digest)?;
+            if seen.insert(&layer.digest) && !path.try_exists()? {
+                missing.push(index);
+                download_bytes += size;
+            }
+            layers.push(Layer {
+                digest: layer.digest.clone(),
+                size,
+                compression: compression(&layer.media_type)?,
+                path,
+            });
+        }
+        if total > limits.max_total_bytes {
+            return Err(Error::Limit(format!("layers total {total} bytes")));
+        }
+
+        Ok(PullPlan {
+            layers,
+            total,
+            missing,
+            download_bytes,
+        })
+    }
+
     async fn fetch(
         &self,
         client: &Client,
         image: &Reference,
         layer: &OciDescriptor,
-        size: u64,
-        dest: &Path,
+        stored: &Layer,
+        download: &mut limited::Download,
     ) -> Result<()> {
+        let size = stored.size;
         let tmp = tempfile::NamedTempFile::new_in(self.blob_dir())?;
         let file = tokio::fs::File::from_std(tmp.reopen()?);
-        let mut out = limited::Limited::new(file, size);
+        let mut out = limited::Limited::new(file, size, download);
         client
             .pull_blob(image, layer, &mut out)
             .await
@@ -319,7 +379,7 @@ impl Store {
                 actual,
             });
         }
-        tmp.persist(dest).map_err(|e| Error::Io(e.error))?;
+        tmp.persist(&stored.path).map_err(|e| Error::Io(e.error))?;
         Ok(())
     }
 }
@@ -388,6 +448,76 @@ pub fn file_sha256(path: &Path) -> io::Result<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn descriptor(bytes: &[u8]) -> OciDescriptor {
+        OciDescriptor {
+            media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.into(),
+            digest: format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
+            size: bytes.len() as i64,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn progress_excludes_cached_and_repeated_blobs_but_limits_count_all_layers() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path());
+        let blobs: [&[u8]; 4] = [b"cached", b"abc", b"abc", b"de"];
+        let descriptors = blobs.map(descriptor);
+        std::fs::create_dir_all(store.blob_dir())?;
+        std::fs::write(store.blob_path(&descriptors[0].digest)?, blobs[0])?;
+
+        let plan = store.plan(&descriptors, Limits::default())?;
+        assert_eq!(plan.missing, [1, 3]);
+        assert_eq!(plan.download_bytes, 5);
+        assert_eq!(plan.total, 14);
+        assert_eq!(plan.layers.len(), 4);
+        assert_eq!(plan.layers[1], plan.layers[2]);
+
+        for i in plan.missing {
+            std::fs::write(&plan.layers[i].path, blobs[i])?;
+        }
+        let cached = store.plan(&descriptors, Limits::default())?;
+        assert!(cached.missing.is_empty());
+        assert_eq!(cached.download_bytes, 0);
+        let limits = Limits {
+            max_total_bytes: 13,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            store.plan(&descriptors, limits),
+            Err(Error::Limit(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_sizes_and_digests_before_downloading() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::new(root.path());
+        let mut layer = descriptor(b"abc");
+        layer.size = -1;
+        assert!(matches!(
+            store.plan(&[layer.clone()], Limits::default()),
+            Err(Error::Limit(_))
+        ));
+        layer.size = i64::MAX;
+        let limits = Limits {
+            max_layer_bytes: u64::MAX,
+            max_total_bytes: u64::MAX,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            store.plan(&vec![layer.clone(); 3], limits),
+            Err(Error::Limit(_))
+        ));
+        layer.digest = "sha256:../invalid".into();
+        assert!(matches!(
+            store.plan(&[layer], limits),
+            Err(Error::Digest(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn digests_must_be_sha256_hex() {

@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "driver-kvm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "kvm-ioctls",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "driver-vz"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "block2",
@@ -4065,7 +4065,7 @@ dependencies = [
 
 [[package]]
 name = "sbx"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4132,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-audit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "opentelemetry",
@@ -4149,7 +4149,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-driver"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-gateway"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4187,7 +4187,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-image"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "hex",
@@ -4205,7 +4205,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-init"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures",
  "libc",
@@ -4223,11 +4223,11 @@ dependencies = [
 
 [[package]]
 name = "sbx-monitor"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "sbx-policy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4236,7 +4236,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hyper-util",
  "pbjson",
@@ -4253,7 +4253,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-web"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4283,7 +4283,7 @@ dependencies = [
 
 [[package]]
 name = "sbxd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",

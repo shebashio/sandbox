@@ -36,10 +36,10 @@ export function hostPath(host: Target): string {
 }
 
 export function unavailable(path: string): boolean {
-  return !!remote && ['/hosts', '/hooks', '/audit', '/secrets', '/admin'].includes(path)
+  return !!remote && ['/hosts', '/inventory', '/hooks', '/audit', '/secrets', '/admin'].includes(path)
 }
 
 export function scoped(path: string): string {
   if (invalidTarget) throw new Error('Invalid fleet address.')
-  return remote ? path.replace(/^\/api\/v1\/(?=rpc\/|stream\/|terminal\/)/, hostPath(remote) + '/') : path
+  return remote ? path.replace(/^\/api\/v1\/(?=rpc\/|stream\/|terminal\/|creations(?:[/?]|$))/, hostPath(remote) + '/') : path
 }

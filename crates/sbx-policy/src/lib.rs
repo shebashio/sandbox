@@ -367,9 +367,9 @@ impl Policy {
         }
     }
 
-    /// Adds a rule to `scope`. The same rule again is a no-op that returns
-    /// the existing one; the opposite decision for the same resource and
-    /// scope is refused, so a policy never says both. Built-ins refuse.
+    /// A deny can mask an allow in the same scope. Keep both IDs so the
+    /// deny can be removed independently. Never add a new allow behind a
+    /// deny: it would silently grant access when that deny was removed.
     pub fn add(
         &mut self,
         decision: Decision,
@@ -378,9 +378,12 @@ impl Policy {
     ) -> Result<Rule, PolicyError> {
         let (policy, sandbox) = self.writable(scope)?;
         let same = |r: &&Rule| r.resource == resource && r.sandbox == sandbox && r.policy == policy;
-        if let Some(r) = self.rules.iter().find(same) {
+        for r in self.rules.iter().filter(same) {
             if r.decision == decision {
                 return Ok(r.clone());
+            }
+            if decision == Decision::Deny {
+                continue;
             }
             return Err(PolicyError::Conflict(format!(
                 "{} {} already exists as rule {}; remove it first (sbx policy rm network --id {})",
@@ -841,28 +844,54 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_are_idempotent_and_contradictions_refused() {
+    fn a_deny_can_mask_an_exact_allow_without_destroying_it() {
+        for scope in [
+            Scope::Default,
+            Scope::Policy("test".into()),
+            Scope::Sandbox("s".into()),
+        ] {
+            let mut p = deny_all();
+            let allow = p.add(Decision::Allow, res("Example.com"), &scope).unwrap();
+            assert_eq!(
+                p.add(Decision::Allow, res("example.com."), &scope).unwrap(),
+                allow
+            );
+            let deny = p.add(Decision::Deny, res("example.com"), &scope).unwrap();
+            assert_eq!(
+                p.add(Decision::Deny, res("EXAMPLE.COM"), &scope).unwrap(),
+                deny
+            );
+            assert_ne!(allow.id, deny.id);
+            let mut restored: Policy =
+                serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+            assert!(!restored.resolves("example.com", Some("s")));
+            let verdict = restored.check(&dest("example.com"), 443, Some("s"));
+            assert!(!verdict.allowed);
+            assert_eq!(verdict.rule, Some(deny.clone()));
+            restored.remove_id(&deny.id).unwrap();
+            assert!(restored.resolves("example.com", Some("s")));
+            assert_eq!(
+                restored.check(&dest("example.com"), 443, Some("s")).rule,
+                Some(allow)
+            );
+            assert_eq!(
+                p.remove_resource(&res("example.com"), &scope)
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn adding_an_allow_cannot_lift_an_existing_deny() {
         let mut p = deny_all();
-        let a = p
-            .add(Decision::Allow, res("Example.com"), &Scope::Default)
+        p.add(Decision::Deny, res("example.com"), &Scope::Default)
             .unwrap();
-        let b = p
-            .add(Decision::Allow, res("example.com."), &Scope::Default)
-            .unwrap();
-        assert_eq!(a.id, b.id);
         assert!(matches!(
-            p.add(Decision::Deny, res("example.com"), &Scope::Default),
+            p.add(Decision::Allow, res("example.com"), &Scope::Default),
             Err(PolicyError::Conflict(_))
         ));
-        // Same resource, other scope: not a contradiction.
-        assert!(
-            p.add(
-                Decision::Deny,
-                res("example.com"),
-                &Scope::Sandbox("s".into())
-            )
-            .is_ok()
-        );
     }
 
     #[test]

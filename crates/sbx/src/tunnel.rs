@@ -210,18 +210,23 @@ pub(crate) fn private_dir() -> Result<TempDir> {
 }
 
 pub async fn open(target: &crate::registry::Target) -> Result<Tunnel> {
-    let config = target.config.as_deref();
+    let dir = private_dir()?;
+    let generated = target
+        .pin
+        .as_ref()
+        .map(|pin| pin.config(dir.path()))
+        .transpose()?;
+    let config = generated.as_deref().or(target.config.as_deref());
     let destination = &target.destination;
     let remote_socket = &target.socket;
     validate(config, destination, remote_socket)?;
-    let file = target.config.clone();
+    let file = config.map(Path::to_owned);
     let alias = destination.clone();
     let current = tokio::task::spawn_blocking(move || endpoint(file.as_deref(), &alias)).await??;
     ensure!(
         current == target.endpoint,
         "SSH endpoint changed. Verify its identity and approve a new profile."
     );
-    let dir = private_dir()?;
     let socket = dir.path().join("s");
     let child = command(config, destination, remote_socket, &socket, &current)
         .spawn()

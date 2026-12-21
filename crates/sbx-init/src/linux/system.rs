@@ -99,10 +99,16 @@ pub fn setup() -> std::io::Result<()> {
     let _ = fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777));
 
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    if let Some(name) = cmdline_value(&cmdline, "sbx.hostname")
-        && let Err(e) = nix::unistd::sethostname(name)
-    {
-        warn!(error = %e, "cannot set hostname");
+    if let Some(name) = cmdline_value(&cmdline, "sbx.hostname") {
+        if !crate::hosts::valid_hostname(name) {
+            warn!("ignoring bad sbx.hostname");
+        } else if let Err(e) = nix::unistd::sethostname(name) {
+            warn!(error = %e, "cannot set hostname");
+        } else if cmdline.split_ascii_whitespace().any(|arg| arg == "rw")
+            && let Err(e) = install_hostname(name)
+        {
+            warn!(error = %e, "cannot update /etc/hosts");
+        }
     }
     if let Some(dns) = cmdline_value(&cmdline, "sbx.dns") {
         match resolv_conf(dns) {
@@ -117,6 +123,19 @@ pub fn setup() -> std::io::Result<()> {
     super::state::setup(&cmdline).map_err(std::io::Error::other)?;
     info!(kernel = %kernel_release(), "system ready");
     Ok(())
+}
+
+/// The builder shares a read-only root. Only sandbox roots get a hosts entry.
+fn install_hostname(name: &str) -> Result<(), String> {
+    const HOSTS: &str = "/etc/hosts";
+    // Never copy a template symlink's target into a world-readable file.
+    let hosts = match fs::symlink_metadata(HOSTS) {
+        Ok(meta) if meta.is_file() => fs::read_to_string(HOSTS).map_err(|e| e.to_string())?,
+        Ok(_) => return Err("expected a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    super::workspace::replace(HOSTS, &crate::hosts::with_hostname(&hosts, name), 0o644)
 }
 
 /// `/etc/resolv.conf` naming the sandbox gateway, which answers every query:

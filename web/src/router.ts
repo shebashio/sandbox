@@ -12,6 +12,8 @@ declare module 'vue-router' {
 
 export const routes: RouteRecordRaw[] = [
   { path: '/', name: 'sandboxes', component: () => import('./views/SandboxesView.vue'), meta: { title: 'Sandboxes', tenant: true } },
+  // /fleet/ is reserved for generation-pinned remote documents.
+  { path: '/inventory', name: 'fleet', component: () => import('./views/FleetView.vue'), meta: { title: 'Fleet', local: true } },
   {
     path: '/sandboxes/:name/:tab?',
     name: 'sandbox',

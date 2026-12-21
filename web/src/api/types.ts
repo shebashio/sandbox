@@ -66,6 +66,7 @@ export interface Sandbox {
   idleStop?: string
   idleStopSecs?: Int64
   idleStopAtUnix?: Int64
+  reused?: boolean
 }
 
 export interface CreateRequest {

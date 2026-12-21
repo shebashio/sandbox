@@ -700,7 +700,7 @@ fn activity(f: &mut Frame, app: &App, area: Rect) {
         Item::Run(r) => {
             let exit = match r.ended {
                 None => Span::styled("…", Style::new().fg(MUTED)),
-                Some(e) if e.failed() => Span::styled(
+                Some(e) if r.failed() => Span::styled(
                     e.status(),
                     Style::new().fg(RED).add_modifier(Modifier::BOLD),
                 ),
