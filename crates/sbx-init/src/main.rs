@@ -6,6 +6,8 @@
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod accounts;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod hosts;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

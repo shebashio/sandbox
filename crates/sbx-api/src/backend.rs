@@ -467,6 +467,10 @@ impl Backend for Tenants {
         ) else {
             return;
         };
+        // Idempotent Create must never clone into an existing workspace.
+        if s.reused {
+            return;
+        }
         if let Some(me) = self.me.upgrade() {
             me.clone_into(p.clone(), n, s.clone(), url.clone());
         }

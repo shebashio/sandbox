@@ -16,6 +16,12 @@ pub mod catalog {
         pub fields: &'static [(&'static str, &'static str, bool)],
     }
     include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
+
+    #[test]
+    fn streaming_create_stays_out_of_the_unary_api() {
+        assert!(schema("Sandboxes", "Create").is_some());
+        assert!(schema("Sandboxes", "CreateWithProgress").is_none());
+    }
 }
 
 /// Generated protobuf and gRPC types for `sbx.v1`.

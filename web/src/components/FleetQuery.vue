@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { scoped, remote } from '../api/target'
 import { computed, ref, watch } from 'vue'
 import { errorMessage, rpc } from '../api/client'
 import type { ListRequest, ListResponse } from '../api/types'
@@ -44,10 +45,10 @@ async function download() {
 </script>
 
 <template>
-  <Dialog :open="open" title="CLI & API" description="Reuse your filters in the local CLI or send them to the web API."
+  <Dialog :open="open" title="CLI & API" description="Reuse your filters in the CLI or send them to the web API."
     :width="620" @close="$emit('close')">
     <div class="line">
-      <h3>Local command</h3>
+      <h3>{{ remote ? 'Command for ' + remote.name : 'Local command' }}</h3>
       <button class="btn btn-sm" @click="copy(command)">Copy command</button>
     </div>
     <pre>{{ command }}</pre>
@@ -56,7 +57,7 @@ async function download() {
       <h3>Request body</h3>
       <button class="btn btn-sm" @click="copy(body)">Copy JSON</button>
     </div>
-    <code>POST /api/v1/rpc/Sandboxes/List</code>
+    <code>POST {{ scoped('/api/v1/rpc/Sandboxes/List') }}</code>
     <pre>{{ body }}</pre>
     <p class="muted">Export runs a fresh query. The file includes workspace paths and port mappings.</p>
     <p role="status">{{ feedback }}</p>

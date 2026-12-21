@@ -242,6 +242,37 @@ ports, checkpoints and idle stop. Everything updates live; nothing needs a
 reload. Stop it with `ctrl-c`. sbxd must be running, as for any other `sbx`
 command.
 
+**New sandbox** starts a newly created VM and opens its details. If the
+workspace and template already identify a sandbox, the portal opens it in
+its current state. If startup fails after creation, check the error and
+use **Start** on the details page to retry.
+
+Once the dialog says you can close the tab, the server owns creation and
+startup. Select **Hide** to keep working, or close the tab and return to
+the same host in the same portal to see progress or the result. Keep
+`sbx web` and the host daemon running. If the controller restarts, check
+**Sandboxes** before retrying.
+
+On first use, the progress bar shows downloaded MB and a percentage of
+the compressed image layers missing on that host. At 100% the host still
+has to verify the image, prepare the disk and boot the VM. Cached images
+can skip the download. Older versions of `sbxd` show only the setup stage.
+If the host has no default network policy, choose a policy in the form to
+enable network access for this sandbox alone.
+
+Open a sandbox and select **Network** to see its recent and live DNS
+lookups and connections. Filter by destination, rule or verdict. Select a
+row for details. **Allow host** and **Block host** in this tab apply only
+to this sandbox, even when it shares a policy with others. The sidebar's
+**Network** page shows all sandboxes.
+
+To bring another machine into the same portal, choose **Hosts → Add host**
+and enter its SSH address, port and user. Verify the host key using a trusted
+console. The wizard checks virtualization and offers to start or install
+`sbxd` if needed. **Fleet** lists sandboxes across all hosts. Filter by host
+or search by name, then open a sandbox to work on that machine.
+See [SSH setup and CLI usage](web-api.md#add-a-host-over-ssh) for requirements.
+
 How it keeps your sandboxes to you:
 
 - It listens on loopback only. `--listen` on any other address is refused
@@ -335,6 +366,24 @@ They run with their own approval prompts off
 boundary. `sbx exec` and `sbx shell` on the same sandbox run commands as
 usual. The agent templates follow the image's `latest` tag (signature-checked,
 digest recorded on the sandbox); `base` is pinned by digest.
+
+**Updating an agent.** Run `npm install -g @anthropic-ai/claude-code@latest`
+or `npm install -g @openai/codex@latest` in the corresponding guest shell.
+Restart the CLI to use the new version. Check with `claude --version` or
+`codex --version`. No sudo is needed.
+
+For non-root sessions in agent templates, sbxd defaults `NPM_CONFIG_PREFIX`
+to `/home/agent/.local`. A prefix supplied in the exec environment takes
+precedence. On an older daemon, if `npm prefix -g` prints `/usr/local` and npm
+reports `EACCES`, run `npm config set prefix "$HOME/.local" --location=user`
+inside the guest. This setting persists on the state disk.
+
+npm 12 can report a successful install while skipping Claude Code’s native
+installer. The Claude launcher seeds a new user npmrc with permission for
+that package only. It leaves existing user configuration intact. If your
+configuration blocks that script, use a one-time explicit install with
+`npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@latest`
+and verify the CLI starts.
 
 **Docker in the sandbox.** sbx-init starts `dockerd` at boot in templates
 that have it, restarts it if it dies, and stops it cleanly (containers get
@@ -553,7 +602,14 @@ sbx policy delete work                       # only when it is not the default a
 `allow`, `deny` and `rm` change the default policy unless given `--policy` or
 `--sandbox`; when the default is a built-in they refuse and say how to copy
 it. A sandbox's own rules (`--sandbox`) sit on top of whichever policy it
-uses. Deny beats allow. Private networks, the host, link-local and cloud
+uses. Deny beats allow, even for an exact match in the same policy. For
+example, `sbx policy deny network --policy work github.com` masks the allow
+copied from `balanced`. Use `sbx policy show work` to find the deny rule ID
+and `sbx policy rm network --id ID` to restore that allow. Removing by
+resource removes both rules. Remove a deny before adding a new allow for
+that same resource in the same scope.
+
+Private networks, the host, link-local and cloud
 metadata are blocked under every policy. The `balanced` list is in
 `crates/sbx-policy/src/presets.rs`. Rule changes and swaps apply to the next
 DNS lookup and connection in every running sandbox; connections already open
@@ -600,12 +656,29 @@ removed.
 A server in a sandbox is reachable from the host only on ports you publish,
 as in Docker Sandboxes. The service must listen on `0.0.0.0` in the guest.
 
+The minimal `base` template has no HTTP server. This example uses the
+shipped agent image directly for its Python runtime. It serves only a
+temporary directory and needs no agent API key. Start it in one terminal
+with an unused sandbox name and host port.
+
 ```bash
-sbx run -p 8080:3000 base .         # at create; ignored when re-attaching
-sbx port publish myproject-base 3000   # the OS picks the host port
-sbx port ls myproject-base             # PORT / STATE; --json
-sbx port unpublish myproject-base 3000 # every host port for sandbox port 3000
+demo=$(mktemp -d)
+printf 'Hello from sbx\n' > "$demo/index.html"
+sbx run -p 18080:3000 --name port-demo ghcr.io/shebashio/sandbox/agent:latest "$demo" -- python3 -m http.server 3000 --bind 0.0.0.0
 ```
+
+Once the server is listening, use a second host terminal.
+
+```bash
+sbx port ls port-demo
+curl --fail http://127.0.0.1:18080/  # Hello from sbx
+sbx port unpublish port-demo 3000    # release every host port for guest port 3000
+sbx stop port-demo
+```
+
+`-p` applies only at creation. For an existing sandbox running your own
+server, use `sbx port publish myproject-base 3000` and check the assigned
+host port with `sbx port ls myproject-base`.
 
 Published ports listen on 127.0.0.1 unless you name another address
 (`0.0.0.0:8080:3000` exposes it to your network). They are kept across
@@ -710,7 +783,7 @@ exec` and `sbx shell`, and Docker containers too, down to a one-millisecond
 sbx activity myapp-claude            # the last 200 programs
 sbx activity myapp-claude -f         # and follow
 sbx activity --failed                # every sandbox: only what failed
-sbx activity myapp-claude --session agent --json -n 1000
+sbx activity myapp-claude --session agent -n 1000
 ```
 
 ```text
@@ -727,9 +800,15 @@ program that began it. `system` is everything else in the guest, such as
 agent's own user, `root`, or a uid. An exit of `-` means still running; a
 program killed by a signal shows the signal (`SIGKILL`).
 
-`--json` prints one object per program with every field: the full argv, the
-working directory, the executable, pid and parent pid. `-f` prints each
-program as it starts, then again when it ends.
+**Failed only** and `--failed` exclude root system `iptables` and `ip6tables`
+rule checks (`-C` or `--check`) that exit 1. Docker routinely checks whether
+a rule exists before adding it. Other error codes, signals and checks in
+agent, exec and shell sessions still count as failures.
+
+`--json` emits one object per raw event (exec, exit or lost), including
+routine checks, regardless of the display filters. Exec events include
+the redacted argv, working directory, executable, pid and parent pid.
+`-f` follows new activity.
 
 **How it works.** The guest's init (PID 1) asks the Linux kernel's audit
 subsystem for every `execve`, so the arguments are captured by the kernel at

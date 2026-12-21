@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { scoped, remote } from '../api/target'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ApiError, errorMessage, request, rpc, type Service } from '../api/client'
 import FilterInput from '../components/FilterInput.vue'
@@ -39,7 +40,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    methods.value = await request<Method[]>('GET', '/api/v1/methods')
+    methods.value = (await request<Method[]>('GET', '/api/v1/methods')).filter(m => !remote || m.service !== 'Secrets')
     selected.value = methods.value.find((m) => path(m) === 'Sandboxes/List') ?? methods.value[0]
   } catch (e) {
     error.value = errorMessage(e)
@@ -99,7 +100,7 @@ async function send() {
         </div>
       </div>
       <article v-if="selected" class="card card-pad">
-        <div class="endpoint"><strong>POST</strong><code>/api/v1/rpc/{{ path(selected) }}</code></div>
+        <div class="endpoint"><strong>POST</strong><code>{{ scoped('/api/v1/rpc/') }}{{ path(selected) }}</code></div>
         <p class="muted">{{ selected.schema.input }} → {{ selected.schema.output }}</p>
         <dl v-if="fields.length">
           <template v-for="[name, type, repeated] in fields" :key="name">

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { LogEntry, ProcessEvent } from '../src/api/types'
-import { ActivityFold, command, status } from '../src/lib/activity'
+import { ActivityFold, command, failed, status } from '../src/lib/activity'
 import { mergeEntries, ruleTarget } from '../src/lib/network'
 import { unpublishSpec } from '../src/lib/ports'
 
@@ -43,6 +43,25 @@ describe('ActivityFold', () => {
     unixNanos: String(seq * 1_000_000_000),
     exec: { pid, argv, session: 'agent' },
   })
+  it('keeps rule checks in history but filters routine system misses from failures', () => {
+    const f = new ActivityFold()
+    const event = exec(1, 10, ['/sbin/iptables', '--wait', '-t', 'nat', '-C', 'DOCKER'])
+    f.push({ ...event, exec: { ...event.exec, exe: '/sbin/xtables-legacy-multi', session: 'system', uid: 0 } })
+    f.push({ seq: '2', bootId: 'b', sandbox: 's', exit: { pid: 10, execSeq: '1', code: 1 } })
+    const r = f.items[0]
+    if (r?.kind !== 'run' || !r.ended) throw Error('expected a completed probe')
+    expect(status(r.ended)).toBe('1')
+    expect(failed(r)).toBe(false)
+    expect(failed({ ...r, argv: ['ip6tables', '-w', '2', '--check', 'FORWARD'] })).toBe(false)
+    expect(failed({ ...r, session: 'exec' })).toBe(true)
+    expect(failed({ ...r, uid: 501 })).toBe(true)
+    expect(failed({ ...r, omittedArgs: 1 })).toBe(true)
+    expect(failed({ ...r, ended: { ...r.ended, code: 2 } })).toBe(true)
+    expect(failed({ ...r, ended: { ...r.ended, signal: 9 } })).toBe(true)
+    expect(failed({ ...r, argv: ['iptables', '-A', 'OUTPUT', '--comment', '-C', 'test'] })).toBe(true)
+    expect(failed({ ...r, argv: ['git', '-C', '/tmp'] })).toBe(true)
+  })
+
   it('joins exits to execs, marks re-execs and ignores replays', () => {
     const f = new ActivityFold()
     f.push(exec(1, 10, ['sh', '-c', 'echo hi']))

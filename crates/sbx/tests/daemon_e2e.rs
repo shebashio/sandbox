@@ -140,6 +140,8 @@ async fn lifecycle_and_exec() {
     // Same workspace + template is the same sandbox.
     let again = c.create(req).await.unwrap().into_inner();
     assert_eq!(again.id, s.id);
+    assert!(!s.reused);
+    assert!(again.reused);
 
     let list = c.list(ListRequest::default()).await.unwrap().into_inner();
     assert_eq!(list.sandboxes.len(), 1);
@@ -683,7 +685,37 @@ async fn egress_policy_lifecycle() {
         .previous;
     assert_eq!(was, "balanced");
 
-    // Deny beats allow; a contradiction in one scope is refused.
+    // Mask an inherited exact allow in the editable copy. Removing only
+    // the deny restores the original rule, without touching the built-in.
+    let deny = p
+        .add_rules(add(Decision::Deny, &["github.com"], ""))
+        .await
+        .unwrap()
+        .into_inner()
+        .rules
+        .remove(0);
+    assert!(
+        !p.check(check("github.com", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+    p.remove_rules(RemoveRulesRequest {
+        by: Some(By::Id(deny.id)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(
+        p.check(check("github.com", ""))
+            .await
+            .unwrap()
+            .into_inner()
+            .allowed
+    );
+
+    // An allow cannot override an explicit deny.
     p.add_rules(add(Decision::Deny, &["github.com:22"], ""))
         .await
         .unwrap();

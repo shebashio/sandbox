@@ -633,6 +633,28 @@ mod tests {
     }
 
     #[test]
+    fn history_replays_the_masked_shell_command_with_its_separators() {
+        let mut c = Core::new(INIT);
+        c.register_root(100, "exec");
+        let argv = ["sh", "-c", "export TOKEN=abc; echo ok;API_KEY='x;y';"];
+        let live = c.on_exec(exec(100, INIT, &argv, 0), 0);
+        let (lost, replay) = c.since(0);
+        assert_eq!(lost, 0);
+        assert_eq!(live, replay);
+        let Kind::Exec(e) = &replay[0].kind else {
+            panic!("not an exec")
+        };
+        assert_eq!(
+            e.argv,
+            [
+                "sh",
+                "-c",
+                "export TOKEN=[redacted]; echo ok;API_KEY='[redacted]';"
+            ]
+        );
+    }
+
+    #[test]
     fn replay_and_lost_events() {
         let mut c = Core::with_capacity(INIT, 2);
         c.register_root(100, "exec");

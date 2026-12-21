@@ -12,6 +12,7 @@ pub mod assets;
 pub mod auth;
 pub mod backend;
 pub mod bulk;
+mod creations;
 pub mod error;
 pub mod history;
 mod rpc;
@@ -22,11 +23,11 @@ mod terminal;
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use http::StatusCode;
 use http::header::SET_COOKIE;
 use serde::{Deserialize, Serialize};
@@ -49,8 +50,26 @@ const MAX_BODY: usize = 1 << 20;
 /// [`Server::with_max_terminals`] says otherwise.
 const MAX_TERMINALS: usize = 64;
 
+/// Resolves a registered local host at the requested generation.
+/// Unknown or stale registrations must fail without falling back to another host.
+#[async_trait::async_trait]
+pub trait Fleet: Send + Sync + std::fmt::Debug {
+    async fn backend(&self, name: &str, generation: &str) -> Result<Arc<dyn Backend>, ApiError>;
+}
+
+#[derive(Deserialize)]
+struct HostPath {
+    host: String,
+    generation: String,
+}
+
+#[derive(Deserialize)]
+struct SandboxPath {
+    sandbox: String,
+}
+
 /// Everything a request handler needs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AppState {
     pub backend: Arc<dyn Backend>,
     pub auth: Arc<dyn Authenticator>,
@@ -58,7 +77,9 @@ pub struct AppState {
     /// Turns true when the server stops; streams and terminals end then.
     pub shutdown: watch::Receiver<bool>,
     terminals: Arc<Semaphore>,
-    max_terminals: std::sync::atomic::AtomicUsize,
+    max_terminals: Arc<std::sync::atomic::AtomicUsize>,
+    host: Option<(String, String)>,
+    creations: Arc<creations::Jobs>,
     version: String,
 }
 
@@ -78,6 +99,7 @@ pub struct Server {
     stop: watch::Sender<bool>,
     /// More routes (sbx-api's admin API), behind the same guards.
     extra: Router,
+    fleet: Option<Arc<dyn Fleet>>,
 }
 
 impl Server {
@@ -95,11 +117,14 @@ impl Server {
                 guard: Arc::new(guard),
                 shutdown,
                 terminals: Arc::new(Semaphore::new(MAX_TERMINALS)),
-                max_terminals: MAX_TERMINALS.into(),
+                max_terminals: Arc::new(MAX_TERMINALS.into()),
+                host: None,
+                creations: Arc::default(),
                 version: version.into(),
             }),
             stop,
             extra: Router::new(),
+            fleet: None,
         }
     }
 
@@ -108,6 +133,12 @@ impl Server {
     /// layer them with [`require_principal`] to get a [`Principal`].
     pub fn with_routes(mut self, routes: Router) -> Self {
         self.extra = self.extra.merge(routes);
+        self
+    }
+
+    /// Enables authenticated host-scoped sandbox routes on local servers.
+    pub fn with_fleet(mut self, fleet: Arc<dyn Fleet>) -> Self {
+        self.fleet = Some(fleet);
         self
     }
 
@@ -129,7 +160,7 @@ impl Server {
 
     /// The whole application: API, app files and every guard.
     pub fn router(&self) -> Router {
-        router(self.state.clone(), self.extra.clone())
+        router(self.state.clone(), self.extra.clone(), self.fleet.clone())
     }
 
     /// Serves on `listener` until `signal` completes, then ends every
@@ -173,21 +204,57 @@ impl MakeRequestId for RandomId {
     }
 }
 
-fn router(state: Arc<AppState>, extra: Router) -> Router {
-    let api = Router::new()
+fn sandbox_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/creations", post(creations::submit).get(creations::latest))
+        .route("/creations/{job}", get(creations::status))
+        .route("/rpc/{service}/{method}", post(rpc::handle))
+        .route("/stream/stats", get(streams::stats))
+        .route("/stream/history", get(streams::history))
+        .route("/stream/activity", get(streams::activity))
+        .route("/stream/network", get(streams::network))
+        .route("/stream/logs/{sandbox}", get(streams::logs))
+        .route("/terminal/{sandbox}", get(terminal::open))
+}
+
+async fn select_host(
+    State((app, fleet)): State<(Arc<AppState>, Arc<dyn Fleet>)>,
+    Path(path): Path<HostPath>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let backend = fleet.backend(&path.host, &path.generation).await?;
+    if backend.mode() != Mode::Local {
+        return Err(ApiError::forbidden("host must use a local backend"));
+    }
+    req.extensions_mut().insert(Arc::new(AppState {
+        backend,
+        host: Some((path.host, path.generation)),
+        ..(*app).clone()
+    }));
+    Ok(next.run(req).await)
+}
+
+fn router(state: Arc<AppState>, extra: Router, fleet: Option<Arc<dyn Fleet>>) -> Router {
+    let mut api = Router::new()
         .route("/api/v1/me", get(me))
         .route("/api/v1/methods", get(|| async { Json(catalog()) }))
-        .route("/api/v1/rpc/{service}/{method}", post(rpc::handle))
-        .route("/api/v1/stream/stats", get(streams::stats))
-        .route("/api/v1/stream/history", get(streams::history))
-        .route("/api/v1/stream/activity", get(streams::activity))
-        .route("/api/v1/stream/network", get(streams::network))
-        .route("/api/v1/stream/logs/{sandbox}", get(streams::logs))
-        .route("/api/v1/terminal/{sandbox}", get(terminal::open))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_principal,
-        ));
+        .nest("/api/v1", sandbox_routes().layer(Extension(state.clone())));
+    if let Some(fleet) = fleet
+        && state.backend.mode() == Mode::Local
+    {
+        api = api.nest(
+            "/api/v1/hosts/{host}/{generation}",
+            sandbox_routes().route_layer(middleware::from_fn_with_state(
+                (state.clone(), fleet),
+                select_host,
+            )),
+        );
+    }
+    let api = api.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        require_principal,
+    ));
     let guard = state.guard.clone();
     Router::new()
         .route("/api/v1/session", post(session))

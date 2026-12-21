@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::Extension;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use sbx_proto::local::Client;
@@ -87,9 +87,9 @@ fn notice(n: &Notice<'_>) -> Message {
 }
 
 pub(crate) async fn open(
-    State(app): State<Arc<AppState>>,
+    Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
-    Path(sandbox): Path<String>,
+    Path(crate::SandboxPath { sandbox }): Path<crate::SandboxPath>,
     Query(q): Query<Params>,
     ws: WebSocketUpgrade,
 ) -> Response {

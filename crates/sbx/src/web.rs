@@ -146,7 +146,11 @@ pub async fn run(home: Option<&Path>, socket: PathBuf, args: WebArgs) -> Result<
     let server = server.with_routes(routes);
 
     let server = if local.ip().is_loopback() {
-        crate::hooks::mount(server, &socket)
+        crate::fleet::mount(
+            crate::hooks::mount(server, &socket),
+            crate::registry::Registry::new(home)?,
+            &socket,
+        )
     } else {
         server
     };

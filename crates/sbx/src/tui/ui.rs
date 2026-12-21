@@ -7,9 +7,7 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::canvas::{Canvas, Points};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState, Wrap,
 };
@@ -28,13 +26,9 @@ const DARK_GREY: Color = Color::Rgb(0x35, 0x35, 0x34);
 const GREY: Color = Color::Rgb(0xd1, 0xd1, 0xd1);
 const MUTED: Color = Color::Rgb(0x8a, 0x8a, 0x88);
 const RED: Color = Color::Rgb(0xff, 0x5f, 0x56);
-/// The dark end of the brand's slash gradient: the far face of the mark.
-const DEEP_GREEN: Color = Color::Rgb(0x2b, 0x59, 0x1a);
 
 /// Rows the banner (facts and the spinning mark) takes above the tabs.
 const BANNER: u16 = 6;
-/// Columns the spinning mark takes.
-const MARK_WIDTH: u16 = 28;
 /// Below this many rows the banner gives its room to the panels.
 const BANNER_MIN_ROWS: u16 = 26;
 
@@ -193,11 +187,8 @@ fn panel(f: &mut Frame, app: &App, body: Rect) {
     }
 }
 
-/// The k9s-style banner: facts about the whole box on the left, the
-/// spinning SBX mark on the right.
+/// Keep the spinning SBX mark on the left and the aligned facts on the right.
 fn banner(f: &mut Frame, app: &App, area: Rect, now: Instant) {
-    let [facts_area, mark_area] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(MARK_WIDTH)]).areas(area);
     let running: Vec<&Sandbox> = app
         .sandboxes
         .iter()
@@ -248,33 +239,26 @@ fn banner(f: &mut Frame, app: &App, area: Rect, now: Instant) {
         fact("Policy", policy),
         fact("Version", env!("CARGO_PKG_VERSION").to_owned()),
     ];
+    // Let long policies use the gap without shifting the logo or clipping the stats.
+    let mark_width = logo::width(area.width);
+    let available = area.width - mark_width;
+    let facts_width = if mark_width == 0 {
+        available
+    } else {
+        let longest = facts.iter().map(Line::width).max().unwrap_or_default();
+        longest.clamp(usize::from(logo::FACTS_WIDTH), usize::from(available)) as u16
+    };
+    let [mark_area, _, facts_area] = Layout::horizontal([
+        Constraint::Length(mark_width),
+        Constraint::Min(0),
+        Constraint::Length(facts_width),
+    ])
+    .areas(area);
     f.render_widget(Paragraph::new(facts), facts_area);
-    mark(f, mark_area, now.saturating_duration_since(app.started));
-}
-
-/// The SBX mark, turned as far as `elapsed` into its spin: the far face
-/// in the gradient's dark green, the near face over it in green.
-fn mark(f: &mut Frame, area: Rect, elapsed: std::time::Duration) {
-    // Braille cells are two dots wide and four tall.
-    let (w, h) = (f64::from(area.width) * 2.0, f64::from(area.height) * 4.0);
-    let (far, near) = logo::project(logo::angle(elapsed), 2.6);
-    let canvas = Canvas::default()
-        .marker(Marker::Braille)
-        .background_color(Color::Black)
-        .x_bounds([-w / 2.0, w / 2.0])
-        .y_bounds([-h / 2.0, h / 2.0])
-        .paint(|ctx| {
-            ctx.draw(&Points {
-                coords: &far,
-                color: DEEP_GREEN,
-            });
-            ctx.layer();
-            ctx.draw(&Points {
-                coords: &near,
-                color: GREEN,
-            });
-        });
-    f.render_widget(canvas, area);
+    f.render_widget(
+        logo::Logo(now.saturating_duration_since(app.started)),
+        mark_area,
+    );
 }
 
 /// The tabs; with `brief` (no banner above) also the title and counts.
@@ -716,7 +700,7 @@ fn activity(f: &mut Frame, app: &App, area: Rect) {
         Item::Run(r) => {
             let exit = match r.ended {
                 None => Span::styled("…", Style::new().fg(MUTED)),
-                Some(e) if e.failed() => Span::styled(
+                Some(e) if r.failed() => Span::styled(
                     e.status(),
                     Style::new().fg(RED).add_modifier(Modifier::BOLD),
                 ),
@@ -1975,6 +1959,34 @@ mod tests {
             memory_mib: 2048,
             workspace: "/src/app".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn banner_keeps_the_mark_left_and_the_info_in_one_right_column() {
+        let app = App::new("/".into());
+        let labels = [
+            "SHE BASH Sandbox",
+            "Sandboxes",
+            "CPU",
+            "Memory",
+            "Policy",
+            "Version",
+        ];
+        for (width, mark_width) in [(120, 28), (66, 28), (60, 10), (48, 10), (40, 0)] {
+            let screen = render(&app, width, 32);
+            let info = if mark_width == 0 {
+                1
+            } else {
+                usize::from(width - logo::FACTS_WIDTH) + 1
+            };
+            let mut occupied = 0;
+            for (row, label) in screen.lines().zip(labels) {
+                let (left, _) = row.split_once(label).unwrap();
+                assert_eq!(left.chars().count(), info, "{row}");
+                occupied = occupied.max(left.trim_end().chars().count());
+            }
+            assert_eq!(occupied, mark_width);
         }
     }
 

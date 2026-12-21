@@ -9,7 +9,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 target="${CARGO_TARGET_DIR:-${root}/target}"
 bin="${target}/${PROFILE:-debug}"
-guest="${root}/target/guest"
+guest="${SBX_SMOKE_GUEST_DIR:-${root}/target/guest}"
 # The guest follows the host's architecture (vz on Apple Silicon, kvm on
 # Linux arm64 or x86_64), and so does its kernel's file name.
 case "$(uname -m)" in
@@ -118,6 +118,8 @@ echo "==> exec"
 set +e; sbx exec -T "${name}" -- sh -c 'exit 3' < /dev/null; code=$?; set -e
 [[ "${code}" == 3 ]] || fail "exit code ${code}, want 3"
 [[ "$(sbx exec -T "${name}" -- cat /proc/sys/kernel/hostname < /dev/null)" == "${name}" ]] || fail "hostname"
+sbx exec -T "${name}" -- cat /etc/hosts < /dev/null | grep -Fq "127.0.1.1 ${name} " \
+  || fail "guest hostname missing from /etc/hosts"
 skew=$(( $(sbx exec -T "${name}" -- date +%s < /dev/null) - $(date +%s) ))
 (( skew > -5 && skew < 5 )) || fail "guest clock is ${skew}s off the host"
 
@@ -284,13 +286,17 @@ echo "==> command monitor"
 [[ "$(sbx inspect --json "${name}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["monitor"])')" == on ]] \
   || fail "command monitor not on: $(sbx inspect "${name}" | grep -i monitor)"
 token="smoke$RANDOM$RANDOM"
-sbx exec -T "${name}" -- sh -c "ls /tmp >/dev/null; env false; /bin/echo --password=${token} >/dev/null; curl -sS -m 3 -H 'Authorization: Bearer ${token}' https://smoke.invalid/ 2>/dev/null; uname -m >/dev/null" < /dev/null \
+sbx exec -T "${name}" -- sh -c "TOKEN=${token}; ls /tmp >/dev/null; env false; /bin/echo --password=${token} >/dev/null; curl -sS -m 3 -H 'Authorization: Bearer ${token}' https://smoke.invalid/ 2>/dev/null; uname -m >/dev/null" < /dev/null \
   || fail "exec for the monitor"
 activity_has() { sbx activity "${name}" --json -n 1000 | python3 -c "$1" "${token}"; }
 for _ in $(seq 20); do activity_has '
 import json, sys
 ev = [json.loads(l) for l in sys.stdin]
-assert any(e["kind"] == "exec" and e["argv"][:1] == ["curl"] for e in ev)
+# Earlier network checks also ran curl. Wait for the final command of
+# this monitor probe and its matching exit before asserting the sequence.
+completed = {e["exec_seq"] for e in ev if e["kind"] == "exit"}
+assert any(e["kind"] == "exec" and e["argv"] == ["uname", "-m"]
+           and e["seq"] in completed for e in ev)
 ' 2>/dev/null && break; sleep 0.25; done
 activity_has '
 import json, sys
@@ -299,6 +305,7 @@ raw = sys.stdin.read()
 assert token not in raw, "a redacted value reached the host"
 ev = [json.loads(l) for l in raw.splitlines()]
 execs = {e["seq"]: e for e in ev if e["kind"] == "exec"}
+assert any("TOKEN=[redacted]; ls /tmp" in a for e in execs.values() for a in e["argv"]), "missing shell separator after redaction"
 def ran(prog):
     found = [e for e in execs.values() if e["argv"][:1] == [prog]]
     assert found, (prog, "not recorded", [e["argv"] for e in execs.values()])
@@ -418,6 +425,11 @@ sbx stop "${cname}" >/dev/null && sbx start "${cname}" >/dev/null || fail "resta
 [[ "$(sbx exec -T "${cname}" -- git log -1 --format=%s < /dev/null)" == two ]] || fail "clone did not survive stop/start"
 sbx rm --force "${cname}" >/dev/null || fail "rm clone"
 ! g config --get "remote.${remote}.url" >/dev/null || fail "rm left remote ${remote} behind"
+
+if [[ ${SBX_SMOKE_FLEET:-0} == 1 ]]; then
+  echo "==> SSH fleet (loopback, authenticated API, CLI, save/resume)"
+  SBX_BIN="${bin}/sbx" "${root}/scripts/fleet-loopback.sh" "${SBX_HOME}/sbxd.sock" || fail "fleet smoke"
+fi
 
 echo "==> audit"
 # Everything above went into the hash-chained audit log; the chain holds and

@@ -1,3 +1,4 @@
+import { scoped } from './target'
 import { getCurrentScope, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter, type Ref } from 'vue'
 import { getMe } from './client'
 import { sessionEnded } from './session'
@@ -66,7 +67,7 @@ export class EventStream {
       return
     }
     this.status.value = this.status.value === 'idle' || this.status.value === 'closed' ? 'connecting' : 'reconnecting'
-    const es = new EventSource(this.url, { withCredentials: false })
+    const es = new EventSource(scoped(this.url), { withCredentials: false })
     this.source = es
     es.onopen = () => {
       this.backoff = MIN_BACKOFF_MS

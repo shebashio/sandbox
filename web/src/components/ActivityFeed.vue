@@ -154,7 +154,7 @@ const pickedRun = computed(() => (picked.value?.kind === 'run' ? picked.value : 
           <option value="system">system</option>
         </select>
       </label>
-      <label class="check"><input v-model="onlyFailed" type="checkbox" /> Failed only</label>
+      <label class="check" title="Excludes routine system iptables rule checks that exit 1. Clear to see all events."><input v-model="onlyFailed" type="checkbox" /> Failed only</label>
       <span class="spacer" />
       <span class="muted count num">{{ rows.length }} of {{ total }}</span>
       <LiveDot :status="streamStatus" :accent="accentLive" />

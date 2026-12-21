@@ -95,9 +95,10 @@ impl Guard {
         if !self.host_ok(headers) {
             return Err(ApiError::forbidden("unknown host"));
         }
-        let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok());
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let origin = origins.next();
         if let Some(o) = origin
-            && !self.origin_ok(o)
+            && (origins.next().is_some() || !o.to_str().is_ok_and(|v| self.origin_ok(v)))
         {
             return Err(ApiError::forbidden("cross-origin request refused"));
         }
@@ -109,7 +110,7 @@ impl Guard {
             return Err(ApiError::forbidden("a WebSocket needs an Origin"));
         }
         let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-        if !safe && headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
+        if !safe && !headers.get_all(CSRF_HEADER).iter().eq(["1"]) {
             return Err(ApiError::forbidden(format!("missing {CSRF_HEADER} header")));
         }
         Ok(())

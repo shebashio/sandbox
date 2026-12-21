@@ -83,7 +83,12 @@ fn token_char(c: char) -> bool {
 /// Whether `word` (without surrounding quotes) is a token of a well-known
 /// format.
 fn known_token(word: &str) -> bool {
-    let w = word.trim_matches(|c: char| !token_char(c));
+    // If punctuation is literal data, mask the entire word even when only
+    // the first run of token characters matches a known format.
+    let w = word
+        .split(|c| !token_char(c))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
     if w.len() == 20
         && w.starts_with("AKIA")
         && w[4..]
@@ -92,10 +97,9 @@ fn known_token(word: &str) -> bool {
     {
         return true;
     }
-    TOKEN_PREFIXES.iter().any(|(p, min)| {
-        w.strip_prefix(p)
-            .is_some_and(|rest| rest.len() >= *min && rest.chars().all(token_char))
-    })
+    TOKEN_PREFIXES
+        .iter()
+        .any(|(p, min)| w.strip_prefix(p).is_some_and(|rest| rest.len() >= *min))
 }
 
 /// `scheme://user:password@host...` with the password replaced.
@@ -116,133 +120,160 @@ fn url_password(word: &str) -> Option<String> {
     ))
 }
 
-/// What became of one word.
-enum Word {
-    Kept,
-    Replaced(String),
-    /// A secret value opened a quote this word does not close: the words up
-    /// to the closing quote are part of it.
-    OpensQuote(String, char),
-}
-
-/// `NAME=value` with a secret name: the value replaced, its quotes kept.
-fn key_value(word: &str) -> Option<Word> {
-    let (name, value) = word.split_once('=')?;
-    if value.is_empty() || name.contains(['/', ' ']) {
+/// Only the shell's command string has operators. In ordinary exec arguments
+/// (including positional parameters after the script), a semicolon can be data.
+fn shell_script(argv: &[String]) -> Option<usize> {
+    let program = argv.first()?.rsplit('/').next()?.trim_start_matches('-');
+    if !matches!(program, "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh") {
         return None;
     }
-    if !secret_name(name.trim_start_matches(['"', '\''])) {
-        return None;
+    for (i, arg) in argv.iter().enumerate().skip(1) {
+        let flags = arg.strip_prefix('-')?;
+        if flags == "-" {
+            break;
+        }
+        if !flags.starts_with('-') && flags.contains('c') {
+            return Some(i + 1);
+        }
     }
-    if let Some(q) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-        let inner = &value[1..];
-        return Some(match inner.find(q) {
-            Some(end) => Word::Replaced(format!("{name}={q}{REDACTED}{q}{}", &inner[end + 1..])),
-            None => Word::OpensQuote(format!("{name}={q}{REDACTED}{q}"), q),
-        });
-    }
-    let quote = &value[value.trim_end_matches(['"', '\'']).len()..];
-    Some(Word::Replaced(format!("{name}={REDACTED}{quote}")))
+    None
 }
 
-/// One word, on its own: `key=value`, a URL, a known token.
-fn redact_word(word: &str) -> Word {
-    if let Some(w) = key_value(word) {
-        return w;
-    }
-    if let Some(u) = url_password(word) {
-        return Word::Replaced(u);
-    }
-    if known_token(word) {
-        return Word::Replaced(keep_quotes(word));
-    }
-    Word::Kept
+fn operator(c: char) -> bool {
+    matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\n')
 }
 
-fn lower_bare(word: &str) -> String {
-    word.trim_matches(['"', '\'']).to_ascii_lowercase()
+/// Keep quoted, escaped and concatenated pieces of a value together. An
+/// unterminated quote consumes the rest rather than exposing a possible tail.
+fn shell_word_end(text: &str) -> usize {
+    let mut closers = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let close = closers.last().copied();
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            _ if close == Some(c) => {
+                closers.pop();
+            }
+            // Inside $'...' only escapes and the closing quote matter.
+            _ if close == Some('\'') => {}
+            '$' if chars.next_if(|&(_, ch)| ch == '(').is_some() => closers.push(')'),
+            '$' if chars.next_if(|&(_, ch)| ch == '{').is_some() => closers.push('}'),
+            '`' => closers.push(c),
+            _ if close == Some('"') => {}
+            '$' if chars.next_if(|&(_, ch)| ch == '\'').is_some() => closers.push('\''),
+            // Ordinary single quotes have no escapes.
+            '\'' => {
+                chars.find(|&(_, ch)| ch == '\'');
+            }
+            '"' => closers.push(c),
+            '(' if close == Some(')') => closers.push(')'),
+            _ if close.is_none() && (matches!(c, ' ' | '\t') || operator(c)) => return i,
+            _ => {}
+        }
+    }
+    text.len()
 }
 
-/// An argument that may hold several words: each word on its own, and a
-/// credential after a secret header or an authorization scheme.
-fn redact_text(arg: &str) -> String {
-    // Split keeping the whitespace, so the text comes back as it was.
-    let mut parts: Vec<String> = Vec::new();
-    let mut start = 0;
-    let mut in_space = None;
-    for (i, c) in arg.char_indices() {
-        let space = c.is_whitespace();
-        if in_space != Some(space) {
-            if i > start {
-                parts.push(arg[start..i].to_owned());
-            }
-            start = i;
-            in_space = Some(space);
-        }
-    }
-    if start < arg.len() {
-        parts.push(arg[start..].to_owned());
-    }
+#[derive(Default)]
+enum Next {
+    #[default]
+    Word,
+    Header,
+    Credential,
+    FlagValue,
+}
 
-    let mut after_header = false;
-    let mut after_scheme = false;
-    let mut in_quote: Option<char> = None;
-    for part in &mut parts {
-        if let Some(q) = in_quote {
-            // Still inside a secret's quotes: drop up to the closing one.
-            match part.find(q) {
-                Some(end) => {
-                    *part = part[end + q.len_utf8()..].to_owned();
-                    in_quote = None;
-                }
-                None => part.clear(),
+impl Next {
+    /// Return the part to keep before a secret, including any assignment
+    /// sign. A standalone credential has an empty prefix.
+    fn secret_prefix<'a>(&mut self, word: &'a str, shell: bool) -> Option<&'a str> {
+        let lower = word.trim_matches(['"', '\'']).to_ascii_lowercase();
+        match std::mem::take(self) {
+            Self::Header if SCHEMES.contains(&lower.as_str()) => {
+                *self = Self::Credential;
+                return None;
             }
-            continue;
-        }
-        if part.trim().is_empty() {
-            continue;
-        }
-        let lower = lower_bare(part);
-        if after_scheme {
-            after_scheme = false;
-            after_header = false;
-            *part = keep_quotes(part);
-            continue;
-        }
-        if after_header {
-            if SCHEMES.contains(&lower.as_str()) {
-                after_scheme = true;
-                continue;
-            }
-            after_header = false;
-            *part = keep_quotes(part);
-            continue;
+            Self::FlagValue if word.starts_with("--") => {}
+            Self::Header | Self::Credential | Self::FlagValue => return Some(""),
+            Self::Word => {}
         }
         if SECRET_HEADERS.contains(&lower.as_str()) {
-            after_header = true;
-            continue;
-        }
-        if lower == "bearer" || lower == "basic" {
-            after_scheme = true;
-            continue;
-        }
-        match redact_word(part) {
-            Word::Kept => {}
-            Word::Replaced(r) => *part = r,
-            Word::OpensQuote(r, q) => {
-                *part = r;
-                in_quote = Some(q);
+            *self = Self::Header;
+        } else if matches!(lower.as_str(), "bearer" | "basic") {
+            *self = Self::Credential;
+        } else if let Some((name, _)) = word.split_once('=') {
+            if !name.contains(['/', ' ']) && secret_name(name) {
+                return Some(&word[..=name.len()]);
             }
+        } else if shell && word.starts_with('-') && secret_name(word) {
+            *self = Self::FlagValue;
         }
+        None
     }
-    parts.concat()
+}
+
+/// Scan a script as shell words. Within a word (e.g. a quoted HTTP header),
+/// scan plain text for credentials without treating punctuation as syntax.
+fn redact_text(mut text: &str, shell: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut next = Next::Word;
+    while let Some(c) = text.chars().next() {
+        let separator = shell && operator(c);
+        if separator || c.is_whitespace() {
+            if separator {
+                next = Next::Word;
+            }
+            out.push(c);
+            text = &text[c.len_utf8()..];
+            continue;
+        }
+        let end = if shell {
+            shell_word_end(text)
+        } else {
+            text.find(char::is_whitespace).unwrap_or(text.len())
+        };
+        let (word, rest) = text.split_at(end);
+        if let Some(prefix) = next.secret_prefix(word, shell) {
+            // In a plain argument the shell has already removed any quoting.
+            // A credential can contain spaces right up to the argv boundary.
+            let value = if shell { word } else { text };
+            out.push_str(prefix);
+            if value.len() > prefix.len() {
+                out.push_str(&keep_quotes(&value[prefix.len()..]));
+            }
+            if !shell {
+                break;
+            }
+        } else if known_token(word) {
+            out.push_str(&keep_quotes(word));
+        } else if shell && word.contains(char::is_whitespace) {
+            out.push_str(&redact_text(word, false));
+        } else if let Some(masked) = url_password(word) {
+            out.push_str(&masked);
+        } else {
+            out.push_str(word);
+        }
+        text = rest;
+    }
+    out
 }
 
 /// `[redacted]`, keeping quote characters around the original value.
 fn keep_quotes(word: &str) -> String {
-    let lead = word.len() - word.trim_start_matches(['"', '\'']).len();
+    let quoted = word
+        .strip_prefix('$')
+        .filter(|s| s.starts_with(['\'', '"']))
+        .unwrap_or(word);
+    let lead = word.len() - quoted.trim_start_matches(['"', '\'']).len();
     let trail = word.len() - word.trim_end_matches(['"', '\'']).len();
-    if lead + trail >= word.len() {
+    // A quoted prefix followed by more value (e.g. 'a b'tail) is not a
+    // wrapper around the whole secret.
+    if lead + trail >= word.len()
+        || ((lead == 0 || trail == 0) && word[lead..word.len() - trail].contains(['\'', '"']))
+    {
         return REDACTED.to_owned();
     }
     format!("{}{REDACTED}{}", &word[..lead], &word[word.len() - trail..])
@@ -251,6 +282,7 @@ fn keep_quotes(word: &str) -> String {
 /// Redacts a command line. The number of arguments never changes.
 pub fn redact(argv: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
+    let script = shell_script(argv);
     let mut value_next = false;
     for (i, arg) in argv.iter().enumerate() {
         if value_next {
@@ -259,6 +291,10 @@ pub fn redact(argv: &[String]) -> Vec<String> {
                 out.push(REDACTED.to_owned());
                 continue;
             }
+        }
+        if Some(i) == script {
+            out.push(redact_text(arg, true));
+            continue;
         }
         // `--password VALUE`: a secret-named flag with nothing attached.
         if i > 0 && arg.starts_with('-') && !arg.contains('=') && secret_name(arg) {
@@ -276,7 +312,7 @@ pub fn redact(argv: &[String]) -> Vec<String> {
             out.push(format!("{flag}={REDACTED}"));
             continue;
         }
-        out.push(redact_text(arg));
+        out.push(redact_text(arg, false));
     }
     out
 }
@@ -354,6 +390,7 @@ mod tests {
             &["echo", "sk-short"],
             &["curl", "https://example.com/a?x=1"],
             &["env", "PATH=/usr/bin"],
+            &["sh", "-c", "echo 'a;b' && printf \"x|y\";wait\nls"],
         ] {
             assert_eq!(r(args), args, "{args:?}");
         }
@@ -384,6 +421,77 @@ mod tests {
         assert_eq!(
             r(&["sh", "-c", "API_KEY=abc ./deploy.sh"]),
             ["sh", "-c", "API_KEY=[redacted] ./deploy.sh"]
+        );
+    }
+
+    #[test]
+    fn shell_separators_end_values_and_start_new_commands() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let script = format!("export TOKEN=abc; echo {token};API_KEY=xyz&&run||echo '{token}';");
+        assert_eq!(
+            r(&["/bin/bash", "-lc", &script])[2],
+            "export TOKEN=[redacted]; echo [redacted];API_KEY=[redacted]&&run||echo '[redacted]';"
+        );
+        assert_eq!(
+            r(&["sh", "-c", "tool --token=abc|tool --password 'a b'&wait;"])[2],
+            "tool --token=[redacted]|tool --password '[redacted]'&wait;"
+        );
+    }
+
+    #[test]
+    fn quoted_and_escaped_separators_stay_secret() {
+        for (script, expected) in [
+            (
+                r#"TOKEN="a\"; b|c";echo ok"#,
+                r#"TOKEN="[redacted]";echo ok"#,
+            ),
+            ("TOKEN='a ; b && c'; echo ok", "TOKEN='[redacted]'; echo ok"),
+            (r"TOKEN=a\;b\ c\|d;echo ok", "TOKEN=[redacted];echo ok"),
+            (r"TOKEN=$'a\';b';echo ok", "TOKEN=$'[redacted]';echo ok"),
+            (
+                "TOKEN=$(printf 'a;b')tail;echo ok",
+                "TOKEN=[redacted];echo ok",
+            ),
+            ("TOKEN=${x:-a;b};echo ok", "TOKEN=[redacted];echo ok"),
+            ("TOKEN='a b'tail;echo ok", "TOKEN=[redacted];echo ok"),
+            ("TOKEN=head'a b';echo ok", "TOKEN=[redacted];echo ok"),
+            ("TOKEN='a; b; echo hidden", "TOKEN='[redacted]"),
+            (
+                "curl -H 'Authorization: Bearer a;b';echo ok",
+                "curl -H 'Authorization: Bearer [redacted]';echo ok",
+            ),
+            (
+                "echo 'ghp_abcdefghijklmnopqrst;tail';echo ok",
+                "echo '[redacted]';echo ok",
+            ),
+        ] {
+            assert_eq!(r(&["sh", "-c", script])[2], expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn literal_argv_separators_are_not_shell_syntax() {
+        assert_eq!(
+            r(&[
+                "env",
+                "TOKEN=a;b&&c",
+                "tool",
+                "--token=x;y",
+                "--password",
+                "a|b"
+            ]),
+            [
+                "env",
+                "TOKEN=[redacted]",
+                "tool",
+                "--token=[redacted]",
+                "--password",
+                REDACTED
+            ]
+        );
+        assert_eq!(
+            r(&["sh", "-c", "echo ok", "TOKEN=a;b"])[3],
+            "TOKEN=[redacted]"
         );
     }
 

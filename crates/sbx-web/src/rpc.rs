@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::Extension;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -21,7 +21,7 @@ use crate::backend::{Call, Mode, Params};
 use crate::error::ApiError;
 
 /// Decodes a request body: empty means the message's defaults.
-fn decode<T: DeserializeOwned + Default>(body: &[u8]) -> Result<T, ApiError> {
+pub(crate) fn decode<T: DeserializeOwned + Default>(body: &[u8]) -> Result<T, ApiError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
@@ -188,10 +188,16 @@ fn lookup(service: &str, method: &str) -> Option<(Call, bool)> {
         })
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct RpcPath {
+    service: String,
+    method: String,
+}
+
 pub(crate) async fn handle(
-    State(app): State<Arc<AppState>>,
+    Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
-    Path((service, method)): Path<(String, String)>,
+    Path(RpcPath { service, method }): Path<RpcPath>,
     Query(params): Query<Params>,
     body: Bytes,
 ) -> Response {
@@ -216,6 +222,11 @@ pub(crate) async fn invoke(
 ) -> Result<Vec<u8>, ApiError> {
     let (call, mutates) = lookup(service, method)
         .ok_or_else(|| ApiError::not_found(format!("no method {service}.{method}")))?;
+    if app.host.is_some() && call.service == "Secrets" && mutates {
+        return Err(ApiError::forbidden(
+            "cannot change secrets through a host route",
+        ));
+    }
     check_params(app.backend.mode(), call, params)?;
     let result = async {
         if let Some(id) = exact_id {
@@ -232,23 +243,25 @@ pub(crate) async fn invoke(
     }
     .await;
     if mutates {
-        let target = target(body);
-        app.backend
-            .audit(p, call, &target, result.as_ref().map(|_| ()));
-        info!(
-            event = "web.call",
-            principal = %p.id,
-            call = %call,
-            target = %target,
-            ok = result.is_ok(),
-        );
+        audit(app, p, call, &target(body), result.as_ref().map(|_| ()));
     }
     result
 }
 
+pub(crate) fn audit(
+    app: &AppState,
+    p: &Principal,
+    call: Call,
+    target: &str,
+    outcome: Result<(), &ApiError>,
+) {
+    app.backend.audit(p, call, target, outcome);
+    info!(event = "web.call", principal = %p.id, call = %call, target = %target, ok = outcome.is_ok());
+}
+
 /// Query parameters are refused except `repository` on a hosted
 /// `Sandboxes.Create`; the backend checks its value.
-fn check_params(mode: Mode, call: Call, params: &Params) -> Result<(), ApiError> {
+pub(crate) fn check_params(mode: Mode, call: Call, params: &Params) -> Result<(), ApiError> {
     let allowed = |k: &str| {
         mode == Mode::Hosted
             && call.service == "Sandboxes"

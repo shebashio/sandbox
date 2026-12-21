@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { remote } from '../api/target'
 import { RouterLink, useRoute } from 'vue-router'
 import { useMe } from '../composables/useMe'
 import Icon from './Icon.vue'
@@ -18,8 +19,8 @@ const isActive = (n: NavItem) =>
 <template>
   <aside id="sidebar" class="sidebar" :class="{ open }" aria-label="Main">
     <div class="brand">
-      <RouterLink to="/" class="brand-link" aria-label="SHE BASH Sandbox home" @click="emit('navigate')">
-        <img src="/shebash-inline-white.png" alt="SHE BASH" class="logo" width="130" height="14" />
+      <RouterLink to="/" class="brand-link" aria-label="SBX · SHE BASH Sandbox home" @click="emit('navigate')">
+        <img src="/sbx.svg" alt="SBX" class="logo" width="120" height="36" />
       </RouterLink>
     </div>
     <nav>
@@ -42,8 +43,9 @@ const isActive = (n: NavItem) =>
       </ul>
     </nav>
     <div class="foot">
-      <span class="pill">{{ mode === 'hosted' ? 'Hosted' : 'Local' }}</span>
-      <span v-if="me?.email" class="who ellipsis" :title="me.email">{{ me.email }}</span>
+      <span class="pill">{{ remote ? 'Remote' : mode === 'hosted' ? 'Hosted' : 'Local' }}</span>
+      <span v-if="remote" class="who ellipsis" :title="remote.name">{{ remote.name }}</span>
+      <span v-else-if="me?.email" class="who ellipsis" :title="me.email">{{ me.email }}</span>
       <span v-else class="who muted">sbx {{ me?.version || 'web' }}</span>
     </div>
   </aside>
@@ -75,7 +77,6 @@ const isActive = (n: NavItem) =>
 }
 .logo {
   display: block;
-  height: 15px;
   width: auto;
 }
 .group {

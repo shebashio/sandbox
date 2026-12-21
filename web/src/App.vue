@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import { unavailable } from './api/target'
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import { sessionEnded } from './api/session'
+import { creation, lastCreation, markSeen, restoreCreation, stopTracking } from './composables/useSandboxCreation'
+import CreationProgress from './components/CreationProgress.vue'
 import AppSidebar from './components/AppSidebar.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import NotFoundView from './views/NotFoundView.vue'
@@ -14,7 +17,26 @@ import TopBar from './components/TopBar.vue'
 import { useMe } from './composables/useMe'
 
 const palette = ref<InstanceType<typeof CommandPalette>>()
-const { noTenant, hosted } = useMe()
+const { noTenant, hosted, me, tenantReady, suspended } = useMe()
+watch(
+  () => {
+    const user = me.value
+    if (sessionEnded.value || !tenantReady.value || suspended.value || !user?.mode) return
+    return JSON.stringify([user.mode, user.tenant, user.email])
+  },
+  (scope, _, cleanup) => {
+    if (!scope) return
+    void restoreCreation()
+    cleanup(stopTracking)
+  },
+  { immediate: true },
+)
+function acknowledge() {
+  if (!document.hidden) markSeen(lastCreation.value?.jobId)
+}
+watch(lastCreation, acknowledge, { flush: 'post' })
+onMounted(() => document.addEventListener('visibilitychange', acknowledge))
+onUnmounted(() => document.removeEventListener('visibilitychange', acknowledge))
 const menuOpen = ref(false)
 const route = useRoute()
 const closeMenu = () => { menuOpen.value = false }
@@ -38,11 +60,23 @@ watch(
     <div class="frame" :inert="menuOpen">
       <TopBar @commands="palette?.show()" :menu-open="menuOpen" @toggle-menu="menuOpen = !menuOpen" />
       <SuspendedBanner />
+      <div v-if="creation?.background || lastCreation" class="creation">
+        <CreationProgress v-if="creation" compact />
+        <template v-else-if="lastCreation">
+          <span v-if="lastCreation.error" role="alert" class="danger-text">{{ lastCreation.error }}</span>
+          <span v-else role="status">{{ lastCreation.message }}</span>
+          <RouterLink v-if="lastCreation.sandbox"
+            :to="{ name: 'sandbox', params: { name: lastCreation.sandbox.id } }" @click="lastCreation = null">
+            Open {{ lastCreation.sandbox.name || lastCreation.sandbox.id }}
+          </RouterLink>
+          <button type="button" class="btn btn-sm" @click="lastCreation = null">Dismiss</button>
+        </template>
+      </div>
       <main id="main" class="main" tabindex="-1">
         <RouterView v-slot="{ Component, route: current }">
           <!-- An admin without a tenant: tenant pages would only answer 403. -->
           <NoTenant v-if="noTenant && current.meta.tenant" />
-          <NotFoundView v-else-if="current.meta.local && hosted" />
+          <NotFoundView v-else-if="unavailable(current.matched[0]?.path ?? '') || (current.meta.local && hosted) || (current.name === 'hosts' && me?.mode !== 'local')" />
           <component :is="Component" v-else />
         </RouterView>
       </main>
@@ -54,6 +88,9 @@ watch(
 </template>
 
 <style scoped>
+.creation { display:flex; flex-wrap:wrap; align-items:center; gap:12px; border-bottom:1px solid var(--rule); padding:10px var(--sp-5); background:var(--panel); overflow-wrap:anywhere }
+.creation button { margin-left:auto }
+.creation [role=alert] { overflow:auto; max-height:6em }
 .shell {
   min-height: 100vh;
 }

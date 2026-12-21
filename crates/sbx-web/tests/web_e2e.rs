@@ -12,7 +12,7 @@ use futures::{SinkExt, StreamExt};
 use http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use sbx_driver::fake::FakeDriver;
-use sbx_web::{Guard, LocalBackend, LocalToken, Server};
+use sbx_web::{ApiError, Backend, Fleet, Guard, LocalBackend, LocalToken, Mode, Principal, Server};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -150,9 +150,19 @@ impl Harness {
     }
 
     async fn rpc(&self, cookie: &str, call: &str, body: Value) -> (StatusCode, Value) {
+        self.rpc_at(cookie, "/api/v1", call, body).await
+    }
+
+    async fn rpc_at(
+        &self,
+        cookie: &str,
+        prefix: &str,
+        call: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
         let (status, _, body) = self
             .send(
-                self.req("POST", &format!("/api/v1/rpc/{call}"))
+                self.req("POST", &format!("{prefix}/rpc/{call}"))
                     .header(header::COOKIE, cookie)
                     .header("x-sbx-request", "1")
                     .header(header::ORIGIN, format!("http://{}", self.host))
@@ -394,6 +404,11 @@ async fn a_terminal_over_websocket() {
         .await;
     assert_eq!(status, StatusCode::OK);
 
+    check_terminal(&mut h, &cookie, "/api/v1").await;
+    h.shutdown().await;
+}
+
+async fn check_terminal(h: &mut Harness, cookie: &str, prefix: &str) {
     let listener = h.listener.take().unwrap();
     let server = h.server.take().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -402,7 +417,7 @@ async fn a_terminal_over_websocket() {
     }));
 
     let url = format!(
-        "ws://{}/api/v1/terminal/demo?mode=shell&cols=100&rows=30",
+        "ws://{}{prefix}/terminal/demo?mode=shell&cols=100&rows=30",
         h.host
     );
     // Without our Origin the upgrade is refused.
@@ -449,7 +464,6 @@ async fn a_terminal_over_websocket() {
 
     let _ = stop.send(());
     web.await.unwrap().unwrap();
-    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -584,5 +598,371 @@ async fn history_stream_samples_one_sandbox() {
         assert!(window["samples"][0]["network"].is_null());
     }
     drop(body);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_exchange_rejects_malformed_or_ambiguous_headers() {
+    let h = harness().await;
+    for (include_origin, name, value) in [
+        (false, "origin", &b"\xff"[..]),
+        (true, "origin", &b"https://other.example"[..]),
+        (true, "x-sbx-request", &b"0"[..]),
+    ] {
+        let mut req = h
+            .req("POST", "/api/v1/session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-sbx-request", "1");
+        if include_origin {
+            req = req.header(header::ORIGIN, format!("http://{}", h.host));
+        }
+        let (status, headers, _) = h
+            .send(
+                req.header(name, value)
+                    .body(Body::from(json!({"token": TOKEN}).to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn sessions_and_daemon_state_are_local_to_each_server() {
+    let a = harness().await;
+    let b = harness().await;
+    let first = a.sign_in().await;
+    let second = b.sign_in().await;
+    let create = json!({"workspace": b.workspace.path(), "template": "base", "name": "private"});
+    for invalid in [&first, &format!("sbx_session={TOKEN}")] {
+        let (status, _) = b.rpc(invalid, "Sandboxes/Create", create.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        b.rpc(&second, "Sandboxes/List", json!({})).await,
+        (StatusCode::OK, json!({}))
+    );
+    assert_eq!(
+        b.rpc(&second, "Sandboxes/Create", create).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        a.rpc(&first, "Sandboxes/Get", json!({"sandbox":"private"}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[test]
+fn local_auth_debug_omits_credentials() {
+    use sbx_web::auth::Authenticator;
+    let auth = LocalToken::with_token(TOKEN.into());
+    let session = auth.exchange(TOKEN).unwrap();
+    let debug = format!("{auth:?}");
+    assert!(!debug.contains(TOKEN));
+    assert!(!debug.contains(&session));
+}
+
+const SCOPE: &str = "/api/v1/hosts/lab/g2";
+
+#[derive(Debug)]
+struct TestFleet {
+    lab: Arc<dyn Backend>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Fleet for TestFleet {
+    async fn backend(&self, name: &str, generation: &str) -> Result<Arc<dyn Backend>, ApiError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match (name, generation) {
+            ("lab", "g2") => Ok(self.lab.clone()),
+            ("hosted", "g2") => Ok(Arc::new(Hosted)),
+            _ => Err(ApiError::not_found("unknown registration")),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Hosted;
+
+#[async_trait::async_trait]
+impl Backend for Hosted {
+    fn mode(&self) -> Mode {
+        Mode::Hosted
+    }
+    async fn client(&self, _: &Principal) -> Result<sbx_proto::local::Client, ApiError> {
+        panic!("hosted client must never be used for scoped requests")
+    }
+    async fn ready(&self) -> bool {
+        true
+    }
+}
+
+fn attach_fleet(h: &mut Harness, lab: Arc<dyn Backend>) -> Arc<TestFleet> {
+    let fleet = Arc::new(TestFleet {
+        lab,
+        calls: Default::default(),
+    });
+    let server = h.server.take().unwrap().with_fleet(fleet.clone());
+    h.router = server.router();
+    h.server = Some(server);
+    fleet
+}
+
+#[tokio::test]
+async fn fleet_requires_auth_and_local_mode_before_lookup() {
+    let mut h = harness().await;
+    let backend = h.server.as_ref().unwrap().state().backend.clone();
+    let fleet = attach_fleet(&mut h, backend);
+    let cookie = h.sign_in().await;
+    for (method, suffix) in [
+        ("POST", "rpc/Sandboxes/List"),
+        ("GET", "stream/stats"),
+        ("GET", "stream/logs/demo"),
+        ("GET", "terminal/demo"),
+    ] {
+        let req = h
+            .req(method, &format!("{SCOPE}/{suffix}"))
+            .header("x-sbx-request", "1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(h.send(req).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let req = h
+        .req("POST", &format!("{SCOPE}/rpc/Sandboxes/List"))
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.send(req).await.0, StatusCode::FORBIDDEN);
+    let app = h.server.as_ref().unwrap().state();
+    let hosted = Server::new(
+        app.auth.clone(),
+        Arc::new(Hosted),
+        (*app.guard).clone(),
+        "test",
+    )
+    .with_fleet(fleet.clone());
+    let req = h
+        .req("GET", &format!("{SCOPE}/stream/stats"))
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        hosted.router().oneshot(req).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(fleet.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    for (scope, expected) in [
+        ("/api/v1/hosts/lab/g1", StatusCode::NOT_FOUND),
+        ("/api/v1/hosts/missing/g2", StatusCode::NOT_FOUND),
+        ("/api/v1/hosts/hosted/g2", StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            h.rpc_at(&cookie, scope, "Sandboxes/List", json!({}))
+                .await
+                .0,
+            expected
+        );
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_rpc_stream_and_terminal_use_only_the_selected_daemon() {
+    let mut h = harness().await;
+    let lab = harness().await;
+    attach_fleet(&mut h, lab.server.as_ref().unwrap().state().backend.clone());
+    let cookie = h.sign_in().await;
+    for call in ["Secrets/Set", "Secrets/SetCustom", "Secrets/Remove"] {
+        assert_eq!(
+            h.rpc_at(&cookie, SCOPE, call, json!({})).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        h.rpc_at(&cookie, SCOPE, "Secrets/List", json!({})).await.0,
+        StatusCode::OK
+    );
+    let (status, created) = h
+        .rpc_at(
+            &cookie,
+            SCOPE,
+            "Sandboxes/Create",
+            json!({"workspace":lab.workspace.path(),"template":"base","name":"demo"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.rpc(&cookie, "Sandboxes/List", json!({})).await,
+        (StatusCode::OK, json!({}))
+    );
+    let req = h
+        .req("GET", &format!("{SCOPE}/stream/stats"))
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = h.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let snapshot: Value =
+        serde_json::from_slice(frame.strip_prefix(b"event: snapshot\ndata: ").unwrap()).unwrap();
+    assert_eq!(snapshot["sandboxes"][0]["id"], created["id"]);
+    drop(body);
+    check_terminal(&mut h, &cookie, SCOPE).await;
+    h.shutdown().await;
+    lab.shutdown().await;
+}
+
+impl Harness {
+    async fn creation_request(
+        &self,
+        cookie: &str,
+        path: &str,
+        submit: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let method = if submit.is_some() { "POST" } else { "GET" };
+        let (status, _, bytes) = self
+            .send(
+                self.req(method, path)
+                    .header(header::COOKIE, cookie)
+                    .header("x-sbx-request", "1")
+                    .header(header::ORIGIN, format!("http://{}", self.host))
+                    .body(submit.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+                    .unwrap(),
+            )
+            .await;
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn finished_creation(&self, cookie: &str, url: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (status, job) = self.creation_request(cookie, url, None).await;
+                assert_eq!(status, StatusCode::OK);
+                if job["stage"] == "Done" || job["stage"] == "Failed" {
+                    return job;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn creation_outlives_submission_and_is_bound_to_the_selected_host() {
+    let mut h = harness().await;
+    let lab = harness().await;
+    attach_fleet(&mut h, lab.server.as_ref().unwrap().state().backend.clone());
+    let cookie = h.sign_in().await;
+    let url = format!("{SCOPE}/creations");
+    let req = json!({"workspace":lab.workspace.path(),"template":"base","name":"demo"});
+    let (status, accepted) = h.creation_request(&cookie, &url, Some(req.clone())).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = accepted["id"].as_str().unwrap();
+    // No request or progress subscriber owns the job. Check the daemon directly.
+    let lab_cookie = lab.sign_in().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, vm) = lab
+                .rpc(&lab_cookie, "Sandboxes/Get", json!({"sandbox":"demo"}))
+                .await;
+            if vm["state"] == "STATE_RUNNING" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let done = h.finished_creation(&cookie, &format!("{url}/{id}")).await;
+    assert_eq!(done["stage"], "Done");
+    assert_eq!(done["sandbox"]["state"], "STATE_RUNNING");
+    assert_eq!(done["totalBytes"], 0);
+    assert!(done["sandbox"].get("workspace").is_none());
+    assert_eq!(h.creation_request(&cookie, &url, None).await.1["job"], done);
+    assert_eq!(
+        h.creation_request(&cookie, &format!("/api/v1/creations/{id}"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        h.rpc_at(&cookie, SCOPE, "Sandboxes/Stop", json!({"sandbox":"demo"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, reuse) = h.creation_request(&cookie, &url, Some(req)).await;
+    let done = h
+        .finished_creation(&cookie, &format!("{url}/{}", reuse["id"].as_str().unwrap()))
+        .await;
+    assert_eq!(done["sandbox"]["reused"], true);
+    assert_eq!(done["sandbox"]["state"], "STATE_STOPPED");
+    h.shutdown().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn creation_enforces_browser_guards_and_retains_failures() {
+    let h = harness().await;
+    let url = "/api/v1/creations";
+    assert_eq!(
+        h.send(h.req("GET", url).body(Body::empty()).unwrap())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie = h.sign_in().await;
+    assert_eq!(
+        h.send(
+            h.req("POST", url)
+                .header(header::COOKIE, &cookie)
+                .body(Body::from("{}"))
+                .unwrap()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.creation_request(&cookie, url, Some(json!({"unknown":true})))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (code, job) = h
+        .creation_request(
+            &cookie,
+            url,
+            Some(json!({"template":"invalid","workspace":h.workspace.path()})),
+        )
+        .await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    let failed = h
+        .finished_creation(&cookie, &format!("{url}/{}", job["id"].as_str().unwrap()))
+        .await;
+    assert_eq!(failed["stage"], "Failed");
+    assert!(failed["error"].as_str().unwrap().contains("template"));
+    assert!(failed.get("sandbox").is_none());
     h.shutdown().await;
 }

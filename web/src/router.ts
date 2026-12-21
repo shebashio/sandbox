@@ -1,3 +1,4 @@
+import { remote, fleetBase } from './api/target'
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 
 declare module 'vue-router' {
@@ -11,6 +12,8 @@ declare module 'vue-router' {
 
 export const routes: RouteRecordRaw[] = [
   { path: '/', name: 'sandboxes', component: () => import('./views/SandboxesView.vue'), meta: { title: 'Sandboxes', tenant: true } },
+  // /fleet/ is reserved for generation-pinned remote documents.
+  { path: '/inventory', name: 'fleet', component: () => import('./views/FleetView.vue'), meta: { title: 'Fleet', local: true } },
   {
     path: '/sandboxes/:name/:tab?',
     name: 'sandbox',
@@ -20,6 +23,7 @@ export const routes: RouteRecordRaw[] = [
   },
   { path: '/resources', name: 'resources', component: () => import('./views/ResourcesView.vue'), meta: { title: 'Resources', tenant: true } },
   { path: '/blueprints', name: 'blueprints', component: () => import('./views/BlueprintsView.vue'), meta: { title: 'Blueprints', tenant: true, local: true } },
+  { path: '/hosts', name: 'hosts', component: () => import('./views/HostsView.vue'), meta: { title: 'Hosts', local: true } },
   { path: '/hooks', name: 'hooks', component: () => import('./views/HooksView.vue'), meta: { title: 'Webhooks', tenant: true, local: true } },
   { path: '/audit', name: 'audit', component: () => import('./views/AuditView.vue'), meta: { title: 'Audit log', tenant: true, local: true } },
   { path: '/api', name: 'api', component: () => import('./views/ExplorerView.vue'), meta: { title: 'API explorer', tenant: true } },
@@ -41,14 +45,14 @@ export const routes: RouteRecordRaw[] = [
 
 export function makeRouter() {
   const router = createRouter({
-    history: createWebHistory(),
+    history: createWebHistory(remote ? fleetBase(remote) : '/'),
     routes,
     scrollBehavior: () => ({ top: 0 }),
   })
   router.afterEach((to) => {
     const t = typeof to.meta.title === 'string' ? to.meta.title : ''
     const name = typeof to.params.name === 'string' ? to.params.name : ''
-    document.title = `${name || t} · Sandbox`
+    document.title = `${name || t} · ${remote ? remote.name + ' · ' : ''}Sandbox`
   })
   return router
 }

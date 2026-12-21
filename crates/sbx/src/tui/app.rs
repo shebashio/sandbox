@@ -1224,7 +1224,7 @@ impl App {
                 Item::Run(r) => {
                     let state = match r.ended {
                         None => "running".to_owned(),
-                        Some(e) if e.failed() => format!("failed {}", e.status()),
+                        Some(e) if r.failed() => format!("failed {}", e.status()),
                         Some(e) => e.status(),
                     };
                     self.shows(

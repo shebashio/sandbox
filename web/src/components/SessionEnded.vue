@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { remote } from '../api/target'
 import { computed } from 'vue'
 import { useMe } from '../composables/useMe'
 
@@ -10,7 +11,7 @@ const reload = () => window.location.reload()
 <template>
   <main class="ended" aria-labelledby="ended-title">
     <div class="hero" aria-hidden="true" />
-    <img src="/shebash-inline-white.png" alt="SHE BASH" class="logo" width="200" height="22" />
+    <img src="/sbx.svg" alt="SBX" class="logo" width="159" height="48" />
     <template v-if="hosted">
       <h1 id="ended-title">Not signed in</h1>
       <p>
@@ -21,8 +22,9 @@ const reload = () => window.location.reload()
     </template>
     <template v-else>
       <h1 id="ended-title">Session ended</h1>
-      <p>This browser session is no longer valid. Run <code>sbx web</code> again in your terminal to open a new one.</p>
-      <pre class="cmd"><span class="muted">$</span> sbx web</pre>
+      <p v-if="remote">Sign in again on the controller, then reload this tab to return to {{ remote.name }}.</p>
+      <p v-else>This browser session is no longer valid. Run <code>sbx web</code> again in your terminal to open a new one.</p>
+      <pre v-if="!remote" class="cmd"><span class="muted">$</span> sbx web</pre>
     </template>
   </main>
 </template>
@@ -51,7 +53,6 @@ const reload = () => window.location.reload()
   pointer-events: none;
 }
 .logo {
-  height: 22px;
   width: auto;
   margin-bottom: var(--sp-5);
 }

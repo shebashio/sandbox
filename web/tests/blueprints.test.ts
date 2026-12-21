@@ -17,9 +17,15 @@ it('rejects extra fields, unsafe names and invalid limits on import', () => {
 })
 
 it('requires a fresh workspace and sends only reusable fields to storage', async () => {
-  const fetch = vi.fn(async (_url: string, init: RequestInit) => new Response(JSON.stringify(
-    init.method === 'GET' ? [settings] : settings,
-  )))
+  const fetch = vi.fn(async (url: string, init: RequestInit) => {
+    if (init.method === 'GET') return Response.json([settings])
+    if (url.endsWith('/creations')) return Response.json({
+      id: 'a'.repeat(32), startedAtMs: Date.now(), template: 'base', stage: 'Done', cloneQueued: false,
+      downloadedBytes: 0, totalBytes: 0,
+      sandbox: { id: '123456abcdef', name: 'fresh', state: 'STATE_RUNNING', reused: false },
+    }, { status: 202 })
+    return Response.json(settings)
+  })
   vi.stubGlobal('fetch', fetch)
   const w = mount(NewSandboxDialog, {
     props: { open: true },
@@ -41,9 +47,11 @@ it('requires a fresh workspace and sends only reusable fields to storage', async
     expect(JSON.parse(String(fetch.mock.calls[1]?.[1].body))).toEqual({ ...settings, name: 'copy' })
     await w.get('form').trigger('submit')
     await flushPromises()
-    expect(JSON.parse(String(fetch.mock.calls[2]?.[1].body))).toEqual({
+    const create = fetch.mock.calls.find(([url]) => url.endsWith('/creations'))
+    expect(JSON.parse(String(create?.[1].body))).toEqual({
       ...settings, workspace: '/new', name: 'fresh', memoryMib: '4096',
     })
+    expect(w.emitted('created')).toEqual([[{ id: '123456abcdef', name: 'fresh', state: 'STATE_RUNNING', reused: false }]])
   } finally {
     w.unmount()
     vi.unstubAllGlobals()

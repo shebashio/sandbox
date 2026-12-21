@@ -8,9 +8,9 @@ use futures::{Stream, StreamExt, future, stream};
 use sbx_driver::VmStatus;
 use sbx_proto::v1::SetIdleStopRequest;
 use sbx_proto::v1::{
-    Check, CreateRequest, ExecInput, ExecOutput, GetRequest, InfoRequest, InfoResponse,
-    ListRequest, ListResponse, PortsRequest, PortsResponse, ProcessEvent, PublishedPort,
-    RemoveRequest, RemoveResponse, Sandbox, SandboxActivityRequest, SandboxStats,
+    Check, CreateProgress, CreateRequest, ExecInput, ExecOutput, GetRequest, InfoRequest,
+    InfoResponse, ListRequest, ListResponse, PortsRequest, PortsResponse, ProcessEvent,
+    PublishedPort, RemoveRequest, RemoveResponse, Sandbox, SandboxActivityRequest, SandboxStats,
     SandboxStatsRequest, SandboxStatsResponse, StartRequest, State, StopRequest, UpgradeRequest,
     exec_input, sandboxes_server::Sandboxes, system_server::System,
 };
@@ -35,7 +35,7 @@ use sbx_proto::v1::{
     ServiceInfo, SetCustomSecretRequest, SetCustomSecretResponse, SetSecretRequest,
     SetSecretResponse, StoredSecret, secrets_server::Secrets,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::checkpoints;
 use crate::connlog::Entry;
@@ -124,6 +124,7 @@ fn to_proto(v: View) -> Sandbox {
         idle_stop: String::new(),
         idle_stop_secs: 0,
         idle_stop_at_unix: 0,
+        reused: v.reused,
     }
 }
 
@@ -196,29 +197,78 @@ impl Api {
     }
 }
 
+impl From<CreateRequest> for CreateSpec {
+    fn from(r: CreateRequest) -> Self {
+        Self {
+            name: r.name,
+            workspace: r.workspace,
+            template: r.template,
+            cpus: r.cpus,
+            memory_mib: r.memory_mib,
+            mounts: r.mounts,
+            git_clone: r.git_clone,
+            publish: r.publish,
+            policy: r.policy,
+            idle_stop: r.idle_stop,
+        }
+    }
+}
+
 type ExecStream = Pin<Box<dyn Stream<Item = Result<ExecOutput, Status>> + Send>>;
 type ActivityStream = Pin<Box<dyn Stream<Item = Result<ProcessEvent, Status>> + Send>>;
 
 #[tonic::async_trait]
 impl Sandboxes for Api {
     async fn create(&self, req: Request<CreateRequest>) -> Result<Response<Sandbox>, Status> {
-        let r = req.into_inner();
-        let v = self
-            .d
-            .create(CreateSpec {
-                name: r.name,
-                workspace: r.workspace,
-                template: r.template,
-                cpus: r.cpus,
-                memory_mib: r.memory_mib,
-                mounts: r.mounts,
-                git_clone: r.git_clone,
-                publish: r.publish,
-                policy: r.policy,
-                idle_stop: r.idle_stop,
-            })
-            .await?;
+        let v = self.d.create(req.into_inner().into()).await?;
         Ok(Response::new(self.sandbox(v)))
+    }
+
+    type CreateWithProgressStream =
+        Pin<Box<dyn Stream<Item = Result<CreateProgress, Status>> + Send>>;
+
+    async fn create_with_progress(
+        &self,
+        req: Request<CreateRequest>,
+    ) -> Result<Response<Self::CreateWithProgressStream>, Status> {
+        // A slow reader must neither stall a pull under the build lock nor
+        // accumulate one message per network chunk. Keep only the latest pair.
+        let (tx, rx) = watch::channel((0, 0));
+        let latest = rx.clone();
+        let progress: sbx_image::Progress = Arc::new(move |downloaded, total| {
+            tx.send_replace((downloaded, total));
+        });
+        let api = self.clone();
+        let spec = req.into_inner().into();
+        let create = tokio::spawn(async move {
+            let view = api.d.create_with_progress(spec, Some(progress)).await?;
+            Ok::<_, Status>(api.sandbox(view))
+        });
+
+        // Dropping the pull callback closes the watch. Drain its last unseen
+        // sample before delivering the separate, non-coalescible result.
+        let updates = stream::unfold(rx, |mut rx| async move {
+            rx.changed().await.ok()?;
+            let (downloaded_bytes, total_bytes) = *rx.borrow_and_update();
+            let update = CreateProgress {
+                downloaded_bytes,
+                total_bytes,
+                sandbox: None,
+            };
+            Some((Ok(update), rx))
+        });
+        let result = stream::once(async move {
+            let sandbox = create
+                .await
+                .map_err(|_| Status::internal("sandbox creation task failed"))??;
+            let (downloaded_bytes, total_bytes) = *latest.borrow();
+            Ok(CreateProgress {
+                downloaded_bytes,
+                total_bytes,
+                sandbox: Some(sandbox),
+            })
+        });
+        Ok(Response::new(Box::pin(updates.chain(result))))
     }
 
     async fn publish_ports(
@@ -373,6 +423,7 @@ impl Sandboxes for Api {
         for (k, v) in self.d.sandbox_env(&rec.id).await {
             start.env.entry(k).or_insert(v);
         }
+        crate::agents::default_npm_prefix(&rec.template, &mut start);
         // argv can carry secrets, so only the program name is logged.
         info!(
             event = "sandbox.exec",

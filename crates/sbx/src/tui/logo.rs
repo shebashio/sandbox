@@ -1,113 +1,195 @@
-//! The spinning SBX mark in the dashboard header: the three letters as a
-//! slab turning about its upright axis, in braille-dot coordinates.
+//! The SBX prompt cube and wordmark, in the same proportions as web/public/sbx.svg.
+//! Only the cube turns, so the lettering never disappears or reads backwards.
 
 use std::f64::consts::TAU;
 use std::time::Duration;
 
-/// One full turn.
-pub const TURN: Duration = Duration::from_secs(6);
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use ratatui::symbols::braille::BRAILLE;
+use ratatui::widgets::Widget;
 
-/// The letters, five pixels square each, with a one-pixel gap between.
-const GLYPHS: [[&str; 5]; 3] = [
-    [".####", "#....", ".###.", "....#", "####."],
-    ["####.", "#...#", "####.", "#...#", "####."],
-    ["#...#", ".#.#.", "..#..", ".#.#.", "#...#"],
+const TURN: Duration = Duration::from_secs(8);
+const CUBE: u16 = 10;
+const FULL: u16 = 28;
+
+/// Reserve enough space for the policy name and sandbox counts.
+pub const FACTS_WIDTH: u16 = 38;
+
+pub fn width(columns: u16) -> u16 {
+    match columns.saturating_sub(FACTS_WIDTH) {
+        FULL.. => FULL,
+        CUBE.. => CUBE,
+        _ => 0,
+    }
+}
+
+const WORD: [&[u8; 32]; 12] = [
+    b"  #######  ########   ###    ###",
+    b" ########  #########  ###    ###",
+    b"###        ###   ###   ###  ### ",
+    b"###        ###   ###    ######  ",
+    b"########   ########      ####   ",
+    b" ########  #######       ####   ",
+    b"  #######  ########      ####   ",
+    b"      ###  ###   ###     ####   ",
+    b"      ###  ###   ###    ######  ",
+    b"      ###  ###   ###   ###  ### ",
+    b"########   #########  ###    ###",
+    b"#######    ########   ###    ###",
 ];
 
-/// Half the slab's thickness, in letter pixels.
-const DEPTH: f64 = 0.7;
-/// How far the eye is from the slab's axis, in letter pixels: the nearer,
-/// the stronger the perspective.
-const EYE: f64 = 28.0;
-/// Samples across each letter pixel, each way: enough to fill the dots.
-const SAMPLES: usize = 3;
-
-/// The lit pixels of the word, centred on the origin, y up.
-fn pixels() -> impl Iterator<Item = (f64, f64)> {
-    let width = (GLYPHS.len() * 6 - 1) as f64;
-    GLYPHS.iter().enumerate().flat_map(move |(g, rows)| {
-        rows.iter().enumerate().flat_map(move |(r, row)| {
-            row.bytes()
-                .enumerate()
-                .filter(|(_, b)| *b == b'#')
-                .map(move |(c, _)| {
-                    let x = (g * 6 + c) as f64 + 0.5 - width / 2.0;
-                    let y = 2.5 - (r as f64 + 0.5);
-                    (x, y)
-                })
-        })
+/// Draw a vertical slice through the rotated square. Its near edge is the
+/// crease between lid and wall. u and v are local coordinates on that wall.
+fn slice(corners: &[(f64, f64); 4], x: f64) -> [Option<Color>; 24] {
+    let mut back = 0.0;
+    let mut near = None;
+    for (i, &(a, z)) in corners.iter().enumerate() {
+        let (b, w) = corners[(i + 1) % 4];
+        if x < a.min(b) || x >= a.max(b) {
+            continue;
+        }
+        let t = (x - a) / (b - a);
+        let y = 6.0 + 6.0 * (z + (w - z) * t);
+        if b > a {
+            near = Some((y, i, t, (w - z + 1.0) / 2.0));
+        } else {
+            back = y;
+        }
+    }
+    let Some((front, face, u, shade)) = near else {
+        return [None; 24];
+    };
+    let wall = Color::Rgb(
+        (67.0 + 48.0 * shade) as u8,
+        (184.0 + 55.0 * shade) as u8,
+        (48.0 + 27.0 * shade) as u8,
+    );
+    std::array::from_fn(|row| {
+        let y = row as f64 + 0.5;
+        if y < back {
+            return None;
+        }
+        if y < front {
+            return Some(Color::Rgb(180, 255, 148));
+        }
+        let v = (y - front) / 12.0;
+        let prompt = if face.is_multiple_of(2) {
+            // '>' on alternate faces, with the cursor on their neighbours.
+            let tip = u + (v - 0.5).abs() * 1.7;
+            u > 0.19 && (0.45..0.88).contains(&tip)
+        } else {
+            (0.18..0.82).contains(&u) && (0.57..0.80).contains(&v)
+        };
+        (v < 1.0 && !prompt).then_some(wall)
     })
 }
 
-/// Points on the canvas, in dots.
-pub type Dots = Vec<(f64, f64)>;
-
-/// The angle `elapsed` into the spin, in radians.
-pub fn angle(elapsed: Duration) -> f64 {
-    let turn = TURN.as_secs_f64();
-    (elapsed.as_secs_f64() % turn) / turn * TAU
+/// One empty cell between the cube and the lettering. Shift the top two
+/// dots right to approximate the slant of the vector wordmark.
+fn lettering(x: usize) -> [Option<Color>; 24] {
+    let mut pixels = [None; 24];
+    for (row, line) in WORD.iter().enumerate() {
+        let start = usize::from(CUBE + 1) * 2 + (14 - row) / 6;
+        if x >= start && line.get(x - start) == Some(&b'#') {
+            pixels[row + 6] = Some(Color::White);
+        }
+    }
+    pixels
 }
 
-/// The slab turned by `theta` and projected, scaled so one letter pixel
-/// is `scale` dots: the far points, then the near ones, so the near face
-/// can be drawn over the far one in its own colour.
-pub fn project(theta: f64, scale: f64) -> (Dots, Dots) {
-    let (sin, cos) = theta.sin_cos();
-    let step = 1.0 / SAMPLES as f64;
-    let mut far = Vec::new();
-    let mut near = Vec::new();
-    for (px, py) in pixels() {
-        for i in 0..SAMPLES {
-            for j in 0..SAMPLES {
-                let x = px - 0.5 + step * (i as f64 + 0.5);
-                let y = py - 0.5 + step * (j as f64 + 0.5);
-                for z in [-DEPTH, DEPTH] {
-                    let xr = x * cos + z * sin;
-                    let zr = z * cos - x * sin;
-                    let s = EYE / (EYE + zr);
-                    let p = (xr * s * scale, y * s * scale);
-                    if zr < 0.0 { near.push(p) } else { far.push(p) }
+pub struct Logo(pub Duration);
+
+impl Widget for Logo {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width < CUBE || area.height < 6 {
+            return;
+        }
+        let angle = TAU * (self.0.as_secs_f64() / TURN.as_secs_f64()).fract();
+        let (s, c) = angle.sin_cos();
+        let corners = [(-c, s), (s, c), (c, -s), (-s, -c)];
+        let columns = if area.width >= FULL { FULL } else { CUBE };
+        for col in 0..columns {
+            let mut dots = [0usize; 6];
+            let mut ink = [Color::White; 6];
+            // Each braille cell packs two columns of four dots in row-major order.
+            for dx in 0..2 {
+                let x = usize::from(col) * 2 + dx;
+                let pixels = if col < CUBE {
+                    slice(&corners, (x as f64 + 0.5) / f64::from(CUBE) - 1.0)
+                } else {
+                    lettering(x)
+                };
+                for (y, color) in pixels.into_iter().enumerate() {
+                    if let Some(color) = color {
+                        dots[y / 4] |= 1 << (y % 4 * 2 + dx);
+                        ink[y / 4] = color;
+                    }
+                }
+            }
+            for (y, bits) in dots.into_iter().enumerate() {
+                if bits != 0 {
+                    buf[(area.x + col, area.y + y as u16)]
+                        .set_char(BRAILLE[bits])
+                        .set_fg(ink[y]);
                 }
             }
         }
     }
-    (far, near)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_spin_comes_back_to_the_start_each_turn() {
-        assert!(angle(Duration::ZERO).abs() < 1e-9);
-        assert!((angle(TURN / 4) - TAU / 4.0).abs() < 1e-9);
-        assert!(angle(TURN).abs() < 1e-9);
+    fn frame(elapsed: Duration, width: u16) -> Buffer {
+        let area = Rect::new(3, 1, width, 6);
+        let mut buf = Buffer::empty(area);
+        Logo(elapsed).render(area, &mut buf);
+        buf
     }
 
     #[test]
-    fn face_on_the_word_reads_left_to_right_and_fits() {
-        let (far, near) = project(0.0, 3.0);
-        assert_eq!(far.len(), near.len());
-        // Face on, both faces line up; the word spans its full width.
-        let xs = || near.iter().map(|p| p.0);
-        let (lo, hi) = (xs().fold(f64::MAX, f64::min), xs().fold(f64::MIN, f64::max));
-        assert!(lo < -24.0 && hi > 24.0, "{lo}..{hi}");
-        assert!(hi < 27.0 && lo > -27.0);
-        // The S is on the left, the right way round: its first column is
-        // lit in its second row but not its top one. Mirrored, the X's
-        // top corner would be.
-        let first: Vec<_> = near.iter().filter(|p| p.0 < -23.0).collect();
-        assert!(first.iter().any(|p| (1.5..=4.5).contains(&p.1)));
-        assert!(first.iter().all(|p| p.1 < 4.5), "{first:?}");
+    fn only_the_cube_spins_and_the_turn_loops() {
+        let start = frame(Duration::ZERO, FULL);
+        assert_eq!(start, frame(TURN, FULL));
+        assert_ne!(start, frame(TURN / 8, FULL));
+        for tick in 0..100 {
+            let current = frame(TURN * tick / 100, FULL);
+            for (row, original) in current
+                .content
+                .chunks(usize::from(FULL))
+                .zip(start.content.chunks(usize::from(FULL)))
+            {
+                assert_eq!(row[usize::from(CUBE)..], original[usize::from(CUBE)..]);
+            }
+            // Even when viewed square on, the cube has a substantial silhouette.
+            assert!(
+                current
+                    .content
+                    .iter()
+                    .filter(|cell| matches!(cell.fg, Color::Rgb(..)))
+                    .count()
+                    > 25
+            );
+        }
     }
 
     #[test]
-    fn edge_on_the_word_is_thin() {
-        let (far, near) = project(TAU / 4.0, 3.0);
-        let all: Vec<_> = far.iter().chain(&near).collect();
-        let width = all.iter().map(|p| p.0).fold(f64::MIN, f64::max)
-            - all.iter().map(|p| p.0).fold(f64::MAX, f64::min);
-        assert!(width < 6.0, "{width}");
+    fn narrow_headers_keep_the_cube_or_give_all_the_space_to_stats() {
+        assert_eq!(width(80), FULL);
+        assert_eq!(width(60), CUBE);
+        assert_eq!(width(40), 0);
+        let small = frame(Duration::ZERO, width(60));
+        let full = frame(Duration::ZERO, FULL);
+        for (row, original) in small
+            .content
+            .chunks(usize::from(CUBE))
+            .zip(full.content.chunks(usize::from(FULL)))
+        {
+            assert_eq!(row, &original[..usize::from(CUBE)]);
+        }
+        assert!(frame(Duration::ZERO, width(40)).content.is_empty());
     }
 }

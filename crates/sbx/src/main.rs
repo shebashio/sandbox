@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod host;
+
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
@@ -22,6 +24,13 @@ struct Cli {
     /// Daemon state directory (default: $SBX_HOME or the platform data dir + /sbx).
     #[arg(long, global = true)]
     home: Option<PathBuf>,
+    /// Target a registered daemon for lifecycle commands (place before the command).
+    // Not global: secret set-custom has its own repeatable --host.
+    #[arg(long, value_name = "NAME")]
+    host: Option<String>,
+    /// Require this specific registration, even if the host name is reused.
+    #[arg(long, requires = "host", value_name = "GENERATION")]
+    host_generation: Option<String>,
     /// Without a command, opens the dashboard (`sbx tui`) in a terminal.
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -29,6 +38,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Manage approved SSH profiles and remote daemons.
+    #[command(subcommand)]
+    Host(host::Command),
     /// Discover web RPCs, inspect request fields and run read-only queries.
     Api(sbx::explorer::ApiArgs),
     /// Save, share and launch reusable sandbox settings.
@@ -42,7 +54,7 @@ enum Cmd {
         #[arg(default_value = "base")]
         template: String,
         /// Workspaces: the first is the primary (default: the current
-        /// folder), mounted read-write at its own path; more are
+        /// folder locally, required absolute path with --host), mounted read-write at its own path; more are
         /// `PATH[:TARGET][:ro]`, mounted at TARGET (default: their own path).
         #[arg(value_name = "PATH")]
         paths: Vec<String>,
@@ -323,7 +335,40 @@ async fn run(cli: Cli) -> Result<i32> {
             return Ok(2);
         }
     };
+    // Reject local commands before any of their setup or filesystem work.
+    let remote_paths = if cli.host.is_some() {
+        match &cmd {
+            Cmd::Run { paths, clone, .. } => {
+                anyhow::ensure!(!clone, "--clone is unavailable with --host");
+                Some(host::workspace(paths)?)
+            }
+            Cmd::Ls { .. }
+            | Cmd::Inspect { .. }
+            | Cmd::Bulk(_)
+            | Cmd::Start { .. }
+            | Cmd::Stop { .. }
+            | Cmd::Rm { .. }
+            | Cmd::Upgrade { .. }
+            | Cmd::Attach { .. }
+            | Cmd::Exec { .. }
+            | Cmd::Shell { .. }
+            | Cmd::Checkpoint(_)
+            | Cmd::Restore(_)
+            | Cmd::Port { .. }
+            | Cmd::Activity(_)
+            | Cmd::History(_)
+            | Cmd::Logs(_)
+            | Cmd::Idle { .. }
+            | Cmd::Policy { .. }
+            | Cmd::Api(_)
+            | Cmd::Doctor => None,
+            _ => anyhow::bail!("this command does not support --host"),
+        }
+    } else {
+        None
+    };
     let cmd = match cmd {
+        Cmd::Host(command) => return host::run(cli.home.as_deref(), command).await,
         Cmd::Blueprint(command) => {
             let Some((b, workspace, name)) = command.execute(cli.home.as_deref())? else {
                 return Ok(0);
@@ -351,7 +396,15 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Daemon { cmd } => return sbx::service::run(cli.home.as_deref(), cmd).await,
         _ => {}
     }
-    let socket = socket_for(cli.home.as_deref())?;
+    // Keep the child alive for the entire RPC or interactive session.
+    let tunnel;
+    let socket = if let Some(name) = cli.host.as_deref() {
+        let registry = sbx::registry::Registry::new(cli.home.as_deref())?;
+        tunnel = host::open(&registry, name, cli.host_generation.as_deref()).await?;
+        tunnel.socket().to_owned()
+    } else {
+        socket_for(cli.home.as_deref())?
+    };
     if let Cmd::Api(args) = cmd {
         return sbx::explorer::run(socket, args).await;
     }
@@ -402,7 +455,10 @@ async fn run(cli: Cli) -> Result<i32> {
             workdir,
             command,
         } => {
-            let (workspace, mounts) = sbx::mounts::resolve(&paths)?;
+            let (workspace, mounts) = match remote_paths {
+                Some(resolved) => resolved,
+                None => sbx::mounts::resolve(&paths)?,
+            };
             // A sandbox given a policy needs no default.
             if policy.is_none() {
                 sbx::policy::ensure_initialised(&mut c).await?;
@@ -424,7 +480,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 .await
                 .map_err(status_error)?
                 .into_inner();
-            if s.git_clone {
+            if cli.host.is_none() && s.git_clone {
                 link_clone(&s);
             }
             let s = ensure_running(&mut c, s).await?;
@@ -550,7 +606,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 .await
                 .map_err(status_error)?;
             println!("removed {}", s.name);
-            if s.git_clone {
+            if cli.host.is_none() && s.git_clone {
                 unlink_clone(&s);
             }
             Ok(0)
@@ -583,7 +639,8 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Secret { cmd } => sbx::secrets::run(&mut c, cmd).await,
         Cmd::Logs(args) => sbx::logs::run(&mut c, args).await,
         Cmd::Idle { sandbox, setting } => sbx::idle::run(&mut c, sandbox, setting).await,
-        Cmd::Blueprint(_)
+        Cmd::Host(_)
+        | Cmd::Blueprint(_)
         | Cmd::Api(_)
         | Cmd::Doctor
         | Cmd::Audit { .. }

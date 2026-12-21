@@ -34,7 +34,7 @@ pub struct ActivityArgs {
     /// Only programs of this session: agent, exec, shell or system.
     #[arg(long)]
     pub session: Option<String>,
-    /// Only programs that exited non-zero or were killed by a signal.
+    /// Only failures, excluding routine system iptables rule checks (exit 1).
     #[arg(long)]
     pub failed: bool,
 }
@@ -101,7 +101,38 @@ impl Run {
     }
 
     pub fn failed(&self) -> bool {
-        self.ended.is_some_and(|e| e.failed())
+        self.ended.is_some_and(|e| {
+            e.failed() && !(e.code == 1 && e.signal == 0 && self.system_rule_check())
+        })
+    }
+
+    /// Docker checks for a rule before adding it. Exit 1 means it was absent.
+    /// Keep user sessions, other operations and incomplete commands visible.
+    /// The guest may report xtables-legacy-multi as exe, so use argv[0].
+    fn system_rule_check(&self) -> bool {
+        if self.session != "system" || self.uid != 0 || self.omitted_args != 0 {
+            return false;
+        }
+        let Some((cmd, args)) = self.argv.split_first() else {
+            return false;
+        };
+        if !matches!(cmd.rsplit('/').next(), Some("iptables" | "ip6tables")) {
+            return false;
+        }
+        let mut args = args.iter().map(String::as_str).peekable();
+        while let Some(arg) = args.next() {
+            match arg {
+                "-w" | "--wait" => {
+                    args.next_if(|s| s.parse::<u32>().is_ok());
+                }
+                "-t" | "--table" => {
+                    args.next();
+                }
+                "-C" | "--check" => return args.next().is_some(),
+                _ => return false,
+            }
+        }
+        false
     }
 }
 
@@ -536,7 +567,11 @@ pub async fn run(c: &mut Client, args: ActivityArgs) -> Result<i32> {
             // A start, unless only failures are wanted; an end, if it failed.
             Item::Run(r) => {
                 session.is_none_or(|s| r.session == s)
-                    && if ended { r.failed() } else { !args.failed }
+                    && if args.failed {
+                        ended && r.failed()
+                    } else {
+                        !ended || r.ended.is_some_and(|e| e.failed())
+                    }
             }
             Item::Lost { .. } => true,
         };
@@ -613,6 +648,42 @@ mod tests {
             ev(6, exec(&["dockerd"], "system", 0)),
             ev(7, exit(99, 0, 0, 1)), // its exec fell out of the buffer
         ]
+    }
+
+    #[test]
+    fn failure_filter_excludes_only_system_rule_misses() {
+        let probe = ["/sbin/iptables", "--wait", "-t", "nat", "-C", "DOCKER"];
+        for (argv, session, uid, code, signal, expected) in [
+            (&probe[..], "system", 0, 1, 0, false),
+            (
+                &["ip6tables", "-w", "2", "--check", "FORWARD"],
+                "system",
+                0,
+                1,
+                0,
+                false,
+            ),
+            (&probe, "agent", 0, 1, 0, true),
+            (&probe, "system", 501, 1, 0, true),
+            (&probe, "system", 0, 2, 0, true),
+            (&probe, "system", 0, 1, 9, true),
+            (
+                &["iptables", "-A", "OUTPUT", "--comment", "-C", "test"],
+                "system",
+                0,
+                1,
+                0,
+                true,
+            ),
+            (&["git", "-C", "/tmp"], "system", 0, 1, 0, true),
+        ] {
+            let items = fold(&[
+                ev(1, exec(argv, session, uid)),
+                ev(2, exit(1, code, signal, 1)),
+            ]);
+            assert!(wanted(&items[0], None, false));
+            assert_eq!(wanted(&items[0], None, true), expected, "{argv:?}");
+        }
     }
 
     #[test]

@@ -98,6 +98,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// A sandbox record together with its live VM status.
 #[derive(Debug, Clone)]
 pub struct View {
+    /// Set only when Create found this sandbox under the creation lock.
+    pub reused: bool,
     pub record: Record,
     pub status: VmStatus,
     /// Its published ports, and whether each is forwarding.
@@ -714,6 +716,7 @@ impl Daemon {
         };
         let ports = self.port_views(&record);
         View {
+            reused: false,
             record,
             status,
             ports,
@@ -746,6 +749,14 @@ impl Daemon {
     /// Creates a sandbox, or returns the existing one for the same
     /// workspace and template.
     pub async fn create(&self, req: CreateSpec) -> Result<View> {
+        self.create_with_progress(req, None).await
+    }
+
+    pub(crate) async fn create_with_progress(
+        &self,
+        req: CreateSpec,
+        progress: Option<sbx_image::Progress>,
+    ) -> Result<View> {
         let req = self.hosted_spec(req)?;
         let template = if req.template.is_empty() {
             "base".to_owned()
@@ -798,7 +809,10 @@ impl Daemon {
                     existing.name, existing.name
                 )));
             }
-            return Ok(self.view(existing).await);
+            return Ok(View {
+                reused: true,
+                ..self.view(existing).await
+            });
         }
 
         let cpus = if req.cpus == 0 {
@@ -852,7 +866,10 @@ impl Daemon {
                 self.paths.guest.display()
             )));
         }
-        let base = self.templates.disk(&template).await?;
+        let base = self
+            .templates
+            .disk_with_progress(&template, progress)
+            .await?;
         let state = self.templates.state_disk().await?;
 
         let record = Record {

@@ -25,3 +25,6 @@
 
 ## Interactive local previews
 - A loopback link alone does not transfer the sbx session to another browser. Verify a reload and a real navigation, and use the native sign-in flow for a separate browser.
+
+## Continuing product work
+- Treat a completed milestone as a checkpoint. Reassess remaining evidence and keep taking authorized steps without routine confirmation.

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { remote } from '../api/target'
+import { creation } from '../composables/useSandboxCreation'
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteBlueprint, downloadBlueprint, listBlueprints, type Blueprint } from '../api/blueprints'
@@ -47,8 +49,10 @@ function created(s: Sandbox) {
 
 <template>
   <section class="blueprints">
-    <PageHeader title="Blueprints" subtitle="Reuse an agent, resources and policy. Choose a workspace each time you launch.">
-      <button class="btn btn-primary" @click="launch()"><Icon name="plus" /> New or import</button>
+    <PageHeader title="Blueprints" :subtitle="remote
+      ? 'Blueprints are stored on the controller. Launches run on ' + remote.name + '.'
+      : 'Reuse an agent, resources and policy. Choose a workspace each time you launch.'">
+      <button class="btn btn-primary" :disabled="!!creation" @click="launch()"><Icon name="plus" /> New or import</button>
     </PageHeader>
     <p v-if="error" role="alert">{{ error }} <button class="btn" @click="refresh">Retry</button></p>
     <p v-else-if="loading">Loading…</p>
@@ -60,7 +64,7 @@ function created(s: Sandbox) {
         <p class="muted">{{ b.template }} · {{ b.cpus || 'Default' }} CPUs · {{ b.memoryMib ? b.memoryMib + ' MiB' : 'Default memory' }}
           · {{ b.policy || 'Default policy' }} · Idle stop {{ b.idleStop || 'default' }} · {{ b.gitClone ? 'Clone' : 'Mount' }}</p>
       </div>
-      <button class="btn btn-primary" @click="launch(b)">Use</button>
+      <button class="btn btn-primary" :disabled="!!creation" @click="launch(b)">Use</button>
       <button class="btn" @click="downloadBlueprint(b)">Export</button>
       <button class="btn btn-danger" @click="remove(b)">Delete</button>
     </article>
