@@ -57,7 +57,7 @@ pid=$!
 for _ in $(seq 50); do [[ -S "${SBX_HOME}/sbxd.sock" ]] && break; sleep 0.1; done
 [[ -S "${SBX_HOME}/sbxd.sock" ]] || fail "sbxd did not start"
 
-sbx() { "${bin}/sbx" "$@"; }
+sbx() { "${bin}/sbx" --local "$@"; }
 
 echo "==> doctor"
 sbx doctor || fail "doctor"

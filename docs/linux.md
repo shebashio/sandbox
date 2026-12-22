@@ -6,6 +6,15 @@ process per VM and one [virtiofsd](https://gitlab.com/virtio-fs/virtiofsd)
 per shared folder. Both are bundled, pinned and checksummed
 (`packaging/linux/versions.env`); you do not install them yourself.
 
+## Kubernetes access
+
+Use the same `sbx` command to [select a cluster](../crates/sbx/README.md)
+or list configured targets with `sbx --local ls --all`. Cluster-only clients
+can run without local KVM or a local daemon. For OAuth, check that
+`/usr/bin/secret-tool` is installed and the user's Secret Service keyring is
+unlocked before signing in. SBX never stores the token in a plaintext file.
+Local cluster profiles use their configured SSH identities instead.
+
 ## Supported hosts
 
 | Distribution | Versions | Package |
