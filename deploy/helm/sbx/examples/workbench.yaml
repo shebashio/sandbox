@@ -1,0 +1,9 @@
+# Renderable example. Replace the illustrative digest with the exact image
+# imported on BOTH nodes and verify the source address seen by the pods.
+enabled: true
+image: "localhost/sbx/cluster:p2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+existingSecret: sbx-control-input
+publicHost: "localhost:8443"
+brokerIP: "10.73.0.1"
+clusterName: workbench
+operatorCIDR: "10.73.0.1/32"

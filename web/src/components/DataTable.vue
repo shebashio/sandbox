@@ -6,6 +6,7 @@ const props = withDefaults(
     columns: readonly Column[]
     rows: readonly T[]
     rowKey: (row: T) => string
+    rowData?: (row: T) => Record<`data-${string}`, string | undefined>
     label: string
     loading?: boolean
     clickable?: boolean
@@ -70,6 +71,7 @@ function onRowClick(e: MouseEvent, row: T) {
         <tr
           v-for="row in rows"
           :key="rowKey(row)"
+          v-bind="rowData?.(row)"
           :class="{ clickable, selected: selectedKey === rowKey(row) }"
           :tabindex="clickable ? 0 : undefined"
           @click="onRowClick($event, row)"

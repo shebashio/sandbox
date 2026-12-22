@@ -47,7 +47,7 @@ Claude Code. After that, `sbx run` is back in seconds.
 `.rpm` or tarball, then `systemctl --user enable --now sbxd`. See
 [docs/linux.md](docs/linux.md).
 
-> **v0.4.0 is a prerelease:** on macOS it is signed ad hoc and shipped through Homebrew only.
+> **v0.5.0 is a prerelease:** on macOS it is signed ad hoc and shipped through Homebrew only.
 > A Developer ID signed, notarized `.pkg` follows. Or build from source:
 > [docs/development.md](docs/development.md#build-and-run-from-source-macos-apple-silicon).
 
@@ -158,6 +158,8 @@ Bring your own image too: `sbx run ghcr.io/acme/agent@sha256:… .` with a
 | The same in a browser, with a terminal | `sbx web` |
 | [Connect a host over SSH](docs/web-api.md#add-a-host-over-ssh) | `sbx host connect` or **Hosts → Add host** |
 | List sandboxes across all hosts | `sbx host sandboxes` or **Fleet** |
+| Combine local, SSH and configured Kubernetes sandboxes | `sbx --local ls --all` |
+| [Select a Kubernetes cluster](crates/sbx/README.md) | `sbx --cluster workbench ls` · `sbx --cluster workbench shell demo` |
 | Reattach to an agent by name | `sbx attach myapp-claude` |
 | See what's running | `sbx ls` |
 | See how a sandbox was made | `sbx inspect myapp-claude` |
@@ -214,6 +216,9 @@ did not allow. The full design is in [docs/design.md](docs/design.md).
 | 🛠️ [Development](docs/development.md) | Build from source, tests, fuzzing, releasing, re-recording this demo |
 | 📐 [Design](docs/design.md) | Architecture and the reasoning behind it |
 | 🌐 [Web API](docs/web-api.md) | The HTTP, SSE and WebSocket API behind `sbx web` |
+| [Kubernetes lab](scripts/native-p1/README.md) | KubeVirt workspaces, secure agent gateways and cross-node disk resume |
+| [Cluster sign-in](crates/sbx/README.md) | Make the Kubernetes API the primary CLI target using OAuth |
+| [Standalone Kubernetes portal](scripts/native-p2/README.md) | Unified inventory, [Helm chart](deploy/helm/sbx), API failover and fenced guest recovery on workbench |
 | 🏢 [Hosting](docs/hosting.md) | Run the service for others: per-user tenants behind Cloudflare Access |
 
 ---

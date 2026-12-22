@@ -1,0 +1,66 @@
+#!/bin/bash
+# Install a single new file-provider route on workbench without restarting the proxy.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+[[ $(hostname -s) == workbench ]]
+case ${1:-} in
+    auth) name=sbx-auth; origin=sbx-auth-origin:9091; service=authelia ;;
+    sbx) name=sbx-workbench; origin=sbx-web-origin:8080; service=edge ;;
+    *) echo "Expected auth or sbx" >&2; exit 2 ;;
+esac
+host=$1.example.org
+dir=$HOME/traefik/dynamic
+dst=$dir/$name.yml
+[[ ! -e $dst && ! -L $dst ]]
+[[ $(docker inspect traefik -f '{{range .Mounts}}{{if eq .Destination "/etc/traefik/dynamic"}}{{.Source}}{{end}}{{end}}') == "$dir" ]]
+source_ip=$(docker inspect cloudflared -f '{{(index .NetworkSettings.Networks "traefik-proxy").IPAddress}}')
+[[ $source_ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+cid=$(docker compose -f compose.yaml -f edge.yaml ps -q "$service")
+[[ $(docker inspect -f '{{.State.Health.Status}}' "$cid") == healthy ]]
+[[ $(docker network inspect sbx-auth_private -f '{{.Internal}}') == true ]]
+if ! docker network inspect sbx-auth_private -f '{{range .Containers}}{{println .Name}}{{end}}' | grep -Fxq traefik; then
+    docker network connect sbx-auth_private traefik
+fi
+file=$(mktemp)
+trap 'unlink "$file"' EXIT
+cat >"$file" <<YAML
+http:
+  routers:
+    $name:
+      entryPoints: [web]
+      rule: 'Host(\`$host\`) && Header(\`Cf-Visitor\`, \`{"scheme":"https"}\`)'
+      middlewares: [$name-source, $name-headers]
+      service: $name
+  middlewares:
+    $name-source:
+      ipAllowList:
+        sourceRange: ["$source_ip/32"]
+    $name-headers:
+      headers:
+        customRequestHeaders:
+          X-Forwarded-Proto: https
+          X-Forwarded-Port: "443"
+          X-Forwarded-Host: "$host"
+          X-Forwarded-Prefix: ""
+          X-Original-URL: ""
+          X-Forwarded-Uri: ""
+          Forwarded: ""
+          Cf-Access-Jwt-Assertion: ""
+          Cf-Access-Authenticated-User-Email: ""
+        customResponseHeaders:
+          Strict-Transport-Security: "max-age=31536000"
+          X-Content-Type-Options: nosniff
+          Referrer-Policy: no-referrer
+          Cache-Control: "private, no-store"
+  services:
+    $name:
+      loadBalancer:
+        servers:
+          - url: "http://$origin"
+YAML
+# The staged file has no YAML suffix. A hard link fails atomically on conflict.
+stage=$(sudo -n mktemp "$dir/.sbx-route.XXXXXXXX")
+sudo -n install -m644 "$file" "$stage"
+sudo -n ln "$stage" "$dst"
+sudo -n unlink "$stage"

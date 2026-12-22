@@ -41,6 +41,7 @@ pub enum PolicyCmd {
     /// Examples: `api.example.com`, `*.example.com` (one level),
     /// `**.example.com` (any depth), `example.com:443`, `10.1.2.3:22`,
     /// `**` (everything).
+    /// On Kubernetes, specify --sandbox and one exact public HTTPS host.
     Allow {
         kind: Kind,
         /// A rule for one sandbox (name or id), on top of its policy.
@@ -49,21 +50,30 @@ pub enum PolicyCmd {
         /// A custom policy to add to, instead of the default.
         #[arg(long)]
         policy: Option<String>,
+        /// Kubernetes only. Atomically replace this sandbox override by ID.
+        #[arg(long, value_name = "ID")]
+        replace_id: Option<String>,
         #[arg(required = true, value_name = "RESOURCES")]
         resources: Vec<String>,
     },
     /// Deny hosts, domains, IPs or CIDRs. Deny beats allow.
+    /// On Kubernetes, specify --sandbox and one exact public HTTPS host.
+    /// Denying an inherited host overrides its built-in allow rule.
     Deny {
         kind: Kind,
         #[arg(long, conflicts_with = "policy")]
         sandbox: Option<String>,
         #[arg(long)]
         policy: Option<String>,
+        /// Kubernetes only. Atomically replace this sandbox override by ID.
+        #[arg(long, value_name = "ID")]
+        replace_id: Option<String>,
         #[arg(required = true, value_name = "RESOURCES")]
         resources: Vec<String>,
     },
     /// Remove rules by id, or every rule for a resource in the default
     /// policy, a custom policy or one sandbox.
+    /// On Kubernetes, remove one --sandbox override to restore the built-in decision.
     Rm {
         kind: Kind,
         #[arg(long, conflicts_with = "id", required_unless_present = "id")]
@@ -105,6 +115,7 @@ pub enum PolicyCmd {
     },
     /// The rules in force: the default policy's and every sandbox's own, or
     /// those for one sandbox.
+    /// Kubernetes requires a sandbox and shows inherited rules and overrides.
     Ls {
         sandbox: Option<String>,
         #[arg(long)]
@@ -132,6 +143,35 @@ pub enum PolicyCmd {
         #[arg(short, long)]
         follow: bool,
     },
+}
+
+impl PolicyCmd {
+    /// Refuse cluster-only edits before opening a daemon socket or SSH connection.
+    pub fn validate_daemon(&self) -> Result<()> {
+        if matches!(
+            self,
+            Self::Allow {
+                replace_id: Some(_),
+                ..
+            } | Self::Deny {
+                replace_id: Some(_),
+                ..
+            }
+        ) {
+            bail!("--replace-id requires a Kubernetes cluster and cannot be used with a daemon");
+        }
+        let selector = match self {
+            Self::Ls { sandbox, .. }
+            | Self::Allow { sandbox, .. }
+            | Self::Deny { sandbox, .. }
+            | Self::Rm { sandbox, .. } => sandbox.as_deref(),
+            _ => None,
+        };
+        if selector.is_some_and(|s| s.starts_with("kube:")) {
+            bail!("select the matching Kubernetes cluster with --cluster NAME");
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn decision_name(d: i32) -> &'static str {
@@ -164,6 +204,14 @@ pub fn kind_of(builtin: bool, from: &str) -> String {
 
 /// The `sbx policy ls` and `sbx policy show NAME` table.
 pub fn table(p: &Policy) -> String {
+    rules_table(p, 6, |_| "")
+}
+
+pub(crate) fn rules_table(
+    p: &Policy,
+    id_width: usize,
+    note: impl Fn(&PolicyRule) -> &'static str,
+) -> String {
     let mut out = String::new();
     if p.name.is_empty() {
         out.push_str(
@@ -193,17 +241,18 @@ pub fn table(p: &Policy) -> String {
         .unwrap_or(8)
         .max(8);
     out.push_str(&format!(
-        "{:<6} {:<8} {:<width$} {:<8} SCOPE\n",
+        "{:<id_width$} {:<8} {:<width$} {:<8} SCOPE\n",
         "ID", "DECISION", "RESOURCE", "ORIGIN"
     ));
     for r in &p.rules {
         out.push_str(&format!(
-            "{:<6} {:<8} {:<width$} {:<8} {}\n",
+            "{:<id_width$} {:<8} {:<width$} {:<8} {}{}\n",
             r.id,
             decision_name(r.decision),
             r.resource,
             r.origin,
-            scope(r)
+            scope(r),
+            note(r)
         ));
     }
     out
@@ -474,7 +523,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn describe(r: &PolicyRule) -> String {
+pub(crate) fn describe(r: &PolicyRule) -> String {
     format!(
         "{} {} {} ({}, {})",
         r.id,
@@ -512,6 +561,7 @@ async fn add(
 
 /// Runs one `sbx policy` command; returns the exit code.
 pub async fn run(c: &mut Client, cmd: PolicyCmd) -> Result<i32> {
+    cmd.validate_daemon()?;
     let p = &mut c.policies;
     match cmd {
         PolicyCmd::Init { preset } => {
@@ -545,12 +595,14 @@ pub async fn run(c: &mut Client, cmd: PolicyCmd) -> Result<i32> {
             sandbox,
             policy,
             resources,
+            replace_id: _,
         } => add(p, Decision::Allow, sandbox, policy, resources).await?,
         PolicyCmd::Deny {
             kind: Kind::Network,
             sandbox,
             policy,
             resources,
+            replace_id: _,
         } => add(p, Decision::Deny, sandbox, policy, resources).await?,
         PolicyCmd::Rm {
             kind: Kind::Network,

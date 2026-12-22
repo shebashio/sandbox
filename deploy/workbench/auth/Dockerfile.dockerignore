@@ -1,0 +1,8 @@
+*
+!web/
+!cmd/
+!internal/
+!api/
+!go.mod
+!go.sum
+**/node_modules

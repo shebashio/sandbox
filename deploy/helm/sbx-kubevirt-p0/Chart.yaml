@@ -1,0 +1,5 @@
+apiVersion: v2
+name: sbx-kubevirt-p0
+description: Offline contract for a pair of halted SBX isolation test VMs
+type: application
+version: 0.1.0

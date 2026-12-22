@@ -16,10 +16,10 @@ use crate::status_error;
 /// Puts the local terminal in raw mode and restores it when dropped, so
 /// keystrokes (Ctrl-C included) go to the process in the sandbox.
 #[derive(Debug)]
-struct RawMode;
+pub(crate) struct RawMode;
 
 impl RawMode {
-    fn enable() -> Result<Self> {
+    pub(crate) fn enable() -> Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
         Ok(Self)
     }

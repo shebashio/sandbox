@@ -1,0 +1,42 @@
+name: sbx-auth
+services:
+  authelia:
+    image: sbx-authelia:4.39.28-p1
+    pull_policy: never
+    entrypoint: ["/app/authelia"]
+    command: ["--config", "/config/configuration.yml", "--config.experimental.filters", "template"]
+    user: "${SBX_UID:?}:${SBX_GID:?}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    pids_limit: 128
+    mem_limit: 768m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    volumes:
+      - ./configuration.yml:/config/configuration.yml:ro
+      - ./identities:/identities:ro
+      - ./state:/state
+    secrets: [session, storage, hmac, signing]
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:9091/api/health"]
+      interval: 15s
+      start_period: 10s
+      timeout: 4s
+      retries: 3
+    networks:
+      private:
+        aliases: [sbx-auth-origin]
+networks:
+  private:
+    internal: true
+secrets:
+  session:
+    file: ./private/session
+  storage:
+    file: ./private/storage
+  hmac:
+    file: ./private/hmac
+  signing:
+    file: ./private/signing.pem

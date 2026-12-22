@@ -966,3 +966,152 @@ async fn creation_enforces_browser_guards_and_retains_failures() {
     assert!(failed.get("sandbox").is_none());
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn policy_rpcs_keep_daemon_and_fleet_scope_without_cluster() {
+    let mut h = harness().await;
+    let lab = harness().await;
+    attach_fleet(&mut h, lab.server.as_ref().unwrap().state().backend.clone());
+    let cookie = h.sign_in().await;
+    for (scope, workspace) in [
+        ("/api/v1", h.workspace.path()),
+        (SCOPE, lab.workspace.path()),
+    ] {
+        let (status, _) = h
+            .rpc_at(
+                &cookie,
+                scope,
+                "Policies/Init",
+                json!({"preset":"balanced"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, sandbox) = h
+            .rpc_at(
+                &cookie,
+                scope,
+                "Sandboxes/Create",
+                json!({"workspace":workspace, "template":"base", "name":"demo"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json!({
+            "sandbox":"demo", "decision":"DECISION_DENY",
+            "resources":["example.com:443", "*.example.org"]
+        });
+        let (status, _) = h
+            .rpc_at(
+                &cookie,
+                scope,
+                "Policies/AddRules?cluster=workbench",
+                body.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, reply) = h.rpc_at(&cookie, scope, "Policies/AddRules", body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let reply: sbx_proto::v1::AddRulesResponse = serde_json::from_value(reply).unwrap();
+        assert_eq!(reply.rules.len(), 2);
+        assert!(
+            reply
+                .rules
+                .iter()
+                .all(|rule| rule.sandbox_id == sandbox["id"])
+        );
+        let target = json!({"sandbox":"demo"});
+        let by_id = json!({"id":reply.rules[0].id});
+        for (method, req) in [("Get", &target), ("RemoveRules", &by_id)] {
+            let bad = format!("Policies/{method}?cluster=workbench");
+            assert_eq!(
+                h.rpc_at(&cookie, scope, &bad, req.clone()).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let (status, policy) = h.rpc_at(&cookie, scope, "Policies/Get", target).await;
+        assert_eq!(status, StatusCode::OK);
+        let policy: sbx_proto::v1::Policy = serde_json::from_value(policy).unwrap();
+        assert!(reply.rules.iter().all(|rule| policy.rules.contains(rule)));
+        let (status, removed) = h
+            .rpc_at(&cookie, scope, "Policies/RemoveRules", by_id)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        let removed: sbx_proto::v1::RemoveRulesResponse = serde_json::from_value(removed).unwrap();
+        assert_eq!(removed.removed, reply.rules[..1]);
+    }
+    h.shutdown().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test]
+async fn network_local_snapshot_matches_log_and_fleet_refuses_cluster() {
+    let mut h = harness().await;
+    let lab = harness().await;
+    attach_fleet(&mut h, lab.server.as_ref().unwrap().state().backend.clone());
+    let cookie = h.sign_in().await;
+    let (status, sandbox) = h
+        .rpc_at(
+            &cookie,
+            SCOPE,
+            "Sandboxes/Create",
+            json!({"workspace":lab.workspace.path(), "template":"base", "name":"demo"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = sandbox["id"].as_str().unwrap();
+    assert_eq!(
+        h.rpc(&cookie, "Policies/Log", json!({"sandbox":id}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    for (scope, selector, limit) in [
+        ("/api/v1", "", 0),
+        (SCOPE, id, 200),
+        (SCOPE, "demo", 5001),
+        (SCOPE, id, 0),
+    ] {
+        let (status, log) = h
+            .rpc_at(
+                &cookie,
+                scope,
+                "Policies/Log",
+                json!({
+                    "sandbox":selector, "limit":0
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut path = format!("{scope}/stream/network?limit={limit}");
+        if !selector.is_empty() {
+            path.push_str(&format!("&sandbox={selector}"));
+        }
+        let req = h
+            .req("GET", &path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let resp = h.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let mut body = resp.into_body();
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&frame).unwrap(),
+            format!("event: snapshot\ndata: {log}\n\n")
+        );
+    }
+    let req = h
+        .req("GET", &format!("{SCOPE}/stream/network?cluster=workbench"))
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.send(req).await.0, StatusCode::FORBIDDEN);
+    h.shutdown().await;
+    lab.shutdown().await;
+}

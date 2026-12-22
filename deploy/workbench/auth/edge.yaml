@@ -1,0 +1,25 @@
+services:
+  edge:
+    image: sbx-workbench-edge:1
+    pull_policy: never
+    user: "${SBX_UID:?}:${SBX_GID:?}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    pids_limit: 96
+    mem_limit: 128m
+    volumes:
+      - ./relay:/relay:ro
+    healthcheck:
+      test: ["CMD", "/edge", "--healthcheck"]
+      interval: 15s
+      start_period: 10s
+      timeout: 4s
+      retries: 3
+    depends_on:
+      authelia:
+        condition: service_healthy
+    networks:
+      private:
+        aliases: [sbx-web-origin]

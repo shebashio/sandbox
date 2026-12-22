@@ -29,6 +29,7 @@ export class EventStream {
   private source: EventSource | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
   private backoff = MIN_BACKOFF_MS
+  private generation = 0
   private url: string | null = null
   private readonly handlers: StreamHandlers
   private readonly opts: StreamOptions
@@ -50,6 +51,7 @@ export class EventStream {
   }
 
   close(): void {
+    this.generation++
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
     if (this.source) {
@@ -70,6 +72,7 @@ export class EventStream {
     const es = new EventSource(scoped(this.url), { withCredentials: false })
     this.source = es
     es.onopen = () => {
+      if (es !== this.source) return
       this.backoff = MIN_BACKOFF_MS
       this.status.value = 'open'
       this.lastError.value = null
@@ -78,6 +81,7 @@ export class EventStream {
     for (const [name, fn] of Object.entries(this.handlers)) {
       if (name === 'error') continue
       es.addEventListener(name, (ev) => {
+        if (es !== this.source) return
         const data = (ev as MessageEvent<string>).data
         try {
           fn(JSON.parse(data))
@@ -122,10 +126,13 @@ export class EventStream {
     this.backoff = Math.min(this.backoff * 2, MAX_BACKOFF_MS)
     this.timer = setTimeout(() => {
       this.timer = null
+      const generation = this.generation
       // A refused stream may be an ended session: a 401 here ends it app-wide.
       getMe()
         .catch(() => undefined)
         .finally(() => {
+          // The view may have closed or switched targets while /me was in flight.
+          if (generation !== this.generation) return
           if (sessionEnded.value) {
             this.close()
             return

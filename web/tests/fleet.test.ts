@@ -1,3 +1,4 @@
+import { ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -5,12 +6,15 @@ import { applySnapshot, resetStats } from '../src/composables/useStats'
 import { listCommand } from '../src/lib/fleet'
 import SandboxesView from '../src/views/SandboxesView.vue'
 
-vi.mock('../src/composables/useMe', () => ({ whenTenantReady: vi.fn() }))
+vi.mock('../src/composables/useMe', () => ({
+  whenTenantReady: vi.fn(),
+  useMe: () => ({ me: ref(null), standalone: ref(false) }),
+}))
 
 async function fleet() {
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/sandboxes/:name/:tab?', name: 'sandbox', component: {} }],
+    routes: [{ path: '/', component: {} }, { path: '/sandboxes/:name/:tab?', name: 'sandbox', component: {} }],
   })
   applySnapshot({ sandboxes: [
     { id: '1', name: 'alpha', template: 'base', policy: 'balanced', state: 'STATE_STOPPED', cpus: 2, memoryMib: '2048', createdAtUnix: '100' },

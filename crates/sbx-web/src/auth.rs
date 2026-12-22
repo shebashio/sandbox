@@ -49,6 +49,12 @@ pub trait Authenticator: Send + Sync + std::fmt::Debug {
     /// The principal, or `401` (or `403`) with what to do about it.
     async fn authenticate(&self, headers: &HeaderMap) -> Result<Principal, ApiError>;
 
+    /// Absolute expiry of the authenticated credential, when known. Long
+    /// polls use this to cancel even a stalled broker call before expiry.
+    fn stream_expiry(&self, _headers: &HeaderMap) -> Option<std::time::SystemTime> {
+        None
+    }
+
     /// Trades a launch token for a new session id, if this authenticator
     /// has sessions of its own (only [`LocalToken`] does).
     fn exchange(&self, _token: &str) -> Option<String> {

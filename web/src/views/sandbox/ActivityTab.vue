@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import type { Sandbox } from '../../api/types'
 import ActivityFeed from '../../components/ActivityFeed.vue'
+import type { ClusterDetail } from '../../composables/useClusterDetail'
 
-defineProps<{ sandbox: Sandbox }>()
+defineProps<{ sandbox: Sandbox; cluster?: ClusterDetail }>()
 </script>
 
 <template>
-  <p v-if="sandbox.monitor === 'unsupported'" class="note">
+  <p v-if="!cluster && sandbox.monitor === 'unsupported'" class="note">
     This sandbox's guest predates the command monitor. Stop it and run <strong>Upgrade</strong> in Settings to record activity.
   </p>
-  <p v-else-if="sandbox.monitor === 'unavailable'" class="note">The guest's kernel refused the command monitor; nothing is recorded.</p>
-  <ActivityFeed :sandbox-id="sandbox.id ?? ''" />
+  <p v-else-if="!cluster && sandbox.monitor === 'unavailable'" class="note">The guest's kernel refused the command monitor; nothing is recorded.</p>
+  <ActivityFeed :key="cluster ? 'cluster' : 'local'" :sandbox-id="sandbox.id ?? ''" :cluster="cluster" />
 </template>
 
 <style scoped>

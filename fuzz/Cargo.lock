@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-gateway"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-policy"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "thiserror",

@@ -6,13 +6,14 @@
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::Extension;
 use axum::extract::{Path, Query};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt, stream};
+use http::{HeaderMap, Method, Uri, header};
 use sbx_proto::v1::{
     ListRequest, LogRequest, SandboxActivityRequest, SandboxLogsRequest, SandboxStatsRequest,
 };
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::auth::Principal;
 use crate::error::ApiError;
+use crate::kubernetes::network::Network;
 
 type Events = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
@@ -214,32 +216,124 @@ pub(crate) async fn activity(
     respond(&app, &p, events)
 }
 
-/// `GET /api/v1/stream/network`: a `snapshot` of the connection log, then
-/// each new `entry`.
-pub(crate) async fn network(
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkQuery {
+    cluster: Option<String>,
+    sandbox: Option<String>,
+    limit: Option<u32>,
+}
+
+impl NetworkQuery {
+    fn parse(uri: &Uri) -> Result<(Option<String>, LogRequest), ApiError> {
+        let invalid = || ApiError::bad_request("Invalid network log query");
+        // None of the accepted fields require escaping. Reject ambiguous
+        // encodings and malformed pairs before form decoding.
+        if let Some(raw) = uri.query()
+            && (raw.contains(['%', '+']) || raw.split('&').any(|pair| !pair.contains('=')))
+        {
+            return Err(invalid());
+        }
+        let Query(query) = Query::<Self>::try_from_uri(uri).map_err(|_| invalid())?;
+        let mut limit = query.limit.unwrap_or(200);
+        if query.cluster.is_some() {
+            // Only omission requests every guest. Network::open validates
+            // the exact broker ID and range before accessing profiles.
+            if query.sandbox.as_deref() == Some("") {
+                return Err(invalid());
+            }
+        } else {
+            // Keep daemon names, empty all-sandbox filters and zero (all
+            // entries) working on both local and fleet routes.
+            if let Some(name) = query.sandbox.as_deref()
+                && !name.is_empty()
+                && (name.len() > 63
+                    || !name.as_bytes()[0].is_ascii_alphanumeric()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
+            {
+                return Err(invalid());
+            }
+            limit = limit.min(5000);
+        }
+        Ok((
+            query.cluster,
+            LogRequest {
+                sandbox: query.sandbox.unwrap_or_default(),
+                limit,
+            },
+        ))
+    }
+}
+
+fn lifetime(expiry: Option<SystemTime>) -> Duration {
+    // Leave headroom under standalone's 45s HTTP deadline. EventSource
+    // reconnects on EOF. Cancel in-flight SSH even if the broker stalls.
+    let max = Duration::from_secs(30);
+    expiry.map_or(max, |at| {
+        at.duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_secs(1))
+            .min(max)
+    })
+}
+
+/// Cluster streams replace the whole log every five seconds. Local streams
+/// retain the daemon's initial snapshot and incremental entry events.
+pub(crate) async fn network<const STANDALONE: bool>(
     Extension(app): Extension<Arc<AppState>>,
     Extension(p): Extension<Principal>,
-    Query(f): Query<Filter>,
-) -> Response {
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if method != Method::GET || headers.contains_key(header::UPGRADE) {
+        return Err(ApiError::bad_request("Expected a network log GET"));
+    }
+    let (cluster, request) = NetworkQuery::parse(&uri)?;
+    if let Some(cluster) = cluster {
+        let duration = lifetime(app.auth.stream_expiry(&headers));
+        if duration.is_zero() {
+            return Err(ApiError::unauthenticated("Access token expiring"));
+        }
+        let deadline = tokio::time::sleep(duration);
+        let log = Network::open(
+            app.clone(),
+            p.clone(),
+            headers,
+            &cluster,
+            request.sandbox,
+            request.limit,
+        )
+        .await?;
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let events = stream::try_unfold((tick, log), |(mut tick, log)| async move {
+            tick.tick().await;
+            let snapshot = log.snapshot().await?;
+            Ok::<_, ApiError>(Some((json_event("snapshot", &snapshot), (tick, log))))
+        })
+        .map(|event| event.unwrap_or_else(|e| error_event(&e)))
+        .take_until(deadline)
+        .boxed();
+        return Ok(respond(&app, &p, events));
+    }
+    if STANDALONE {
+        return Err(ApiError::bad_request("A cluster is required"));
+    }
     let events = async {
         let mut c = app.backend.client(&p).await?;
         // Follow first, so nothing logged between the two calls is lost.
         let follow = c
             .policies
             .follow_log(LogRequest {
-                sandbox: f.sandbox.clone(),
+                sandbox: request.sandbox.clone(),
                 limit: 0,
             })
             .await?
             .into_inner();
-        let snapshot = c
-            .policies
-            .log(LogRequest {
-                sandbox: f.sandbox,
-                limit: f.limit.unwrap_or(200).min(5000),
-            })
-            .await?
-            .into_inner();
+        let snapshot = c.policies.log(request).await?.into_inner();
         Ok::<_, ApiError>(
             stream::once(async move { json_event("snapshot", &snapshot) })
                 .chain(grpc_events("entry", follow))
@@ -248,7 +342,7 @@ pub(crate) async fn network(
     }
     .await
     .unwrap_or_else(failed);
-    respond(&app, &p, events)
+    Ok(respond(&app, &p, events))
 }
 
 /// `GET /api/v1/stream/logs/{sandbox}`: what a sandbox logged, then live.
@@ -272,4 +366,30 @@ pub(crate) async fn logs(
         Err(e) => failed(e),
     };
     respond(&app, &p, events)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn network_local_filters_and_stream_expiry() {
+        for (query, name, limit) in [
+            ("", "", 200),
+            ("?sandbox=&limit=0", "", 0),
+            ("?sandbox=Dev.box_2&limit=5001", "Dev.box_2", 5000),
+            ("?sandbox=a-b&limit=4294967295", "a-b", 5000),
+        ] {
+            let uri = format!("/api/v1/stream/network{query}").parse().unwrap();
+            let (cluster, request) = NetworkQuery::parse(&uri).unwrap();
+            assert_eq!(cluster, None);
+            assert_eq!(request.sandbox, name);
+            assert_eq!(request.limit, limit);
+        }
+        assert_eq!(lifetime(None), Duration::from_secs(30));
+        assert_eq!(lifetime(Some(SystemTime::now())), Duration::ZERO);
+        let remaining = lifetime(Some(SystemTime::now() + Duration::from_secs(10)));
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(9));
+    }
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, triggerRef, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { unixMillis } from '../../api/proto'
 import { useEventStream } from '../../api/sse'
 import type { Sandbox, SandboxLogEntry } from '../../api/types'
@@ -7,27 +7,29 @@ import EmptyState from '../../components/EmptyState.vue'
 import FilterInput from '../../components/FilterInput.vue'
 import Icon from '../../components/Icon.vue'
 import LiveDot from '../../components/LiveDot.vue'
+import type { ClusterDetail } from '../../composables/useClusterDetail'
 import { absolute, clock } from '../../lib/format'
 
-const props = defineProps<{ sandbox: Sandbox }>()
+const props = defineProps<{ sandbox: Sandbox; cluster?: ClusterDetail }>()
 const MAX = 5000
 const SHOWN = 2000
 
 interface Line {
   n: number
   at: Date | null
-  source: 'console' | 'daemon' | 'other'
-  level: string
+  source: 'console' | 'daemon' | 'other' | 'journal'
+  level?: string
   kind: string
   text: string
-  fields: string
+  fields?: string
 }
 
-const lines = shallowRef<Line[]>([])
+const localLines = shallowRef<Line[]>([])
 let seq = 0
 const opened = ref(false)
 const filter = ref('')
 const source = ref<'all' | 'console' | 'daemon'>('all')
+const kind = ref('')
 const follow = ref(true)
 const box = ref<HTMLElement | null>(null)
 
@@ -51,14 +53,20 @@ let flushQueued = false
 function flush() {
   flushQueued = false
   if (!pending.length) return
-  const next = lines.value.concat(pending)
+  const next = localLines.value.concat(pending)
   pending = []
-  lines.value = next.length > MAX ? next.slice(next.length - MAX) : next
-  triggerRef(lines)
-  if (follow.value) void nextTick(scrollToEnd)
+  localLines.value = next.length > MAX ? next.slice(next.length - MAX) : next
 }
 
-const url = computed(() => `/api/v1/stream/logs/${encodeURIComponent(props.sandbox.id || props.sandbox.name || '')}?tail=2000`)
+const url = computed(() => {
+  if (props.cluster) return null
+  return `/api/v1/stream/logs/${encodeURIComponent(props.sandbox.id || props.sandbox.name || '')}?tail=2000`
+})
+watch(url, () => {
+  pending = []
+  localLines.value = []
+  opened.value = false
+})
 const { status, lastError } = useEventStream(
   url,
   {
@@ -74,25 +82,38 @@ const { status, lastError } = useEventStream(
     onOpen: () => {
       // The stream replays its tail on every (re)connect.
       pending = []
-      lines.value = []
+      localLines.value = []
       opened.value = true
     },
   },
 )
 
+const lines = computed<Line[]>(() => {
+  if (!props.cluster) return localLines.value
+  // Reverse the snapshot for tailing without changing Activity's newest-first order.
+  return [...props.cluster.events].reverse().map((event, n): Line => ({
+    n, at: new Date(event.at * 1000), source: 'journal', kind: event.kind, text: event.message,
+  }))
+})
+// Keep a selected kind available even if it rolls out of the recent journal.
+const kinds = computed(() => [...new Set([...lines.value.map(l => l.kind), kind.value])].filter(Boolean).sort())
+const loading = computed(() => props.cluster
+  ? props.cluster.loadingEvents && !lines.value.length && !props.cluster.eventError
+  : !opened.value)
 const shown = computed(() => {
   const q = filter.value.trim().toLowerCase()
-  const out = lines.value.filter(
-    (l) =>
-      (source.value === 'all' || l.source === source.value) &&
-      (!q || l.text.toLowerCase().includes(q) || l.kind.toLowerCase().includes(q) || l.fields.toLowerCase().includes(q)),
-  )
+  const out = lines.value.filter(l => {
+    if (l.source === 'journal') {
+      if (kind.value && l.kind !== kind.value) return false
+    } else if (source.value !== 'all' && l.source !== source.value) return false
+    return !q || l.text.toLowerCase().includes(q) || l.kind.toLowerCase().includes(q) || l.fields?.toLowerCase().includes(q)
+  })
   return out.length > SHOWN ? out.slice(out.length - SHOWN) : out
 })
 
 function scrollToEnd() {
   const el = box.value
-  if (el) el.scrollTop = el.scrollHeight
+  if (el && follow.value) el.scrollTop = el.scrollHeight
 }
 function onScroll() {
   const el = box.value
@@ -103,36 +124,42 @@ function resume() {
   follow.value = true
   void nextTick(scrollToEnd)
 }
-watch(shown, () => {
-  if (follow.value) void nextTick(scrollToEnd)
-})
+watch(shown, () => void nextTick(scrollToEnd), { immediate: true })
 </script>
 
 <template>
   <div class="logs">
     <div class="toolbar">
       <FilterInput v-model="filter" placeholder="Filter logs" label="Filter logs" />
-      <div class="segmented" role="group" aria-label="Source">
+      <select v-if="cluster" v-model="kind" class="select" aria-label="Event kind">
+        <option value="">All events</option>
+        <option v-for="k in kinds" :key="k" :value="k">{{ k }}</option>
+      </select>
+      <div v-else class="segmented" role="group" aria-label="Source">
         <button v-for="s in ['all', 'console', 'daemon'] as const" :key="s" type="button" :aria-pressed="source === s" @click="source = s">
           {{ s === 'all' ? 'All' : s === 'console' ? 'Console' : 'Daemon' }}
         </button>
       </div>
       <span class="spacer" />
-      <span class="muted count num">{{ shown.length }} lines</span>
-      <LiveDot :status="status" />
+      <span class="muted count num">{{ shown.length }} {{ cluster ? 'of ' + lines.length : 'lines' }}</span>
+      <button v-if="cluster" type="button" class="icon-btn" aria-label="Refresh events"
+        :disabled="cluster.loadingEvents" @click="cluster.refreshEvents()"><Icon name="refresh" /></button>
+      <LiveDot v-else :status="status" />
     </div>
-    <p v-if="lastError" class="danger-text small" role="alert">{{ lastError }}</p>
+    <p v-if="cluster?.eventError" role="alert" class="danger-text small">{{ cluster.eventError }}</p>
+    <p v-if="cluster" class="muted small">
+      Kubernetes provides a sanitized journal of recent events. Raw console and daemon logs are unavailable.
+    </p>
+    <p v-else-if="lastError" class="danger-text small" role="alert">{{ lastError }}</p>
     <div ref="box" class="box" tabindex="0" aria-label="Sandbox log" role="log" @scroll="onScroll">
-      <div v-if="!opened" class="pad">
+      <div v-if="loading" class="pad" aria-busy="true">
         <span v-for="i in 8" :key="i" class="skeleton" :style="{ width: `${25 + ((i * 17) % 60)}%` }" />
       </div>
-      <EmptyState
-        v-else-if="!shown.length"
-        icon="terminal"
-        :title="lines.length ? 'No lines match' : 'Nothing logged yet'"
-        :text="lines.length ? 'Try another filter.' : 'Console output and daemon events appear here as they happen.'"
-      />
-      <div v-for="l in shown" :key="l.n" class="line" :class="[`src-${l.source}`, `lvl-${l.level.toLowerCase()}`]">
+      <EmptyState v-else-if="lines.length && !shown.length" icon="terminal" title="No lines match" text="Try another filter." />
+      <EmptyState v-else-if="!lines.length && !cluster" icon="terminal" title="Nothing logged yet"
+        text="Console output and daemon events appear here as they happen." />
+      <EmptyState v-else-if="!lines.length && !cluster?.eventError" icon="terminal" title="No recent events" />
+      <div v-for="l in shown" :key="l.n" class="line" :class="[`src-${l.source}`, l.level && `lvl-${l.level.toLowerCase()}`]">
         <time class="t" :title="absolute(l.at)">{{ clock(l.at) }}</time>
         <span class="badge" :class="`badge-${l.source}`">{{ l.source }}</span>
         <span class="msg">
@@ -166,6 +193,11 @@ watch(shown, () => {
 }
 .spacer {
   flex: 1;
+}
+.select {
+  height: 32px;
+  width: auto;
+  font-size: var(--fs-sm);
 }
 .count {
   font-size: var(--fs-xs);

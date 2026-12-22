@@ -1,0 +1,22 @@
+{
+  "claude": {
+    "version": "2.1.353",
+    "path": "@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.353.tgz",
+    "integrity": "sha512-LLVrbo5J4D4//6I7dIgjByiWa11cKTS4Urj61LyE454PR8oa4jnp9xmDXqTihZ9qd6tvGhVaxwHvUBsM2htqcg=="
+  },
+  "codex": {
+    "version": "0.179.0",
+    "path": "@openai/codex/-/codex-0.179.0-linux-x64.tgz",
+    "integrity": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA=="
+  },
+  "gemini": {
+    "version": "0.74.1",
+    "path": "@google/gemini-cli/-/gemini-cli-0.74.1.tgz",
+    "integrity": "sha512-QeBEtT+qh/1nqv+MxV6gGlGNzitJ0X5B2cy77vmAz35vlcwxYYGua1H7KsSn38MUsEceL7IqV7Ok/kgoAb/ZJg=="
+  },
+  "node": {
+    "version": "22.23.4",
+    "path": "node-linux-x64/-/node-linux-x64-22.23.4.tgz",
+    "integrity": "sha512-Bi7VlP4LNQBy6W40tvqfXKPMGT9tnrs7pybiox7yqQMSiMagKuZyyIIb/pYM2dbtPlXyQnLif0ZtgyUIImQQkQ=="
+  }
+}

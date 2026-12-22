@@ -404,6 +404,7 @@ export type Mode = 'local' | 'hosted'
 
 /** GET /api/v1/me */
 export interface Me {
+  standalone?: boolean
   mode?: Mode
   email?: string
   tenant?: string

@@ -1,0 +1,21 @@
+# Synthetic inputs for offline tests. No corresponding report, image, peers or approval exist.
+enabled: true
+gates:
+  dedicatedHardwareKvm: true
+  admissionEnforced: true
+  launcherIsolatedAndTokenless: true
+  privateSegmentsVerified: true
+  gatewayPeersReserved: true
+  bootImageVerified: true
+lab:
+  vmNamespace: p0-guests
+  gatewayNamespace: p0-peers
+  architecture: amd64
+  containerDisk: "registry.example.invalid/p0/disk@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  evidenceDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  a:
+    network: segment-one
+    gateway: peer-red
+  b:
+    network: segment-two
+    gateway: peer-blue

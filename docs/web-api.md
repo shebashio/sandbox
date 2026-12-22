@@ -2,7 +2,7 @@
 
 The HTTP API behind the web UI. `sbx web` serves it locally, and `sbx-api`
 serves it when hosted. It is a thin layer over sbxd's gRPC API
-(`crates/sbx-proto/proto/sbx/v1/*.proto`). Every request and response body is
+(`crates/sbx-proto/proto/sbx/v1/*.proto`). Each gRPC method uses
 the **proto3 JSON form** of a message in those files.
 
 The JSON rules:
@@ -37,7 +37,7 @@ checks `Origin` on those requests and on the WebSocket upgrade.
 `GET /api/v1/me` returns:
 
 ```json
-{"mode": "local" | "hosted", "email": "…", "tenant": "…", "admin": false, "version": "0.4.0"}
+{"mode": "local" | "hosted", "email": "…", "tenant": "…", "admin": false, "version": "0.5.0"}
 ```
 
 `email` and `tenant` are present only in hosted mode.
@@ -60,6 +60,148 @@ person's tenant, and there is no way to name another.
   `429` `{"code":"RESOURCE_EXHAUSTED",…}`.
 - A tenant whose sandbox service is down (or whose socket is not served by
   the tenant's own user): `503` `{"code":"UNAVAILABLE",…}`.
+
+## Kubernetes lab
+
+The [standalone service](../scripts/native-p2/README.md) exposes the portal,
+`/api/v1/me` and the two Kubernetes routes over HTTPS with a pinned mutual TLS
+operator identity. The optional [OAuth configuration](../deploy/helm/sbx/README.md#optional-oauth-cli-access)
+allows a signed-in CLI to use Kubernetes discovery, actions and terminals
+with an access token over TLS. These CLI requests require a single
+`Authorization: Bearer` credential, `X-SBX-Request: 1`, and no browser
+Origin or client certificate. Browser requests retain the same-origin rules.
+The service has no daemon socket, raw RPC, fleet administration or
+sign-in token exchange. It requires the configured authority and HTTPS origin.
+The dedicated probe listener only serves health and readiness. Readiness requires
+an authenticated operator inventory within two seconds.
+
+A successful start includes guest identity, workspace, authenticated gateway and
+unprivileged command checks. A lost guest may generate a new `start` operation
+and a recovery event. The sandbox ID and workspace survive a successful recovery.
+An uncertain disk writer blocks restart. A retained workspace must be restored
+before starting. UI and CLI inventories keep cluster IDs scoped by target.
+
+The [opt-in cluster pilot](../scripts/native-p1/README.md) uses a separate JSON contract on the controller. Both routes require the session or verified hosted principal described above. Hosted users need an active mapped tenant. Local fleet host prefixes, query parameters, unknown properties and client-supplied routing or identity fields are rejected. No profile means empty discovery.
+
+- `GET /api/v1/kubernetes` returns `{"clusters":[{"name":"workbench","role":"operator"}]}` for an example authorized local operator. Only names and roles are exposed.
+- `POST /api/v1/kubernetes/{cluster}` takes a JSON object with `action` and exactly the fields below. Supply `X-SBX-Request: 1` and the same origin. Successful calls return HTTP 200. Accepting a lifecycle request returns an operation, which can still fail.
+
+| Action | Additional fields | Response |
+|---|---|---|
+| `list` | None | Visible sandboxes, newest 32 operations, capacity, template, retention and policy |
+| `operation` | `id` of operation | Operation with id, sandboxId, action, createdAt, state and message |
+| `events` | `id` of sandbox | Up to 80 network decisions and 80 other events with at, kind and message, newest first |
+| `create` | `name`, `requestId`, optional `template` | Create and start operation |
+| `stop`, `start`, `save`, `resume`, `remove`, `restore` | `id` of sandbox, `requestId` | Operation |
+| `exec` | `id` of running sandbox, `argv` string array | exitCode and combined output |
+
+Only the first three actions are available to viewers. Timestamps are Unix seconds. IDs use 32 lowercase hexadecimal characters. Names match `^[a-z][a-z0-9-]{0,31}$`. For each new lifecycle action generate a fresh random 128-bit request ID. Replay the identical request after an uncertain result to recover its operation. Reusing that ID for a different action or target returns 409. Poll by operation ID while queued or running. Check for succeeded or failed. Capacity exhaustion returns 429. Commands have no replay protection and must never be retried automatically.
+
+The standard web dashboard and the standalone portal use the same sandbox
+detail components. A Kubernetes detail URL keeps the authorized cluster and
+sandbox ID together, for example `/sandboxes/<id>/network?cluster=workbench`.
+Logs and Activity use the sanitized journal. Only the caller receives command
+output. Viewers cannot attach a terminal or change sandbox state.
+
+### Network decisions
+
+The sidebar opens `/network`. The same page and sandbox tab read the same
+`LogResponse` on both backends. Add `cluster=workbench` to select the
+authorized Kubernetes target. Standalone requires an explicit cluster on
+both API endpoints and never falls back to the local daemon.
+
+- `POST /api/v1/rpc/Policies/Log?cluster=workbench` accepts
+  `{"sandbox":"<id>","limit":200}` and returns the current snapshot.
+- `GET /api/v1/stream/network?cluster=workbench&sandbox=<id>&limit=200`
+  returns a replacement `snapshot` every five seconds. Replace the previous
+  rows to avoid double-counting. The stream reconnects after at most 30 seconds
+  and rechecks access on each refresh.
+
+Omit `sandbox` to see the authorized cluster's sandboxes. The cluster stream
+accepts limits from 1 to 5000, defaulting to 200. The operator caps the encoded
+page at 200 KiB. A blank host with a reason indicates a redacted destination
+or history from an older gateway.
+
+### Review sandbox network rules
+
+Send `POST /api/v1/rpc/Policies/Get?cluster=workbench` with
+`{"sandbox":"0123456789abcdef0123456789abcdef"}`. Viewers and operators
+can read the policy, including hosts with no log entries. The response
+contains `name`, `builtin` and `rules`. An inherited rule has
+`origin: "default"` and a resource such as `api.anthropic.com:443`.
+An override has `origin: "added"`, `sandboxId`, `sandboxName` and a bare
+hostname. The override wins for that host. Unlisted hosts are blocked.
+
+### Edit a host from Network
+
+Operators use the same `POST /api/v1/rpc/Policies/AddRules` as daemon clients.
+For Kubernetes append `?cluster=workbench` and send an `AddRulesRequest`
+with a sandbox ID, one exact hostname and `DECISION_ALLOW` or `DECISION_DENY`.
+
+```json
+{"sandbox":"0123456789abcdef0123456789abcdef","decision":"DECISION_DENY","resources":["registry.npmjs.org"]}
+```
+
+The response is an `AddRulesResponse` containing the sandbox's override.
+Repeating the same choice retains its ID. The opposite choice replaces
+the override for this sandbox and host. Shared policy names, address
+literals, wildcards, ports, multiple resources and nonpublic destinations
+cannot be granted. Use lowercase ASCII DNS names up to 128 characters.
+An allow grants HTTPS on port 443 only. The gateway checks pinned public
+addresses and the TLS server name. These restrictions remain in force for
+every override.
+
+For an atomic edit, append `&replaceId=<override-id>` to the AddRules URL
+and send the desired hostname and decision. A missing ID or a collision
+with another override rejects the edit. Use the ID in the response for
+subsequent edits. To remove one override, send
+`POST /api/v1/rpc/Policies/RemoveRules?cluster=workbench` with the sandbox
+ID and exactly one of `id` or `resource` (the bare hostname). The response
+contains the removed rule in `removed`. Template IDs are read-only. A deny
+override blocks an inherited host and removing it restores the template allow.
+
+The normal authentication, origin and request-marker checks apply. Viewers
+cannot edit. A running guest needs the editable gateway. A successful response
+confirms its applied revision. Disk-backed stopped and saved guests pick up
+changes at start or resume. A pending confirmation error means the broker
+saved the desired rule and will retry. Verify the next connection before
+relying on enforcement. Historical rows retain their original verdicts.
+
+### Kubernetes capabilities and terminal
+
+The current inventory includes `templates` and the selected `template` on each
+sandbox. The first available template is `base`. An omitted template or legacy
+`ubuntu-24.04` selects the base guest. Other choices are `claude`, `codex` and
+`gemini` when installed. The template is bound at creation. An identical
+request ID with a different template is a conflict. Older operators may omit
+these fields. Upgrade the clients and API before the operator.
+
+The row reports `saveMode` and the template's starting `policy`. The upgraded
+inventory has three storage allocations and two compute slots. `available`
+counts possible new creations. A saved sandbox can resume with free compute
+even if all storage allocations are reserved. Legacy inventories omit these
+capability fields and have two allocations, RAM pause and deny-all networking.
+Agents start with their provider's approved HTTPS endpoints (`agent-https`).
+Base starts with `deny-all`. Per-sandbox host overrides apply on top.
+
+Close terminals and finish commands before saving. A running VM transitions
+through `saving` to `saved` and resumes through `resuming` to `running`. Start
+on a saved guest also resumes it. In `disk` mode a successful save means
+the VM and gateway are gone and both encrypted volumes are detached. The
+operator can restore onto the paired KVM node after fencing the source and
+verifying both ciphertext digests. Node choice is operator-controlled. Legacy `ram` saves keep the
+VM resident until resumed. A cold start upgrades the storage and network mode.
+
+Operator-only `GET /api/v1/kubernetes/{cluster}/terminal/{id}` upgrades to a
+WebSocket. Use the exact matching browser Origin with the existing authenticated
+session and no query parameters. Authorization is rechecked during the session.
+The standalone service requires a pinned mTLS certificate for browser sessions. An enabled OAuth CLI instead sends the bearer headers described above without a browser Origin.
+Frames are JSON text with a limit of 8192 bytes. Wait for `{"ready":true}`.
+Send `{"cols":100,"rows":30}` for size changes (2–500 each) and
+`{"data":"aWQNCg=="}` for padded base64 PTY bytes (maximum 4096 decoded
+bytes). The server returns data in the same format and ends with
+`{"exit":0}` or an error. Never replay keystrokes. A disconnect tears down
+the guest process group. Terminal traffic is excluded from lifecycle logs.
 
 ## Method discovery
 
@@ -202,7 +344,7 @@ stream when sbxd stops; `EventSource` reconnects by itself.
 |---|---|
 | `GET /api/v1/stream/stats` | `snapshot`, once a second: `{"sandboxes": [Sandbox…], "stats": SandboxStatsResponse}` |
 | `GET /api/v1/stream/activity?sandbox=&limit=2000` | `event`: one `ProcessEvent` each. Held events are replayed oldest first, then live ones follow |
-| `GET /api/v1/stream/network?sandbox=&limit=200` | `snapshot`: one `LogResponse` first, then `entry`: one live `LogEntry` each |
+| `GET /api/v1/stream/network?sandbox=&limit=200` | `snapshot` with a `LogResponse`, then individual `entry` events on a daemon or replacement snapshots with `cluster` |
 | `GET /api/v1/stream/logs/{sandbox}?tail=2000` | `entry`: one `SandboxLogEntry` each, oldest first, then live |
 
 When a stream fails, the server sends an `error` event whose data is

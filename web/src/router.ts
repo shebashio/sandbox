@@ -14,11 +14,11 @@ export const routes: RouteRecordRaw[] = [
   { path: '/', name: 'sandboxes', component: () => import('./views/SandboxesView.vue'), meta: { title: 'Sandboxes', tenant: true } },
   // /fleet/ is reserved for generation-pinned remote documents.
   { path: '/inventory', name: 'fleet', component: () => import('./views/FleetView.vue'), meta: { title: 'Fleet', local: true } },
+  { path: '/kubernetes', name: 'kubernetes', component: () => import('./views/KubernetesView.vue'), meta: { title: 'Kubernetes', tenant: true } },
   {
     path: '/sandboxes/:name/:tab?',
     name: 'sandbox',
-    component: () => import('./views/SandboxDetailView.vue'),
-    props: true,
+    component: () => import('./views/TargetView.vue'),
     meta: { title: 'Sandbox', tenant: true },
   },
   { path: '/resources', name: 'resources', component: () => import('./views/ResourcesView.vue'), meta: { title: 'Resources', tenant: true } },
@@ -27,7 +27,7 @@ export const routes: RouteRecordRaw[] = [
   { path: '/hooks', name: 'hooks', component: () => import('./views/HooksView.vue'), meta: { title: 'Webhooks', tenant: true, local: true } },
   { path: '/audit', name: 'audit', component: () => import('./views/AuditView.vue'), meta: { title: 'Audit log', tenant: true, local: true } },
   { path: '/api', name: 'api', component: () => import('./views/ExplorerView.vue'), meta: { title: 'API explorer', tenant: true } },
-  { path: '/network', name: 'network', component: () => import('./views/NetworkView.vue'), meta: { title: 'Network', tenant: true } },
+  { path: '/network', name: 'network', component: () => import('./views/TargetView.vue'), meta: { title: 'Network', tenant: true } },
   { path: '/activity', name: 'activity', component: () => import('./views/ActivityView.vue'), meta: { title: 'Activity', tenant: true } },
   { path: '/policies', name: 'policies', component: () => import('./views/PoliciesView.vue'), meta: { title: 'Policies', tenant: true } },
   {

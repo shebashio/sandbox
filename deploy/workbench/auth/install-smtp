@@ -1,0 +1,83 @@
+#!/bin/bash
+# Run as the workbench owner. Only the bridge may reach the fixed SMTPS destination.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+[[ $(hostname -s) == workbench && $PWD == "$HOME/sbx-auth" && $USER == sbxowner ]]
+[[ -f private/smtp.cred && ! -L private/smtp.cred ]]
+[[ $(docker network inspect sbx-auth_private -f '{{.Internal}}') == true ]]
+network=$(docker network inspect sbx-auth_private -f '{{.Id}}')
+address=$(docker network inspect sbx-auth_private -f '{{(index .IPAM.Config 0).Gateway}}')
+[[ $network =~ ^[a-f0-9]{64}$ && $address =~ ^10\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+bridge=br-${network:0:12}
+ip -4 address show dev "$bridge" | grep -F "inet $address/" >/dev/null
+[[ -z $(ss -tlHn 'sport = :465') ]]
+if grep -qE '^(SBX_MAIL_GATEWAY|COMPOSE_FILE)=' .env; then
+    echo 'An SMTP or Compose override already exists. Review it before installing.' >&2
+    exit 1
+fi
+./smtp-recipient
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+cat >"$stage/sbx-auth-credential.service" <<'UNIT'
+[Unit]
+Description=Authelia SMTP credential in protected systemd memory
+Before=docker.service
+
+[Service]
+Type=oneshot
+User=sbxowner
+LoadCredentialEncrypted=sbx-smtp:/etc/credstore.encrypted/sbx-smtp
+ExecStart=/usr/bin/true
+RemainAfterExit=yes
+NoNewPrivileges=true
+PrivateDevices=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat >"$stage/sbx-auth-mail.socket" <<UNIT
+[Unit]
+Description=Authelia outbound SMTP on the private Docker bridge
+After=docker.service
+Requires=docker.service
+
+[Socket]
+ListenStream=$address:465
+BindToDevice=$bridge
+Service=sbx-auth-mail.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat >"$stage/sbx-auth-mail.service" <<'UNIT'
+[Unit]
+Description=Fixed Cloudflare SMTPS destination for Authelia
+Requires=sbx-auth-mail.socket
+After=sbx-auth-mail.socket network-online.target
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=8 --exit-idle-time=60s smtp.mx.cloudflare.net:465
+DynamicUser=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+PrivateTmp=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UNIT
+for unit in "$stage"/*; do
+    [[ ! -e /etc/systemd/system/${unit##*/} ]]
+done
+sudo -n test ! -e /etc/credstore.encrypted/sbx-smtp
+sudo -n test -d /etc/credstore.encrypted || sudo -n install -d -m700 /etc/credstore.encrypted
+sudo -n install -m600 private/smtp.cred /etc/credstore.encrypted/sbx-smtp
+sudo -n install -m644 "$stage"/* /etc/systemd/system/
+sudo -n systemctl daemon-reload
+sudo -n systemctl enable --now sbx-auth-credential.service sbx-auth-mail.socket
+test -r /run/credentials/sbx-auth-credential.service/sbx-smtp
+printf 'SBX_MAIL_GATEWAY=%s\n' "$address" >>.env
+printf '%s\n' 'COMPOSE_FILE=compose.yaml:edge.yaml:smtp.yaml' >>.env
+docker compose config --quiet

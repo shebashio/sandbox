@@ -1,5 +1,6 @@
 // Hand-drawn 24×24 stroke icons (no icon pack).
 export const PATHS = {
+  cluster: 'M12 2 21 7v10l-9 5-9-5V7l9-5Zm0 4v6l5 3m-5-3-5 3M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0',
   blueprints: 'M4 4h16v16H4zM4 12h9m0-8v16m0-11h7',
   resources: 'M3 3v18h18M8 16v-4m5 4V6m5 10V9',
   audit: 'M5 3h14v12l-6 6H5zM13 21v-6h6M8 8h8m-8 4h3',

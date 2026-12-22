@@ -1,0 +1,5 @@
+# The default release creates no objects. For the complete input contract see
+# examples/workbench.yaml. Supply only the name of a pre-existing Secret.
+enabled: false
+# Project the required oauth.json key from existingSecret for CLI bearer access.
+oauthEnabled: false

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import type { ClusterSandbox } from '../api/kubernetes'
 import type { State } from '../api/types'
 
-const props = defineProps<{ state?: State | undefined; busy?: string | undefined }>()
+const props = defineProps<{ clusterState?: ClusterSandbox['state']; state?: State | undefined; busy?: string | undefined }>()
 
 const LABELS: Record<State, string> = {
   STATE_UNSPECIFIED: 'unknown',
@@ -15,8 +16,18 @@ const LABELS: Record<State, string> = {
 }
 
 const state = computed<State>(() => props.state ?? 'STATE_UNSPECIFIED')
-const label = computed(() => props.busy ?? LABELS[state.value])
+const label = computed(() => props.busy ?? props.clusterState ?? LABELS[state.value])
 const tone = computed(() => {
+  if (props.clusterState) {
+    switch (props.clusterState) {
+      case 'failed': return 'error'
+      case 'running': return 'running'
+      case 'saved': return 'saved'
+      case 'stopped':
+      case 'retained': return 'idle'
+      default: return 'pending'
+    }
+  }
   if (props.busy) return 'pending'
   switch (state.value) {
     case 'STATE_RUNNING':
@@ -36,7 +47,7 @@ const tone = computed(() => {
 </script>
 
 <template>
-  <span class="state" :class="`state-${tone}`" :data-state="state">
+  <span class="state" :class="`state-${tone}`" :data-state="clusterState ?? state">
     <span class="dot" aria-hidden="true" />
     <span>{{ label }}</span>
   </span>
@@ -71,6 +82,8 @@ const tone = computed(() => {
   background: var(--green);
   box-shadow: 0 0 0 3px rgba(115, 239, 75, 0.16);
 }
+.state-saved { color: var(--amber) }
+.state-saved .dot { background: currentColor }
 .state-pending .dot {
   background: transparent;
   border: 1.5px solid var(--grey);

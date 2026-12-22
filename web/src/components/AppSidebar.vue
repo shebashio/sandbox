@@ -1,34 +1,46 @@
 <script setup lang="ts">
+import { inject } from 'vue'
+import { clusterDirectory } from '../composables/useClusters'
 import { remote } from '../api/target'
 import { RouterLink, useRoute } from 'vue-router'
 import { useMe } from '../composables/useMe'
 import Icon from './Icon.vue'
-import { useNavigation, type NavItem } from '../composables/useNavigation'
+import { clusterView, useNavigation, type NavItem } from '../composables/useNavigation'
 
 defineProps<{ open: boolean }>()
 const emit = defineEmits<{ navigate: [] }>()
-const { me, mode } = useMe()
+const { me, mode, standalone } = useMe()
 const route = useRoute()
 const nav = useNavigation()
+const directory = inject(clusterDirectory, null)
 
 // A section stays lit on its detail pages (/policies/x, /sandboxes/x).
 const isActive = (n: NavItem) =>
+  n.view ? route.name === 'kubernetes' && clusterView(route.query.view) === n.view :
   route.path === n.to || (n.to !== '/' && route.path.startsWith(`${n.to}/`)) || (!!n.also && route.path.startsWith(n.also))
+function destination(n: NavItem) {
+  if (!n.view && n.to !== '/network') return n.to
+  const list = directory?.clusters.value
+  const cluster = route.query.cluster === undefined && standalone.value && list?.length === 1
+    ? list[0]!.name : route.query.cluster
+  if (n.to === '/network') return { path: n.to, query: { cluster } }
+  return { path: n.to, query: { cluster, view: n.view === 'workspace' ? undefined : n.view } }
+}
 </script>
 
 <template>
   <aside id="sidebar" class="sidebar" :class="{ open }" aria-label="Main">
     <div class="brand">
-      <RouterLink to="/" class="brand-link" aria-label="SBX · SHE BASH Sandbox home" @click="emit('navigate')">
+      <RouterLink to="/" class="brand-link" aria-current-value="false" aria-label="SBX · SHE BASH Sandbox home" @click="emit('navigate')">
         <img src="/sbx.svg" alt="SBX" class="logo" width="120" height="36" />
       </RouterLink>
     </div>
     <nav>
       <ul>
-        <li v-for="n in nav" :key="n.to">
+        <li v-for="n in nav" :key="n.view ?? n.to">
           <div v-if="n.group" class="group">{{ n.group }}</div>
           <RouterLink
-            :to="n.to"
+            :to="destination(n)"
             class="nav-link"
             :class="{ active: isActive(n) }"
             active-class=""
@@ -43,7 +55,7 @@ const isActive = (n: NavItem) =>
       </ul>
     </nav>
     <div class="foot">
-      <span class="pill">{{ remote ? 'Remote' : mode === 'hosted' ? 'Hosted' : 'Local' }}</span>
+      <span class="pill">{{ standalone ? 'Kubernetes' : remote ? 'Remote' : mode === 'hosted' ? 'Hosted' : 'Local' }}</span>
       <span v-if="remote" class="who ellipsis" :title="remote.name">{{ remote.name }}</span>
       <span v-else-if="me?.email" class="who ellipsis" :title="me.email">{{ me.email }}</span>
       <span v-else class="who muted">sbx {{ me?.version || 'web' }}</span>

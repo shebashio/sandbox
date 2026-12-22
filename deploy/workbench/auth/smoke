@@ -1,0 +1,73 @@
+#!/bin/bash
+# Run from workbench. No credentials, grants or authenticated data in output.
+set -euo pipefail
+cd "$(dirname "$0")"
+[[ $(hostname -s) == workbench ]]
+timedatectl show -p NTPSynchronized --value | grep -qx yes
+systemctl --user is-active --quiet sbx-cluster-relay.service
+[[ -S relay/cluster.sock ]]
+for id in authelia edge; do
+    cid=$(docker compose -f compose.yaml -f edge.yaml ps -q "$id")
+    docker inspect "$cid" | python3 -c '
+import json,sys
+container,=json.load(sys.stdin)
+assert container["State"]["Health"]["Status"]=="healthy"
+host=container["HostConfig"]
+assert not host["PortBindings"] and host["ReadonlyRootfs"]
+assert host["CapDrop"]==["ALL"] and "no-new-privileges:true" in host["SecurityOpt"]
+assert list(container["NetworkSettings"]["Networks"])==["sbx-auth_private"]
+'
+done
+tpid=$(docker inspect cloudflared --format '{{.State.Pid}}')
+tip=$(docker inspect traefik --format '{{(index .NetworkSettings.Networks "traefik-proxy").IPAddress}}')
+source_ip=$(docker inspect cloudflared --format '{{(index .NetworkSettings.Networks "traefik-proxy").IPAddress}}')
+[[ $tpid -gt 1 && -n $tip && -n $source_ip ]]
+tunnel() {
+    sudo -n nsenter -t "$tpid" -n -- curl -sS --max-time 8 --noproxy '*' -H "Host: $1.example.org" \
+        -H 'Cf-Visitor: {"scheme":"https"}' "http://$tip$2" "${@:3}"
+}
+check() {
+    local expected=$1
+    shift
+    local status
+    status=$(tunnel "$@" -o /dev/null -w '%{http_code}')
+    printf '%s %s returned HTTP %s\n' "$1" "$2" "$status"
+    [[ $status == "$expected" ]]
+}
+for host in auth sbx; do
+    status=$(curl -sS --max-time 5 --noproxy '*' -H "Host: $host.example.org" -H 'Cf-Visitor: {"scheme":"https"}' \
+        -H "X-Forwarded-For: $source_ip" "http://$tip/" -o /dev/null -w '%{http_code}')
+    [[ $status == 403 ]]
+    echo "$host refused a direct request with a forged forwarding header"
+done
+tunnel auth /.well-known/openid-configuration | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+issuer="https://auth.example.org"
+assert d["issuer"]==issuer
+for field in ("device_authorization_endpoint","authorization_endpoint","token_endpoint","jwks_uri"):
+    assert d[field].startswith(issuer+"/")
+'
+check 200 auth /
+tunnel sbx / -D - -o /dev/null | python3 -c '
+from email.parser import Parser
+from urllib.parse import parse_qs,urlsplit
+import sys
+assert sys.stdin.readline().split()[1]=="302"
+headers=Parser().parsestr(sys.stdin.read())
+location=urlsplit(headers["Location"])
+assert (location.scheme,location.netloc,location.path)==("https","auth.example.org","/api/oidc/authorization")
+query=parse_qs(location.query)
+assert query["client_id"]==["sbx-web"] and query["code_challenge_method"]==["S256"]
+assert query["redirect_uri"]==["https://sbx.example.org/oauth/callback"]
+assert query["state"][0] and query["code_challenge"][0]
+cookies=headers.get_all("Set-Cookie")
+assert len(cookies)==2 and all(c.startswith("__Host-") and "HttpOnly" in c and "Secure" in c and "Domain" not in c for c in cookies)
+print("Browser redirected to Authelia with S256 PKCE and protected host-only cookies")
+'
+check 400 sbx /oauth/callback
+check 401 sbx /api/v1/kubernetes -H 'Cf-Access-Authenticated-User-Email: invalid@example.invalid'
+check 401 sbx /api/v1/kubernetes -H 'Authorization: Bearer invalid' -H 'X-SBX-Request: 1'
+check 401 sbx / -H 'Cookie: __Host-sbx-access=invalid'
+check 403 sbx /api/v1/kubernetes -H 'X-SBX-Web: 1'
+check 403 sbx /api/v1/kubernetes/workbench -X POST -H 'Origin: https://invalid.example'

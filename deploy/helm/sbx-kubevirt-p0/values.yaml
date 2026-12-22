@@ -1,0 +1,24 @@
+# Empty render until an operator supplies a complete lab and every acknowledgement.
+# These switches record decisions. They do not perform preflight or authorize start.
+enabled: false
+gates:
+  dedicatedHardwareKvm: false
+  admissionEnforced: false
+  launcherIsolatedAndTokenless: false
+  privateSegmentsVerified: false
+  gatewayPeersReserved: false
+  bootImageVerified: false
+
+# Supply lab as a complete object. See README.md for the external evidence contract.
+# lab:
+#   vmNamespace:
+#   gatewayNamespace:
+#   architecture:         # amd64 (x86_64) or arm64
+#   containerDisk:        # registry/repository@sha256:<64 lowercase hex digits>
+#   evidenceDigest:       # sha256 digest of the independent preflight report
+#   a:
+#     network:            # existing secondary NAD in vmNamespace
+#     gateway:            # reserved peer name in gatewayNamespace
+#   b:
+#     network:
+#     gateway:

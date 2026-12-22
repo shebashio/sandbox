@@ -1,0 +1,114 @@
+{{- include "sbx.validate" . -}}
+{{- if .Values.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  {{- include "sbx.metadata" . | nindent 2 }}
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  minReadySeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  selector:
+    matchLabels:
+      {{- include "sbx.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sbx.selector" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Release.Name | quote }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        kubernetes.io/os: linux
+      topologySpreadConstraints:
+        - maxSkew: 1
+          minDomains: 2
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              {{- include "sbx.selector" . | nindent 14 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: init-runtime
+          {{- include "sbx.container" . | nindent 10 }}
+          args: ["init-runtime"]
+          volumeMounts:
+            - name: runtime
+              mountPath: /scratch
+      containers:
+        - name: control
+          {{- include "sbx.container" . | nindent 10 }}
+          env:
+            - name: SBX_PUBLIC_HOST
+              value: {{ .Values.publicHost | quote }}
+            - name: SBX_KUBE_PROFILES
+              value: /run/sbx/profiles.json
+            - name: SBX_BROKER_IP
+              value: {{ .Values.brokerIP | quote }}
+            - name: SBX_CLUSTER_NAME
+              value: {{ .Values.clusterName | quote }}
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: runtime
+              mountPath: /run/sbx
+              subPath: private
+            - name: input
+              mountPath: /run/sbx-input
+              readOnly: true
+      volumes:
+        - name: runtime
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: input
+          secret:
+            secretName: {{ .Values.existingSecret | quote }}
+            optional: false
+            defaultMode: 0440
+            items:
+              {{- range $key := list "server.der" "server-key.der" "client-ca.der" "client.der" "broker-key" "known_hosts" }}
+              - key: {{ $key }}
+                path: {{ $key }}
+              {{- end }}
+              {{- if .Values.oauthEnabled }}
+              - key: oauth.json
+                path: oauth.json
+              {{- end }}
+{{- end }}

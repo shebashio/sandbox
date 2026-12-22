@@ -1,0 +1,119 @@
+server:
+  address: tcp://:9091/
+  # Compose probes /api/health directly. Keep /app read-only.
+  disable_healthcheck: true
+ntp:
+  # Host clock is synchronized. The private bridge has no Internet route.
+  disable_startup_check: true
+
+log:
+  level: warn
+  format: json
+telemetry:
+  metrics:
+    enabled: false
+authentication_backend:
+  password_reset:
+    disable: true
+  file:
+    path: /identities/users.yml
+    watch: true
+    password:
+      algorithm: argon2
+      argon2:
+        variant: argon2id
+        iterations: 3
+        memory: 65536
+        parallelism: 2
+access_control:
+  default_policy: deny
+  rules:
+    - domain: sbx.example.org
+      subject: group:sbx-operators
+      policy: two_factor
+session:
+  name: __Secure-sbx_auth
+  secret: {{ secret "/run/secrets/session" | msquote }}
+  same_site: lax
+  inactivity: 10m
+  expiration: 1h
+  remember_me: -1
+  cookies:
+    - domain: auth.example.org
+      authelia_url: https://auth.example.org
+storage:
+  encryption_key: {{ secret "/run/secrets/storage" | msquote }}
+  local:
+    path: /state/auth.sqlite3
+{{ if eq (env "SBX_MAIL") "smtp" }}
+notifier:
+  smtp:
+    address: submissions://smtp.mx.cloudflare.net:465
+    identifier: auth.example.org
+    sender: 'SBX <welcome@auth.example.org>'
+    subject: '[SBX] {title}'
+    username: api_token
+    password: {{ secret "/run/secrets/smtp" | msquote }}
+    startup_check_address: {{ secret "/run/secrets/smtp_check" | msquote }}
+    timeout: 10s
+    tls:
+      server_name: smtp.mx.cloudflare.net
+      skip_verify: false
+{{ else }}
+notifier:
+  filesystem:
+    filename: /state/notifications.txt
+{{ end }}
+regulation:
+  max_retries: 3
+  find_time: 2m
+  ban_time: 15m
+totp:
+  issuer: auth.example.org
+webauthn:
+  display_name: SBX
+identity_providers:
+  oidc:
+    hmac_secret: {{ secret "/run/secrets/hmac" | msquote }}
+    jwks:
+      - key: {{ secret "/run/secrets/signing" | mindent 10 "|" | msquote }}
+        algorithm: RS256
+        use: sig
+    authorization_policies:
+      operators:
+        default_policy: deny
+        rules:
+          - policy: two_factor
+            subject: group:sbx-operators
+    scopes:
+      'sbx:manage':
+        claims: []
+    lifespans:
+      access_token: 5m
+    clients:
+      - client_id: sbx-cli
+        client_name: SBX CLI
+        public: true
+        authorization_policy: operators
+        consent_mode: explicit
+        grant_types: ['urn:ietf:params:oauth:grant-type:device_code']
+        token_endpoint_auth_method: none
+        scopes: ['sbx:manage']
+        audience: ['urn:sbx:workbench']
+        requested_audience_mode: explicit
+        access_token_signed_response_alg: RS256
+      - client_id: sbx-web
+        client_name: SBX Web
+        public: true
+        authorization_policy: operators
+        consent_mode: explicit
+        require_pkce: true
+        pkce_challenge_method: S256
+        redirect_uris: ['https://sbx.example.org/oauth/callback']
+        grant_types: ['authorization_code']
+        response_types: ['code']
+        token_endpoint_auth_method: none
+        scopes: ['sbx:manage']
+        audience: ['urn:sbx:workbench']
+        requested_audience_mode: explicit
+        access_token_signed_response_alg: RS256
