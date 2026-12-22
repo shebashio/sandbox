@@ -14,7 +14,7 @@
 //! Everything here is idempotent within a boot and across boots.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -25,6 +25,7 @@ use sbx_proto::v1::{GuestMount, PrepareWorkspacesRequest};
 use sbx_proto::workspace::{AGENT_HOME, AGENT_USER, CLONE_SOURCE, check_target};
 
 use super::process::DEFAULT_PATH;
+use super::reaper::Registration;
 use super::state::STATE_MOUNT;
 use tracing::info;
 
@@ -186,8 +187,8 @@ fn clone_workspace(source: &GuestMount, uid: u32, gid: u32) -> Result<(), String
 /// out; its `origin` stays the read-only source, so `git fetch origin` in
 /// the sandbox picks up new host commits.
 fn git_clone_as_agent(uid: u32, gid: u32) -> Result<(), String> {
-    let out = Command::new("git")
-        .args(["clone", "--quiet", "--", CLONE_SOURCE, CLONE_TMP])
+    let mut git = Command::new("git");
+    git.args(["clone", "--quiet", "--", CLONE_SOURCE, CLONE_TMP])
         .env_clear()
         .env("PATH", DEFAULT_PATH)
         .env("HOME", AGENT_HOME)
@@ -196,22 +197,56 @@ fn git_clone_as_agent(uid: u32, gid: u32) -> Result<(), String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .current_dir(AGENT_HOME)
         .uid(uid)
-        .gid(gid)
+        .gid(gid);
+    run_clone(&mut git)
+}
+
+/// Runs on the workspace blocking thread. PID 1 is the only waiter, even
+/// when Git exits before we finish reading its diagnostics.
+fn run_clone(git: &mut Command) -> Result<(), String> {
+    let registration = Registration::lock();
+    let mut child = git
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "--clone needs git in the template".to_owned(),
             _ => format!("running git clone: {e}"),
         })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let pid = i32::try_from(child.id()).map_err(|e| format!("git clone pid: {e}"))?;
+    let exit = registration.register(pid);
+    // Drain before waiting so a full pipe cannot stall Git. Keep enough
+    // bytes for the last 500 UTF-8 characters even for a noisy repository.
+    let mut pipe = child.stderr.take().ok_or("missing git clone stderr")?;
+    let mut diagnostics = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let n = match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("reading git clone stderr: {e}")),
+        };
+        diagnostics.extend_from_slice(&chunk[..n]);
+        diagnostics.drain(..diagnostics.len().saturating_sub(2000));
+    }
+    let status = exit
+        .blocking_recv()
+        .map_err(|e| format!("waiting for git clone: {e}"))?;
+    if status.code != 0 || status.signal != 0 {
+        let stderr = String::from_utf8_lossy(&diagnostics);
         let stderr = stderr.trim();
         // The last 500 characters: git puts the reason at the end.
         let start = stderr.char_indices().rev().nth(499).map_or(0, |(i, _)| i);
         let tail = &stderr[start..];
+        let reason = if status.signal != 0 {
+            format!("signal: {}", status.signal)
+        } else {
+            format!("exit status: {}", status.code)
+        };
         return Err(format!(
-            "git clone of the workspace failed ({}): {tail}",
-            out.status
+            "git clone of the workspace failed ({reason}): {tail}"
         ));
     }
     Ok(())
@@ -382,6 +417,24 @@ fn escape(path: &str) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[tokio::test]
+    async fn clone_status_comes_from_pid_one_even_when_git_exits_before_pipe_eof() {
+        crate::linux::reaper::start().unwrap();
+        tokio::task::spawn_blocking(|| {
+            let run = |script: &str| run_clone(Command::new("/bin/sh").args(["-c", script]));
+            // Keep stderr open after the shell exits, giving the reaper
+            // time to collect its status before the reader sees EOF.
+            run("sleep 0.1 & exit 0").unwrap();
+            let error = run("head -c 262144 /dev/zero >&2; echo reason >&2; exit 42").unwrap_err();
+            assert!(error.contains("exit status: 42"));
+            assert!(error.ends_with("reason"));
+            assert!(error.len() < 600);
+            assert!(run("kill -TERM $$").unwrap_err().contains("signal: 15"));
+        })
+        .await
+        .unwrap();
+    }
 
     fn m(tag: &str, target: &str) -> GuestMount {
         GuestMount {

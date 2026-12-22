@@ -757,6 +757,25 @@ The production web build, embedded CLI build, 123 web tests and diff checks pass
 
 - [x] Verify the base commit, public repository, tap, signing mode and review gates.
 - [x] Review the complete worktree for private material, align package metadata and test the release candidate.
-- [ ] Sign and push the release branch, open a PR and resolve CI failures.
-- [ ] Merge the green PR under the approved review path and tag the exact merged revision.
-- [ ] Verify and publish the attested macOS and Linux artifacts and update and test the Homebrew tap.
+- [x] Sign and push the release branch, open a PR and resolve CI failures.
+- [x] Merge the green PR under the approved review path and tag the exact merged revision.
+- [x] Withhold v0.5.0 after the post-merge smoke failure and move publishing to v0.5.1.
+
+#### Release review
+
+- PR #48 passed required CI and the Linux x86_64 mandatory resume and SSH checks. All three native rehearsal packages passed. The self-hosted Mac VM smoke job was disabled.
+- The repository verified both signed commits and the merged commit. Used the explicitly authorized admin merge for pending code-owner approval after the checks passed. Signed v0.5.0 on the exact tested tree at 0d0f222.
+- Post-merge x86_64 KVM CI failed at `run --clone` with ECHILD. Git and PID 1 raced to wait for the same child. Keep the signed v0.5.0 tag intact and withhold publication.
+
+#### Unified CLI patch v0.5.1
+
+- [x] Use the guest reaper for Git, drain stderr before waiting and preserve error diagnostics.
+- [x] Test immediate exits, signal termination and pipe pressure with a live Linux reaper.
+- [ ] Run the full KVM smoke including cloning and resume.
+- [ ] Review and merge the signed patch after green checks, then verify the new signed tag against the tested tree.
+- [ ] Verify tagged packages, provenance, release CLI and Homebrew formula before publishing.
+
+#### Patch review
+
+- Git uses the same PID registration as other guest children. The blocking workspace thread drains a bounded stderr tail before receiving the exit status.
+- Both Linux musl targets passed Clippy with warnings denied. All 31 Linux guest tests passed in an unprivileged offline arm64 container, including 25 additional repetitions of the clone regression test.
