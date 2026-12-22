@@ -28,13 +28,14 @@ class Sbx < Formula
       Start the daemon now and at login:
         brew services start sbx
       or, equivalently, with sbx's own launchd agent:
-        sbx daemon install
+        sbx --local daemon install
     EOS
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/sbx --version")
     assert_match version.to_s, shell_output("#{bin}/sbxd --version")
-    assert_match "io.shebash.sbxd", shell_output("#{bin}/sbx daemon install --print")
+    assert_match "--cluster", shell_output("#{bin}/sbx ls --help")
+    assert_match "io.shebash.sbxd", shell_output("#{bin}/sbx --local daemon install --print")
   end
 end

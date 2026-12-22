@@ -36,19 +36,22 @@ const shortcut = /mac/i.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
     >
       <Icon name="menu" :size="18" />
     </button>
-    <HostSwitcher v-if="me?.mode === 'local'" />
+    <RouterLink v-if="route.name === 'kubernetes'" class="home" to="/">
+      Sandboxes
+    </RouterLink>
+    <HostSwitcher v-else-if="me?.mode === 'local'" />
     <RouterLink v-else class="home" to="/">{{ mode === 'hosted' ? 'Hosted' : 'Local' }} workspace</RouterLink>
     <Icon name="chevron" :size="14" />
     <span class="ellipsis">{{ route.params.name || route.meta.title }}</span>
     <div class="context">
-      <RouterLink v-if="!noTenant" class="policy" to="/policies">
+      <RouterLink v-if="!noTenant && route.name !== 'kubernetes'" class="policy" to="/policies">
         <Icon name="policies" :size="16" /> {{ policyText }}
       </RouterLink>
       <button class="btn commands" aria-label="Open command palette" aria-keyshortcuts="Meta+k Control+k" @click="emit('commands')">
         <Icon name="search" /><span>Commands</span><kbd>{{ shortcut }}</kbd>
       </button>
-      <LiveDot v-if="!noTenant" :status="status" accent />
-      <span v-else>{{ mode }}</span>
+      <LiveDot v-if="!noTenant && route.name !== 'kubernetes'" :status="status" accent />
+      <span v-else-if="noTenant">{{ mode }}</span>
     </div>
   </header>
 </template>

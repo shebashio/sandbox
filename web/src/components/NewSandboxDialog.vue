@@ -8,17 +8,12 @@ import CreationProgress from './CreationProgress.vue'
 import { useMe } from '../composables/useMe'
 import { usePolicies } from '../composables/usePolicies'
 import { toast } from '../composables/useToasts'
+import SandboxNameField from './SandboxNameField.vue'
+import SandboxTemplatePicker from './SandboxTemplatePicker.vue'
 import Dialog from './Dialog.vue'
 
 const props = defineProps<{ open: boolean; blueprint?: Blueprint; expandBlueprints?: boolean }>()
 const emit = defineEmits<{ close: []; saved: []; created: [sandbox: Sandbox] }>()
-
-const TEMPLATES = [
-  { id: 'claude', label: 'Claude' },
-  { id: 'codex', label: 'Codex' },
-  { id: 'gemini', label: 'Gemini' },
-  { id: 'base', label: 'Base' },
-] as const
 
 const { hosted } = useMe()
 const { policies, defaultPolicy, loaded: policiesLoaded, error: policyError } = usePolicies()
@@ -212,21 +207,7 @@ async function submit() {
         </div>
       </details>
       <span v-if="notice" role="status" class="hint">{{ notice }}</span>
-      <fieldset class="field">
-        <legend class="label">Agent template</legend>
-        <div class="segmented" role="radiogroup" aria-label="Agent template">
-          <button
-            v-for="t in TEMPLATES"
-            :key="t.id"
-            type="button"
-            role="radio"
-            :aria-checked="form.template === t.id"
-            @click="form.template = t.id"
-          >
-            {{ t.label }}
-          </button>
-        </div>
-      </fieldset>
+      <SandboxTemplatePicker v-model="form.template" />
 
       <div class="form-grid">
         <div v-if="!hosted" class="field span-2">
@@ -265,19 +246,8 @@ async function submit() {
           <span v-else class="hint">Cloned inside the sandbox after it starts.</span>
         </div>
 
-        <div class="field">
-          <label for="ns-name">Name <span class="muted">(optional)</span></label>
-          <input
-            id="ns-name"
-            v-model="form.name"
-            class="input"
-            :placeholder="hosted ? `${form.template}` : `<folder>-${form.template}`"
-            autocomplete="off"
-            spellcheck="false"
-            :aria-invalid="!!show('name')"
-          />
-          <span v-if="show('name')" class="error">{{ show('name') }}</span>
-        </div>
+        <SandboxNameField id="ns-name" v-model="form.name" :error="show('name')"
+          :placeholder="hosted ? form.template : `<folder>-${form.template}`" />
         <div class="field">
           <label for="ns-policy">Egress policy</label>
           <select id="ns-policy" v-model="form.policy" class="select">
@@ -360,20 +330,6 @@ summary { cursor:pointer; font-weight:600; overflow-wrap:anywhere }
 }
 summary { cursor: pointer; font-weight: 600; }
 details[open] summary { margin-bottom: var(--sp-3); }
-.segmented { display:grid; grid-template-columns: repeat(4, 1fr) }
-.segmented button { padding:0 3px; height:36px }
-fieldset {
-  min-width:0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-legend {
-  margin-bottom: 6px;
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--text-2);
-}
 .check {
   margin-top: 4px;
 }

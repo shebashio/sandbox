@@ -36,7 +36,7 @@ export function hostPath(host: Target): string {
 }
 
 export function unavailable(path: string): boolean {
-  return !!remote && ['/hosts', '/inventory', '/hooks', '/audit', '/secrets', '/admin'].includes(path)
+  return !!remote && ['/hosts', '/inventory', '/kubernetes', '/hooks', '/audit', '/secrets', '/admin'].includes(path)
 }
 
 export function scoped(path: string): string {

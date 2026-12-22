@@ -10,10 +10,32 @@ export interface NavItem {
   group?: string
   also?: string
   local?: boolean
+  view?: ClusterView
 }
+const views = {
+  workspace: { label: 'Kubernetes', icon: 'cluster', subtitle: 'Manage sandbox lifecycles and open a terminal.' },
+  operations: { label: 'Operations', icon: 'layers', subtitle: 'Track recent lifecycle requests across this cluster.' },
+  activity: { label: 'Activity', icon: 'activity', subtitle: 'Select a sandbox to review lifecycle, command and terminal events.' },
+} as const
+export type ClusterView = keyof typeof views
+export function clusterView(query: unknown): ClusterView {
+  return typeof query === 'string' && Object.hasOwn(views, query) ? query as ClusterView : 'workspace'
+}
+export const clusterViews = views
+const clusterNav: NavItem[] = [
+  { to: '/', label: 'Sandboxes', group: 'Workspace', icon: 'sandboxes', also: '/sandboxes/' },
+  { to: '/kubernetes', view: 'workspace', ...views.workspace },
+  { to: '/kubernetes', view: 'operations', ...views.operations },
+  { to: '/network', label: 'Network', icon: 'network', group: 'Monitoring' },
+  { to: '/kubernetes', view: 'activity', ...views.activity },
+]
+
+export function clusterSandboxLocation(cluster: string, id: string, tab = '') {
+  return { name: 'sandbox', params: { name: id, tab: tab === 'overview' ? '' : tab }, query: { cluster } }
+}
+
 const NAV: readonly NavItem[] = [
   { to: '/', label: 'Sandboxes', group: 'Workspace', icon: 'sandboxes', also: '/sandboxes/' },
-  { to: '/inventory', label: 'Fleet', icon: 'layers', local: true },
   { to: '/blueprints', label: 'Blueprints', icon: 'blueprints', local: true },
   { to: '/resources', label: 'Resources', icon: 'resources' },
   { to: '/network', label: 'Network', icon: 'network' },
@@ -29,12 +51,14 @@ const NAV: readonly NavItem[] = [
 const ADMIN: NavItem = { to: '/admin', label: 'Admin', icon: 'tenants' }
 
 export function useNavigation() {
-  const { mode, admin, me } = useMe()
+  const { mode, admin, me, standalone } = useMe()
   return computed(() => {
-    if (mode.value === 'local') return NAV.filter(n =>
-      !unavailable(n.to) && (!['/hosts', '/inventory'].includes(n.to) || me.value?.mode === 'local'))
-    const links = NAV.filter((n) => !n.local)
-    if (admin.value) links.push(ADMIN)
+    if (standalone.value) return clusterNav
+    const links = NAV.filter(n => {
+      if (unavailable(n.to) || (n.local && mode.value !== 'local')) return false
+      return n.to !== '/hosts' || me.value?.mode === 'local'
+    })
+    if (mode.value === 'hosted' && admin.value) links.push(ADMIN)
     return links
   })
 }

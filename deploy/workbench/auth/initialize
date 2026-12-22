@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+for path in private identities state .env; do
+    if [[ -e $path || -L $path ]]; then
+        echo "Existing installation or partial state. Refusing to overwrite $path." >&2
+        exit 1
+    fi
+done
+mkdir -m 700 private identities state
+printf 'SBX_UID=%s\nSBX_GID=%s\n' "$(id -u)" "$(id -g)" >.env
+for name in session storage hmac; do
+    openssl rand -hex 64 >"private/$name"
+done
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out private/signing.pem 2>/dev/null
+./enroll --initialize
+chmod 400 private/* identities/users.yml

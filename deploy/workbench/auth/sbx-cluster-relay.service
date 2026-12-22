@@ -1,0 +1,20 @@
+[Unit]
+Description=SBX private TLS relay to the workbench cluster
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/sbx-native-p0
+EnvironmentFile=%h/sbx-auth/relay.env
+UMask=0077
+ExecStart=/usr/bin/ssh -NT -F /dev/null -i client -p 52801 -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=%h/sbx-native-p0/known -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes -L %h/sbx-auth/relay/cluster.sock:${SBX_CLUSTER_IP}:8443 ubuntu@127.0.0.1
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=default.target

@@ -9,10 +9,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use sbx::kube::{Backend, oauth};
 use sbx::{connect, ensure_running, exec, socket_for, state_name, status_error, unix_now};
-use sbx_proto::v1::{
-    CreateRequest, GetRequest, InfoRequest, ListRequest, RemoveRequest, Sandbox, StopRequest,
-};
+use sbx_proto::v1::{CreateRequest, GetRequest, InfoRequest, RemoveRequest, Sandbox, StopRequest};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,38 +20,55 @@ use sbx_proto::v1::{
     about = "SHE BASH Sandbox: run coding agents in microVMs"
 )]
 struct Cli {
+    /// Use the local daemon, SSH registry or local Kubernetes profiles instead of OAuth.
+    #[arg(long, global = true)]
+    local: bool,
     /// Daemon state directory (default: $SBX_HOME or the platform data dir + /sbx).
     #[arg(long, global = true)]
     home: Option<PathBuf>,
-    /// Target a registered daemon for lifecycle commands (place before the command).
+    /// Target a registered daemon (place before the command). After login, also pass --local.
     // Not global: secret set-custom has its own repeatable --host.
     #[arg(long, value_name = "NAME")]
     host: Option<String>,
     /// Require this specific registration, even if the host name is reused.
     #[arg(long, requires = "host", value_name = "GENERATION")]
     host_generation: Option<String>,
-    /// Without a command, opens the dashboard (`sbx tui`) in a terminal.
+    /// Select a local cluster profile or confirm the signed-in cluster.
+    /// Select a sandbox by full ID, qualified ID or unique name in that cluster.
+    #[arg(long, global = true, value_name = "NAME")]
+    cluster: Option<String>,
+    /// Without a command, local mode opens the dashboard in a terminal.
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Sign in to a trusted SBX origin and --cluster NAME using OAuth device authorization.
+    Login(oauth::Login),
+    /// Delete the OAuth credential and stay in signed-out cluster mode.
+    Logout,
     /// Manage approved SSH profiles and remote daemons.
     #[command(subcommand)]
     Host(host::Command),
+    /// Manage sandboxes on approved Kubernetes clusters.
+    Kube(sbx::kube::KubeArgs),
     /// Discover web RPCs, inspect request fields and run read-only queries.
     Api(sbx::explorer::ApiArgs),
     /// Save, share and launch reusable sandbox settings.
     #[command(subcommand, alias = "blueprints")]
     Blueprint(sbx::blueprints::Command),
-    /// Create or resume the sandbox for a folder and attach to it.
+    /// Create or resume a folder sandbox. On Kubernetes, create and boot using --name NAME.
+    #[command(after_help = sbx::kube::AGENT_HELP)]
     Run {
         /// Template: a built-in name (`base`, or an agent: `claude`,
         /// `codex`, `gemini`) or an OCI image reference, ideally pinned by
         /// digest (`registry/repo@sha256:…`).
-        #[arg(default_value = "base")]
-        template: String,
+        /// Kubernetes accepts the built-ins and the legacy ubuntu-24.04 name.
+        template: Option<String>,
+        /// With --cluster, print the operation or command result as JSON without attaching.
+        #[arg(long)]
+        json: bool,
         /// Workspaces: the first is the primary (default: the current
         /// folder locally, required absolute path with --host), mounted read-write at its own path; more are
         /// `PATH[:TARGET][:ro]`, mounted at TARGET (default: their own path).
@@ -77,7 +93,7 @@ enum Cmd {
         /// when re-attaching (use `sbx port publish`).
         #[arg(short = 'p', long = "publish", value_name = "SPEC")]
         publish: Vec<String>,
-        /// Egress policy (see `sbx policy show`; default: the default
+        /// Daemon only. Egress policy (see `sbx policy show`; default: the default
         /// policy). Applied when the sandbox is created; ignored when
         /// re-attaching (use `sbx policy use NAME --sandbox NAME`).
         #[arg(long)]
@@ -92,6 +108,8 @@ enum Cmd {
         workdir: Option<String>,
         /// Command to run instead of a login shell; for an agent template,
         /// arguments for the agent (`sbx run claude . -- --continue`).
+        /// On Kubernetes, supplying a command uses noninteractive exec.
+        /// Interactive runs without a command open the selected agent or a shell.
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -112,29 +130,14 @@ enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// List sandboxes.
-    Ls {
-        /// Match names, IDs, workspaces, templates, policies, states or ports.
-        #[arg(long, default_value = "")]
-        search: String,
-        /// Match a lifecycle state.
-        #[arg(long, value_parser = ["created", "starting", "running", "stopping", "stopped", "error"])]
-        state: Option<String>,
-        /// Exact agent template or image reference.
-        #[arg(long, default_value = "")]
-        template: String,
-        /// Exact policy name.
-        #[arg(long, default_value = "")]
-        policy: String,
-        /// Print a JSON array, including an empty array when nothing matches.
-        #[arg(long, conflicts_with = "quiet")]
-        json: bool,
-        /// Print only sandbox IDs, one per line.
-        #[arg(short, long)]
-        quiet: bool,
-    },
+    /// List sandboxes. In local mode, --all includes registered SSH and Kubernetes targets.
+    #[command(visible_alias = "list")]
+    Ls(sbx::list::ListArgs),
     /// Show how a sandbox was made (template, image, resources, workspace)
     /// and what can still change (ports, network rules, secrets).
+    ///
+    /// With --cluster, show the guest's policy, save mode when reported,
+    /// and what is retained on removal.
     Inspect {
         sandbox: String,
         #[arg(long)]
@@ -142,15 +145,21 @@ enum Cmd {
     },
     /// Start, stop or checkpoint selected sandbox IDs.
     Bulk(sbx::bulk::BulkArgs),
-    /// Start a sandbox.
+    /// Start a sandbox or resume a saved one. With --cluster, wait for guest readiness.
     Start { sandbox: String },
-    /// Stop a sandbox (clean guest shutdown unless --force).
+    /// With --cluster, save to disk and release compute, or pause a legacy guest in RAM.
+    #[command(after_help = sbx::kube::SAVE_HELP)]
+    Save { sandbox: String },
+    /// With --cluster, resume saved processes from disk or a legacy RAM pause.
+    Resume { sandbox: String },
+    /// Stop a sandbox. Kubernetes disk guests keep their system disk.
+    #[command(after_help = sbx::kube::STOP_HELP)]
     Stop {
         sandbox: String,
         #[arg(long)]
         force: bool,
     },
-    /// Remove a sandbox and its disks.
+    /// Remove a local sandbox and its disks. Kubernetes retains the stopped workspace.
     Rm {
         sandbox: String,
         /// Stop it first if it is running.
@@ -162,7 +171,7 @@ enum Cmd {
     Checkpoint(sbx::checkpoint::CheckpointArgs),
     /// Roll a stopped sandbox back to a checkpoint.
     Restore(sbx::checkpoint::RestoreArgs),
-    /// Run a command in a running sandbox.
+    /// Run a command in a running sandbox. Kubernetes exec is noninteractive (15 seconds).
     Exec {
         /// Allocate a terminal (default: when stdin and stdout are terminals).
         #[arg(short = 't', long, conflicts_with = "no_tty")]
@@ -176,7 +185,7 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Open a shell in a running sandbox.
+    /// Open a shell in a running sandbox. Kubernetes uses an unprivileged user in /workspace.
     Shell {
         #[command(flatten)]
         session: SessionArgs,
@@ -200,6 +209,7 @@ enum Cmd {
         cmd: sbx::ports::PortCmd,
     },
     /// Egress policy: what sandboxes may reach on the network.
+    /// Kubernetes supports ls, allow, deny and rm for a single sandbox.
     Policy {
         #[command(subcommand)]
         cmd: sbx::policy::PolicyCmd,
@@ -325,16 +335,195 @@ fn unlink_clone(s: &Sandbox) {
     }
 }
 
+async fn run_cluster(cluster: String, cmd: Cmd, backend: &Backend) -> Result<i32> {
+    use sbx::kube::Standard;
+    let action = match cmd {
+        Cmd::Ls(args) => return args.cluster(&cluster, backend).await,
+        Cmd::Policy { cmd } => return cmd.cluster(&cluster, backend).await,
+        Cmd::Inspect { sandbox, json } => Standard::Inspect { sandbox, json },
+        Cmd::Start { sandbox } => Standard::Start(sandbox),
+        Cmd::Save { sandbox } => Standard::Save(sandbox),
+        Cmd::Resume { sandbox } => Standard::Resume(sandbox),
+        Cmd::Shell { sandbox, session } => {
+            anyhow::ensure!(
+                session.user.is_none() && session.workdir.is_none(),
+                "Kubernetes shell does not support --user or --workdir"
+            );
+            Standard::Shell(sandbox)
+        }
+        Cmd::Stop { sandbox, force } => {
+            anyhow::ensure!(!force, "Kubernetes stop does not support --force");
+            Standard::Stop(sandbox)
+        }
+        Cmd::Rm { sandbox, force } => {
+            anyhow::ensure!(
+                !force,
+                "Kubernetes rm does not support --force. Stop the sandbox first"
+            );
+            Standard::Remove(sandbox)
+        }
+        Cmd::Exec {
+            tty,
+            session,
+            sandbox,
+            command,
+            ..
+        } => {
+            anyhow::ensure!(
+                !tty && session.user.is_none() && session.workdir.is_none(),
+                "Kubernetes exec does not support --tty, --user or --workdir"
+            );
+            Standard::Exec { sandbox, command }
+        }
+        Cmd::Run {
+            template,
+            json,
+            paths,
+            clone,
+            name,
+            cpus,
+            memory,
+            publish,
+            policy,
+            idle_stop,
+            workdir,
+            command,
+        } => {
+            anyhow::ensure!(
+                paths.is_empty()
+                    && !clone
+                    && cpus.is_none()
+                    && memory.is_none()
+                    && publish.is_empty()
+                    && policy.is_none()
+                    && idle_stop.is_none()
+                    && workdir.is_none(),
+                "Kubernetes run uses a fixed isolated /workspace. Host paths, cloning and custom settings are unsupported"
+            );
+            Standard::Create {
+                name: name.ok_or_else(|| anyhow::anyhow!("Kubernetes run requires --name NAME"))?,
+                template,
+                json,
+                command,
+            }
+        }
+        _ => anyhow::bail!(
+            "this command does not support --cluster. Use --local for daemon commands"
+        ),
+    };
+    action.run(cluster, backend).await
+}
+
 async fn run(cli: Cli) -> Result<i32> {
-    let cmd = match cli.cmd {
+    // Keep isolated daemon homes isolated. Never discover a profile from
+    // HOME, a caller-supplied --home directory or a project's working tree.
+    if cli.home.is_none()
+        && std::env::var_os("SBX_HOME").is_none()
+        && let Some(user) = nix::unistd::User::from_uid(nix::unistd::Uid::effective())?
+    {
+        sbx_web::kubernetes::set_local_profile_default(&user.dir)
+            .map_err(|_| anyhow::anyhow!("cannot configure local cluster profiles"))?;
+    }
+    dispatch(cli, oauth::DefaultMode::current, oauth::Session::load).await
+}
+
+async fn dispatch(
+    mut cli: Cli,
+    default_mode: impl FnOnce() -> Result<oauth::DefaultMode>,
+    login: impl FnOnce() -> Result<oauth::Session>,
+) -> Result<i32> {
+    use oauth::DefaultMode;
+    if cli.cluster.is_some() {
+        anyhow::ensure!(
+            cli.host.is_none(),
+            "--cluster cannot be combined with --host"
+        );
+        anyhow::ensure!(cli.cmd.is_some(), "--cluster requires a command");
+    }
+    match cli.cmd {
+        Some(Cmd::Login(args)) => {
+            anyhow::ensure!(
+                !cli.local && cli.host.is_none(),
+                "login cannot be combined with --local or --host"
+            );
+            return args.run(cli.cluster).await;
+        }
+        Some(Cmd::Logout) => {
+            anyhow::ensure!(
+                !cli.local && cli.host.is_none() && cli.cluster.is_none(),
+                "logout takes no target flags"
+            );
+            return oauth::logout();
+        }
+        _ => {}
+    }
+
+    // Resolve the transport before any daemon, profile or SSH setup. Only
+    // never-configured users and explicit --local calls use the legacy path.
+    let mode = if cli.local {
+        DefaultMode::Local
+    } else {
+        default_mode()?
+    };
+    if mode != DefaultMode::Local {
+        anyhow::ensure!(
+            cli.host.is_none(),
+            "--host requires --local in cluster mode"
+        );
+    }
+    anyhow::ensure!(
+        mode != DefaultMode::SignedOut,
+        "signed out of SBX. Run `sbx login` or use `sbx --local` for local access"
+    );
+    let mut cmd = match cli.cmd {
         Some(cmd) => cmd,
-        None if auto_tty() => Cmd::Tui,
+        None if mode == DefaultMode::Local && auto_tty() => Cmd::Tui,
         None => {
             use clap::CommandFactory;
             Cli::command().print_help()?;
             return Ok(2);
         }
     };
+    if mode == DefaultMode::Cluster || cli.cluster.is_some() || matches!(cmd, Cmd::Kube(_)) {
+        anyhow::ensure!(cli.host.is_none(), "Kubernetes does not support --host");
+        let backend = if mode == DefaultMode::Cluster {
+            Backend::OAuth(login()?)
+        } else {
+            Backend::Local
+        };
+        if let Cmd::Kube(args) = cmd {
+            return sbx::kube::run(args, &backend).await;
+        }
+        return run_cluster(backend.select(cli.cluster)?, cmd, &backend).await;
+    }
+    let qualified = match &mut cmd {
+        Cmd::Policy { cmd } => {
+            cmd.validate_daemon()?;
+            None
+        }
+        Cmd::Save { .. } | Cmd::Resume { .. } | Cmd::Run { json: true, .. } => {
+            anyhow::bail!("this command requires --cluster NAME")
+        }
+        Cmd::Start { sandbox }
+        | Cmd::Shell { sandbox, .. }
+        | Cmd::Stop { sandbox, .. }
+        | Cmd::Inspect { sandbox, .. }
+        | Cmd::Exec { sandbox, .. } => {
+            let id =
+                sbx::list::daemon_selector(sandbox, cli.host.as_deref(), &mut cli.host_generation)?;
+            if let Some(id) = &id {
+                sandbox.clone_from(id);
+            }
+            id
+        }
+        _ => None,
+    };
+    if let Cmd::Ls(args) = &cmd
+        && args.all
+    {
+        anyhow::ensure!(cli.host.is_none(), "--all cannot be combined with --host");
+        return args.unified(cli.home.as_deref()).await;
+    }
     // Reject local commands before any of their setup or filesystem work.
     let remote_paths = if cli.host.is_some() {
         match &cmd {
@@ -342,7 +531,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 anyhow::ensure!(!clone, "--clone is unavailable with --host");
                 Some(host::workspace(paths)?)
             }
-            Cmd::Ls { .. }
+            Cmd::Ls(_)
             | Cmd::Inspect { .. }
             | Cmd::Bulk(_)
             | Cmd::Start { .. }
@@ -374,7 +563,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 return Ok(0);
             };
             Cmd::Run {
-                template: b.template,
+                template: Some(b.template),
+                json: false,
                 paths: vec![workspace],
                 clone: b.git_clone,
                 name,
@@ -418,6 +608,22 @@ async fn run(cli: Cli) -> Result<i32> {
         return sbx::web::run(cli.home.as_deref(), socket, args).await;
     }
     let mut c = connect(&socket).await?;
+    if let Some(id) = qualified {
+        // The daemon also accepts names and prefixes. A stale qualified ID
+        // must not silently resolve to another sandbox by name.
+        let found = c
+            .sandboxes
+            .get(GetRequest {
+                sandbox: id.clone(),
+            })
+            .await
+            .map_err(status_error)?
+            .into_inner();
+        anyhow::ensure!(
+            found.id == id,
+            "stale sandbox ID. Refresh with sbx ls --all"
+        );
+    }
     match cmd {
         Cmd::Tui => {
             if !auto_tty() {
@@ -444,6 +650,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Run {
             template,
+            json: _,
             paths,
             clone,
             name,
@@ -468,7 +675,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 .create(CreateRequest {
                     name: name.unwrap_or_default(),
                     workspace: workspace.to_string_lossy().into_owned(),
-                    template,
+                    template: template.unwrap_or_else(|| "base".into()),
                     cpus: cpus.unwrap_or(0),
                     memory_mib: memory.unwrap_or(0),
                     mounts,
@@ -504,36 +711,16 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             Ok(exec::run(&mut c.sandboxes, &s.id, session).await?.code)
         }
-        Cmd::Ls {
-            search,
-            state,
-            template,
-            policy,
-            json,
-            quiet,
-        } => {
-            let state = match state {
-                Some(name) => sbx_proto::v1::State::from_str_name(&format!(
-                    "STATE_{}",
-                    name.to_ascii_uppercase()
-                ))
-                .ok_or_else(|| anyhow::anyhow!("unknown state {name}"))?,
-                None => sbx_proto::v1::State::Unspecified,
-            };
+        Cmd::Ls(args) => {
             let list = c
                 .sandboxes
-                .filtered_list(ListRequest {
-                    search,
-                    state: state as i32,
-                    template,
-                    policy,
-                })
+                .filtered_list(args.daemon_request()?)
                 .await
                 .map_err(status_error)?
                 .into_inner();
-            if json {
+            if args.json {
                 println!("{}", serde_json::to_string_pretty(&list.sandboxes)?);
-            } else if quiet {
+            } else if args.quiet {
                 for s in list.sandboxes {
                     println!("{}", s.id);
                 }
@@ -640,6 +827,11 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Logs(args) => sbx::logs::run(&mut c, args).await,
         Cmd::Idle { sandbox, setting } => sbx::idle::run(&mut c, sandbox, setting).await,
         Cmd::Host(_)
+        | Cmd::Login(_)
+        | Cmd::Logout
+        | Cmd::Save { .. }
+        | Cmd::Resume { .. }
+        | Cmd::Kube(_)
         | Cmd::Blueprint(_)
         | Cmd::Api(_)
         | Cmd::Doctor
@@ -694,5 +886,106 @@ async fn main() {
             eprintln!("sbx: {e:#}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_dispatch_skips_keyring_and_explicit_local_bypasses_marker() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for explicit in [false, true] {
+            let mut cli = Cli::try_parse_from(["sbx", "--host", "missing", "ls"])?;
+            cli.local = explicit;
+            cli.home = Some(dir.path().to_owned());
+            let result = dispatch(
+                cli,
+                || {
+                    assert!(!explicit, "--local must bypass marker lookup");
+                    Ok(oauth::DefaultMode::Local)
+                },
+                || panic!("local path accessed keyring"),
+            )
+            .await;
+            let error = result
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("unexpected host"))?;
+            assert!(error.to_string().contains("unknown fleet host"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signed_out_and_unsafe_markers_never_consult_credentials_or_host_registry() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("absent");
+        for (args, mode, reason) in [
+            (vec!["ls"], Ok(oauth::DefaultMode::SignedOut), "signed out"),
+            (
+                vec!["--host", "lab", "ls"],
+                Ok(oauth::DefaultMode::Cluster),
+                "--local",
+            ),
+            (
+                vec!["kube", "clusters"],
+                Err(anyhow::anyhow!("unsafe marker")),
+                "unsafe marker",
+            ),
+        ] {
+            let mut cli = Cli::try_parse_from(std::iter::once("sbx").chain(args))?;
+            cli.home = Some(home.clone());
+            let result = dispatch(cli, || mode, || panic!("unexpected keyring read")).await;
+            let error = result
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("unexpected dispatch"))?;
+            assert!(error.to_string().contains(reason));
+            assert!(!home.exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unavailable_login_never_dispatches_to_a_daemon_or_local_profile() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("absent");
+        for args in [
+            vec!["ls"],
+            vec!["list", "--all"],
+            vec!["--cluster", "lab", "ls"],
+            vec!["policy", "ls", "box"],
+            vec![
+                "policy",
+                "deny",
+                "network",
+                "--sandbox",
+                "box",
+                "example.com",
+            ],
+            vec!["kube", "clusters"],
+            vec!["kube", "--cluster", "lab", "list"],
+            vec!["start", "box"],
+            vec!["run", "--name", "box"],
+            vec!["inspect", "box"],
+            vec!["exec", "box", "--", "echo", "--local"],
+            vec!["shell", "box"],
+            vec!["daemon", "status"],
+        ] {
+            let mut cli = Cli::try_parse_from(std::iter::once("sbx").chain(args))?;
+            cli.home = Some(home.clone());
+            let error = dispatch(
+                cli,
+                || Ok(oauth::DefaultMode::Cluster),
+                || anyhow::bail!("locked credential store"),
+            )
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("unexpected dispatch"))?;
+            assert_eq!(error.to_string(), "locked credential store");
+            assert!(!home.exists());
+        }
+        Ok(())
     }
 }

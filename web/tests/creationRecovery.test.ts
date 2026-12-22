@@ -35,7 +35,9 @@ async function boot(fetch: typeof window.fetch, me: Me | null, fleet = false) {
     ],
   })
   await router.push('/')
-  vi.stubGlobal('fetch', fetch)
+  // Shell discovery is independent of the ordered /me and creation responses.
+  vi.stubGlobal('fetch', (url: RequestInfo | URL, init?: RequestInit) =>
+    url === '/api/v1/kubernetes' ? Promise.resolve(Response.json({ clusters: [] })) : fetch(url, init))
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const w = mount(App, {
     global: {

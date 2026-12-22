@@ -90,7 +90,7 @@ mkdir -m 700 "$prefix" || exit 12
 mv bin share "$prefix/" || exit 24
 # The ordinary install path unloads any existing job. Render its exact
 # definition and link it exclusively so a concurrent job cannot be replaced.
-"$prefix/bin/sbx" daemon install --print > agent.plist || exit 24
+"$prefix/bin/sbx" --local daemon install --print > agent.plist || exit 24
 mkdir -p "$agents" "$HOME/Library/Logs/sbx" || exit 24
 plist="$agents/io.shebash.sbxd.plist"
 ln agent.plist "$plist" || exit 12

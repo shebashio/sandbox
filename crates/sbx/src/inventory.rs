@@ -35,13 +35,13 @@ fn summary(s: Sandbox) -> Value {
     })
 }
 
-async fn list(socket: &Path) -> Rows {
+async fn list(socket: &Path, request: ListRequest) -> Rows {
     let mut client = crate::connect(socket)
         .await
         .map_err(|_| "Cannot reach sbxd. Check that the daemon is running.")?;
     let response = client
         .sandboxes
-        .list(ListRequest::default())
+        .filtered_list(request)
         .await
         .map_err(|_| "Cannot list sandboxes. Check the daemon and refresh.")?;
     Ok(response
@@ -71,7 +71,7 @@ async fn resolve(registry: &Registry, host: &Host) -> Result<Target, &'static st
     }
 }
 
-async fn remote(registry: &Registry, host: &Host) -> Rows {
+async fn remote(registry: &Registry, host: &Host, request: ListRequest) -> Rows {
     let _permit = SSH_SLOTS.acquire().await.map_err(|_| TIMED_OUT)?;
     let target = resolve(registry, host).await?;
     let session = tunnel::open(&target).await.map_err(
@@ -79,7 +79,7 @@ async fn remote(registry: &Registry, host: &Host) -> Rows {
     )?;
     // The alias could have been removed and reused during authentication.
     resolve(registry, host).await?;
-    list(session.socket()).await
+    list(session.socket(), request).await
 }
 
 fn report(name: &str, generation: Option<&str>, rows: Rows) -> Value {
@@ -104,22 +104,37 @@ fn remote_report(host: &Host, current: &[Host], rows: Rows) -> Value {
 
 /// Local first, then registered aliases in name order, including failed and empty hosts.
 pub async fn collect(registry: &Registry, local_socket: &Path) -> Result<Value> {
+    collect_matching(registry, local_socket, ListRequest::default()).await
+}
+
+pub(crate) async fn local_report(socket: &Path, request: ListRequest) -> Value {
+    let rows = timeout(HOST_TIMEOUT, list(socket, request))
+        .await
+        .unwrap_or_else(|_| Err(TIMED_OUT.into()));
+    report("local", None, rows)
+}
+
+/// Apply daemon filters before dropping private fields from fleet summaries.
+pub(crate) async fn collect_matching(
+    registry: &Registry,
+    local_socket: &Path,
+    request: ListRequest,
+) -> Result<Value> {
     let hosts = registrations(registry).await?;
     let remotes = stream::iter(hosts)
-        .map(|host| async move {
-            let rows = timeout(HOST_TIMEOUT, remote(registry, &host))
-                .await
-                .unwrap_or_else(|_| Err(TIMED_OUT.into()));
-            (host, rows)
+        .map(|host| {
+            let query = request.clone();
+            async move {
+                let rows = timeout(HOST_TIMEOUT, remote(registry, &host, query))
+                    .await
+                    .unwrap_or_else(|_| Err(TIMED_OUT.into()));
+                (host, rows)
+            }
         })
         .buffer_unordered(FANOUT)
         .collect::<Vec<_>>();
-    let (local, mut results) = tokio::join!(timeout(HOST_TIMEOUT, list(local_socket)), remotes);
-    let mut reports = vec![report(
-        "local",
-        None,
-        local.unwrap_or_else(|_| Err(TIMED_OUT.into())),
-    )];
+    let (local, mut results) = tokio::join!(local_report(local_socket, request.clone()), remotes);
+    let mut reports = vec![local];
     if !results.is_empty() {
         let current = registrations(registry).await.unwrap_or_default();
         results.sort_unstable_by(|(a, _), (b, _)| a.name.cmp(&b.name));

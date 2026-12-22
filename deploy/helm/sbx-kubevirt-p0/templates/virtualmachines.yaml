@@ -1,0 +1,84 @@
+{{- if not (kindIs "bool" .Values.enabled) -}}
+  {{- fail "enabled must be a boolean" -}}
+{{- end -}}
+{{- if .Values.enabled -}}
+{{- include "sbx.p0.validate" . -}}
+{{- $lab := .Values.lab -}}
+{{- range $slot := list "a" "b" }}
+{{- $peer := index $lab $slot }}
+{{- $attachment := dict "namespace" $.Release.Namespace "name" $peer.network "interface" "sbx0" }}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: {{ printf "%s-%s" $.Release.Name $slot | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+  annotations:
+    sbx.shebash.io/preflight-digest: {{ $lab.evidenceDigest | quote }}
+    sbx.shebash.io/gateway-peer: {{ printf "%s/%s" $lab.gatewayNamespace $peer.gateway | quote }}
+    sbx.shebash.io/gateway-networks: {{ list $attachment | mustToJson | quote }}
+spec:
+  runStrategy: Halted
+  template:
+    spec:
+      architecture: {{ $lab.architecture | quote }}
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: {{ $lab.architecture | quote }}
+        shebash.io.node-restriction.kubernetes.io/sbx-p0-kvm: "true"
+      domain:
+        cpu:
+          model: host-passthrough
+          sockets: 1
+          cores: 1
+          threads: 1
+        resources:
+          requests:
+            cpu: "1"
+            memory: 1Gi
+          limits:
+            cpu: "1"
+            memory: 1Gi
+        {{- if eq $lab.architecture "arm64" }}
+        machine:
+          type: virt
+        firmware:
+          bootloader:
+            efi:
+              secureBoot: false
+              persistent: false
+        {{- else }}
+        machine:
+          type: q35
+        firmware:
+          bootloader:
+            bios: {}
+        {{- end }}
+        devices:
+          autoattachPodInterface: false
+          autoattachVSOCK: false
+          autoattachGraphicsDevice: false
+          autoattachInputDevice: false
+          autoattachSerialConsole: false
+          autoattachMemBalloon: false
+          disableHotplug: true
+          disks:
+            - name: root
+              disk:
+                bus: virtio
+          interfaces:
+            - name: private
+              model: virtio
+              bridge: {}
+      networks:
+        - name: private
+          multus:
+            default: false
+            networkName: {{ $peer.network | quote }}
+      volumes:
+        - name: root
+          containerDisk:
+            image: {{ $lab.containerDisk | quote }}
+            imagePullPolicy: Always
+{{- end }}
+{{- end }}

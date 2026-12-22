@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, inject, ref } from 'vue'
+import { clusterDirectory } from '../composables/useClusters'
 import { RouterLink } from 'vue-router'
-import { errorMessage, request } from '../api/client'
+import { useFleetInventory } from '../composables/useFleetInventory'
 import { num, unixSeconds } from '../api/proto'
-import { fleetBase, invalidTarget, remote } from '../api/target'
-import { ALL_STATES, type Sandbox } from '../api/types'
+import { invalidTarget, remote } from '../api/target'
 import DataTable from '../components/DataTable.vue'
 import EmptyState from '../components/EmptyState.vue'
 import FilterInput from '../components/FilterInput.vue'
@@ -17,14 +17,6 @@ import { useMe } from '../composables/useMe'
 import { mib } from '../lib/format'
 import NotFoundView from './NotFoundView.vue'
 
-type Machine = Required<Pick<Sandbox, 'id' | 'name' | 'template' | 'policy' | 'cpus' | 'memoryMib' | 'createdAtUnix' | 'state'>>
-interface Host {
-  name: string
-  generation: string | null
-  error: string | null
-  sandboxes: Machine[]
-}
-
 const columns: Column[] = [
   { key: 'name', label: 'Sandbox' },
   { key: 'host', label: 'Host' },
@@ -35,41 +27,10 @@ const columns: Column[] = [
   { key: 'age', label: 'Age', wide: true, align: 'right' },
 ]
 
-function validMachine(s: Machine) {
-  return typeof s?.id === 'string' && /^[a-f0-9]{12}$/.test(s.id)
-    && [s.name, s.template, s.policy, s.memoryMib, s.createdAtUnix].every(v => typeof v === 'string')
-    && Number.isInteger(s.cpus) && s.cpus >= 0 && ALL_STATES.includes(s.state)
-    && /^\d+$/.test(s.memoryMib) && /^-?\d+$/.test(s.createdAtUnix)
-    && Number.isFinite(new Date(Number(s.createdAtUnix) * 1000).getTime())
-}
-
-function parseHosts(data: { hosts: Host[] }) {
-  if (!Array.isArray(data?.hosts) || !data.hosts.length) throw new Error('Invalid fleet response.')
-  const seen = new Set<string>()
-  return data.hosts.map((host, index) => {
-    const { name, generation, error, sandboxes } = host
-    // Only the explicit local entry may generate controller links. fleetBase
-    // validates both the remote alias and its generation before building URLs.
-    const local = name === 'local'
-    if (local !== (index === 0) || local !== (generation === null)
-      || seen.has(name) || (error !== null && (typeof error !== 'string' || !error.trim()))) {
-      throw new Error('Invalid fleet registration.')
-    }
-    seen.add(name)
-    const base = generation === null ? '/' : fleetBase({ name, generation })
-    if (!Array.isArray(sandboxes) || !sandboxes.every(validMachine)) {
-      return { name, base, error: 'Invalid sandbox list.', sandboxes: [] }
-    }
-    return { name, base, error, sandboxes: error ? [] : sandboxes }
-  })
-}
-
 const { me, ready } = useMe()
+const directory = inject(clusterDirectory, null)
 const controller = computed(() => !remote && !invalidTarget && me.value?.mode === 'local')
-const hosts = shallowRef<ReturnType<typeof parseHosts>>([])
-const updated = ref<Date | null>(null)
-const busy = ref(false)
-const failure = ref('')
+const { hosts, updated, busy, failure, refresh } = useFleetInventory(controller)
 const search = ref('')
 const selected = ref('')
 const current = computed(() => hosts.value.find(host => host.base === selected.value))
@@ -89,44 +50,6 @@ function clearFilters() {
   search.value = ''
 }
 
-let active: AbortController | undefined
-async function refresh() {
-  if (!controller.value || active) return
-  const abort = new AbortController()
-  active = abort
-  busy.value = true
-  try {
-    const data = await request<{ hosts: Host[] }>('GET', '/api/v1/fleet/sandboxes', undefined, { signal: abort.signal })
-    if (abort.signal.aborted) return
-    hosts.value = parseHosts(data)
-    updated.value = new Date()
-    failure.value = ''
-  } catch (e) {
-    if (!abort.signal.aborted) failure.value = errorMessage(e)
-  } finally {
-    if (active === abort) {
-      active = undefined
-      busy.value = false
-    }
-  }
-}
-
-watch(controller, (enabled, _, cleanup) => {
-  if (!enabled) return
-  void refresh()
-  const refreshVisible = () => { if (!document.hidden) void refresh() }
-  const timer = window.setInterval(refreshVisible, 30_000)
-  document.addEventListener('visibilitychange', refreshVisible)
-  cleanup(() => {
-    window.clearInterval(timer)
-    document.removeEventListener('visibilitychange', refreshVisible)
-    active?.abort()
-    active = undefined
-    busy.value = false
-    hosts.value = []
-    updated.value = null
-  })
-}, { immediate: true })
 </script>
 
 <template>
@@ -135,10 +58,19 @@ watch(controller, (enabled, _, cleanup) => {
   <section v-else class="fleet" aria-labelledby="fleet-title">
     <PageHeader heading-id="fleet-title" title="Fleet" subtitle="Local and registered hosts · Refreshes every 30 seconds">
       <RouterLink class="btn" to="/hosts"><Icon name="tenants" /> Manage hosts</RouterLink>
-      <button class="btn" :disabled="busy" @click="refresh">
+      <button class="btn" :disabled="busy" @click="refresh()">
         <Icon name="refresh" /> {{ busy ? 'Refreshing…' : 'Refresh' }}
       </button>
     </PageHeader>
+
+    <section v-if="directory?.clusters.value?.length" class="clusters" aria-label="Kubernetes clusters">
+      <h2><Icon name="cluster" /> Kubernetes</h2>
+      <RouterLink v-for="cluster in directory.clusters.value" :key="cluster.name"
+        :to="{ name: 'kubernetes', query: { cluster: cluster.name } }" data-testid="fleet-cluster">
+        {{ cluster.name }} <span class="muted">{{ cluster.role }}</span><Icon name="chevron" :size="14" />
+      </RouterLink>
+    </section>
+    <p v-if="directory?.failure.value" class="notice">Cluster discovery failed. <RouterLink to="/kubernetes">Check Kubernetes</RouterLink></p>
 
     <p v-if="failure" role="alert" class="notice">
       Could not refresh the fleet. {{ failure }} <strong v-if="updated">Showing the last successful inventory.</strong>
@@ -199,6 +131,12 @@ watch(controller, (enabled, _, cleanup) => {
 
 <style scoped>
 .fleet { min-width: 0; font-size: var(--fs-sm) }
+.clusters, .clusters h2, .clusters a { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.clusters { margin-bottom:var(--sp-4) }
+.clusters h2 { margin-right:8px; font-size:var(--fs-md) }
+.clusters a { padding:7px 12px; background:var(--panel); border:1px solid var(--rule); border-radius:var(--radius); text-decoration:none }
+.clusters a:hover { border-color:var(--green) }
+.clusters span { font-weight:400 }
 .summary, .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: var(--sp-4) }
 .summary { padding: 14px 0; border-block: 1px solid var(--rule); color: var(--muted); column-gap: var(--sp-5) }
 .summary strong { color: var(--text); font-size: var(--fs-lg); margin-right: 3px }

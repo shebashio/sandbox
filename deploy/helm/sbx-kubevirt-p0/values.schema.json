@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["enabled", "gates"],
+  "properties": {
+    "enabled": {"type": "boolean"},
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dedicatedHardwareKvm", "admissionEnforced", "launcherIsolatedAndTokenless",
+        "privateSegmentsVerified", "gatewayPeersReserved", "bootImageVerified"
+      ],
+      "properties": {
+        "dedicatedHardwareKvm": {"type": "boolean"},
+        "admissionEnforced": {"type": "boolean"},
+        "launcherIsolatedAndTokenless": {"type": "boolean"},
+        "privateSegmentsVerified": {"type": "boolean"},
+        "gatewayPeersReserved": {"type": "boolean"},
+        "bootImageVerified": {"type": "boolean"}
+      }
+    },
+    "lab": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vmNamespace", "gatewayNamespace", "architecture", "containerDisk", "evidenceDigest", "a", "b"],
+      "properties": {
+        "vmNamespace": {"$ref": "#/definitions/namespace"},
+        "gatewayNamespace": {"$ref": "#/definitions/namespace"},
+        "architecture": {"type": "string", "enum": ["amd64", "arm64"]},
+        "containerDisk": {
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}(/[a-z0-9]+([._-][a-z0-9]+)*)+@sha256:[0-9a-f]{64}$"
+        },
+        "evidenceDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "a": {"$ref": "#/definitions/peer"},
+        "b": {"$ref": "#/definitions/peer"}
+      }
+    }
+  },
+  "if": {"properties": {"enabled": {"const": true}}},
+  "then": {
+    "required": ["lab"],
+    "properties": {"gates": {"additionalProperties": {"const": true}}}
+  },
+  "definitions": {
+    "label": {
+      "type": "string",
+      "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "namespace": {
+      "allOf": [
+        {"$ref": "#/definitions/label"},
+        {"not": {"pattern": "^(default$|kube-)"}}
+      ]
+    },
+    "peer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network", "gateway"],
+      "properties": {
+        "network": {"$ref": "#/definitions/label"},
+        "gateway": {"$ref": "#/definitions/label"}
+      }
+    }
+  }
+}

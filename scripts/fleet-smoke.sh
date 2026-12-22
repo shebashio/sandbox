@@ -22,7 +22,7 @@ name="fleet-smoke-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 id=$(python3 -c 'import hashlib,sys; print(hashlib.sha256((sys.argv[1]+"\nbase").encode()).hexdigest()[:12])' "$workspace")
 home=$(mktemp -d /tmp/sbx-fleet.XXXXXXXX)
 owned=false
-controller() { "$sbx_bin" --home "$home" "$@"; }
+controller() { "$sbx_bin" --local --home "$home" "$@"; }
 remote() { controller --host smoke "$@" </dev/null; }
 inventory() { remote ls --json; }
 
@@ -157,7 +157,7 @@ def run(server):
 for sig in (signal.SIGHUP, signal.SIGTERM):
     signal.signal(sig, interrupt)
 try:
-    server = subprocess.Popen([binary, "--home", home, "web", "--no-open"],
+    server = subprocess.Popen([binary, "--local", "--home", home, "web", "--no-open"],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, start_new_session=True)
     try:

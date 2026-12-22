@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Validate and provision only the enrolled operator's envelope-check address."""
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+os.umask(0o077)
+os.chdir(Path(__file__).resolve().parent)
+owner = json.loads(Path("identities/users.yml").read_text())["users"]["sbxowner"]
+if owner["disabled"] or "sbx-operators" not in owner["groups"]:
+    raise SystemExit("Enroll the owner first")
+address = owner["email"]
+if not re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", address):
+    raise SystemExit("Invalid sender check address")
+with tempfile.NamedTemporaryFile(dir="private", delete=False) as f:
+    f.write(address.encode())
+    os.fchmod(f.fileno(), 0o400)
+os.replace(f.name, "private/smtp-check")

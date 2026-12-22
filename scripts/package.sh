@@ -56,6 +56,10 @@ codesign --verify --strict "${prefix}/bin/sbx" "${prefix}/bin/sbxd" "${prefix}/b
 codesign -d --entitlements - "${prefix}/bin/sbxd" 2>/dev/null | grep -q com.apple.security.virtualization \
   || { echo "sbxd lacks the virtualization entitlement" >&2; exit 1; }
 [[ "$("${prefix}/bin/sbx" --version)" == "sbx ${version}" ]] || { echo "sbx --version does not say ${version}" >&2; exit 1; }
+# Check both command paths without consulting the packager's login or profiles.
+env -u SBX_KUBE_PROFILES "${prefix}/bin/sbx" --local --home "${dist}/test-home" kube clusters --json \
+  | python3 -c 'import json,sys; assert json.load(sys.stdin) == {"clusters": []}'
+"${prefix}/bin/sbx" --local daemon install --print >/dev/null
 
 echo "==> tarball"
 # Without extended attributes or AppleDouble files; owner root in the archive.

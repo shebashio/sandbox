@@ -58,6 +58,61 @@ the shared folder.
 Run `sbx web` and use the signed-in tab it opens. A plain loopback address
 will not sign in a different browser. These controls operate on real VMs.
 
+**Sandboxes** combines local, registered SSH and authorized Kubernetes targets.
+Use **All targets** to filter by location. Check the target label before choosing
+**Start** or **Stop**, especially if two machines share a name. For a new VM
+choose **New sandbox** and then the destination. A retained Kubernetes workspace
+needs **Restore** before **Start**. Use `/workspace` for project files. Disk-mode guests also retain the system volume.
+
+```sh
+sbx ls --all
+sbx --cluster workbench run ubuntu-24.04 --name demo
+sbx --cluster workbench inspect demo
+sbx --cluster workbench exec demo -- id -u
+sbx --cluster workbench stop demo
+sbx --cluster workbench start demo
+```
+
+[Sign in with OAuth](../crates/sbx/README.md) to make the cluster the default
+for `sbx ls`, VM management and terminals. Use `sbx --local ls` for the
+daemon after login. Before first login, the daemon remains the default
+and a [local cluster profile](../scripts/native-p1/README.md) can target the lab.
+The [standalone portal](../scripts/native-p2/README.md) only shows its authorized
+cluster. For an agent, choose **Claude**, **Codex** or **Gemini** when creating the
+sandbox. Select its name to open **Overview**. In **Terminal**, choose **Attach agent**
+or **Shell**. Switching between **Logs**, **Activity** and **Network** keeps an
+open terminal connected to that sandbox. **Network** shows destinations,
+verdicts and matching rules. Open a row for the reason, TLS name and traffic
+totals. Older gateways did not record destinations. Those rows remain marked
+unavailable. The next start or resume loads the updated gateway.
+The unprivileged terminal
+opens in the encrypted workspace. The agent gateway allows HTTPS to the selected
+provider's reviewed names by default. Base starts offline. Operators can
+allow or block individual HTTPS hosts in **Network**. Legacy running guests
+stay offline until a cold restart. Use
+the vendor's supported sign-in flow. SBX does not copy credentials from the
+host. Treat the encrypted workspace and checkpoints as sensitive after login.
+
+```sh
+sbx --cluster workbench run claude --name review
+sbx --cluster workbench shell review
+# Exit the terminal before saving.
+sbx --cluster workbench save review
+sbx --cluster workbench resume review
+```
+
+Interactive `run` opens the selected agent with vendor approval prompts intact.
+For unattended creation use `sbx kube --cluster workbench create review --template claude --wait`.
+Close all terminals first. Disconnecting ends the shell and its children.
+**Save** in disk mode hibernates the guest to encrypted storage and releases
+its compute slot. **Resume** or **Start** requires a free slot. The workbench
+pair can restore onto the other KVM node after verifying and transferring both
+closed encrypted disks. Both nodes must be healthy for that handoff. Processes recover with the original guest boot identity. Network
+connections must reconnect through a newly authenticated gateway. **Stop**
+followed by **Start** performs a cold boot. A legacy RAM guest continues to
+use pause until its next cold start. Copy files outside `/workspace` into it
+before stopping a legacy VM.
+
 Press **⌘K** on macOS or **Ctrl+K** elsewhere, or click **Commands**. Search
 by page, action and sandbox name. Use the arrows and Enter to select a
 result or Escape to close. The palette asks for confirmation before starting
@@ -262,9 +317,36 @@ enable network access for this sandbox alone.
 
 Open a sandbox and select **Network** to see its recent and live DNS
 lookups and connections. Filter by destination, rule or verdict. Select a
-row for details. **Allow host** and **Block host** in this tab apply only
-to this sandbox, even when it shares a policy with others. The sidebar's
-**Network** page shows all sandboxes.
+row for details. The sidebar's **Network** page shows all sandboxes on the
+selected host or cluster. On daemon hosts, **Allow host** and **Block host**
+in the sandbox tab apply only to this sandbox, even when it shares a policy
+with others. On Kubernetes, operators can use the same buttons in either
+view. The confirmation shows the cluster, sandbox and exact HTTPS host.
+Each choice replaces that sandbox's previous override for the host.
+Try the request again to see the new verdict. Existing connections may
+remain open. Viewers, redacted rows and destinations outside the public
+HTTPS boundary have no edit action.
+
+To review a Kubernetes sandbox without waiting for traffic, open its
+**Network** tab and expand **Network rules**. **Add rule** accepts an exact
+public hostname. **Edit** changes the host, decision or both in one request.
+**Remove** returns a host to the default policy. **Block host** on an inherited
+allow creates a sandbox override. Choose **Restore default** to remove it.
+Other sandboxes using the same template keep their own rules.
+
+```sh
+sbx --cluster workbench policy ls review
+sbx --cluster workbench policy allow network --sandbox review registry.npmjs.org
+sbx --cluster workbench policy ls review --json
+# Use the override ID from the list to change the host and decision together.
+sbx --cluster workbench policy deny network --sandbox review example.com --replace-id "$RULE_ID"
+sbx --cluster workbench policy rm network --sandbox review --resource example.com
+```
+
+You can also remove an override with `--id` and its current full ID.
+List rules again after an edit because changing the host or decision changes
+the ID. The cluster CLI works with both a signed-in session and a local
+cluster profile.
 
 To bring another machine into the same portal, choose **Hosts → Add host**
 and enter its SSH address, port and user. Verify the host key using a trusted

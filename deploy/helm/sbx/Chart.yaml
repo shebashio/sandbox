@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sbx
+type: application
+version: 0.1.0
+description: Standalone SBX control service for the dedicated two-node workbench lab
+kubeVersion: ">=1.30.0-0"

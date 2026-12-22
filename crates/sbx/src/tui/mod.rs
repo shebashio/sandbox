@@ -264,6 +264,7 @@ async fn hand_over(
     let status = async {
         let exe = std::env::current_exe().context("cannot find the sbx executable")?;
         let mut cmd = tokio::process::Command::new(exe);
+        cmd.arg("--local");
         if let Some(h) = home {
             cmd.arg("--home").arg(h);
         }

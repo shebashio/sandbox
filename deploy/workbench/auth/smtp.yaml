@@ -1,0 +1,12 @@
+services:
+  authelia:
+    environment:
+      SBX_MAIL: smtp
+    extra_hosts:
+      - "smtp.mx.cloudflare.net=${SBX_MAIL_GATEWAY:?}"
+    secrets: [smtp, smtp_check]
+secrets:
+  smtp:
+    file: /run/credentials/sbx-auth-credential.service/sbx-smtp
+  smtp_check:
+    file: ./private/smtp-check

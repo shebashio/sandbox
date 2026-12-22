@@ -41,7 +41,7 @@ it('pins duplicate sandbox IDs to distinct hosts and combines search with the ho
   const fetch = vi.fn(async () => inventory())
   const w = await page(fetch)
   expect(fetch).toHaveBeenCalledWith('/api/v1/fleet/sandboxes', expect.objectContaining({ method: 'GET' }))
-  expect(useNavigation().value.map(item => item.to)).toContain('/inventory')
+  expect(useNavigation().value.map(item => item.to)).not.toContain('/inventory')
   expect(w.get('a[aria-label="worker on local"]').attributes('href')).toBe('/sandboxes/' + sandbox.id)
   expect(w.get('a[aria-label="worker on lab"]').attributes('href')).toBe(base + 'sandboxes/' + sandbox.id)
   expect(w.get('[role=status]').text()).toContain('west')

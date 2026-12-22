@@ -15,6 +15,7 @@ pub mod bulk;
 mod creations;
 pub mod error;
 pub mod history;
+pub mod kubernetes;
 mod rpc;
 pub mod security;
 mod streams;
@@ -163,6 +164,16 @@ impl Server {
         router(self.state.clone(), self.extra.clone(), self.fleet.clone())
     }
 
+    /// Only identity, Kubernetes, probes and embedded assets. The caller
+    /// must authenticate the TLS peer before handing this router any HTTP.
+    /// Fleet, session, daemon and extra routes are deliberately absent.
+    pub fn standalone_router(&self) -> Router {
+        let api = cluster_api::<true>()
+            .route("/api/v1/stream/network", get(streams::network::<true>))
+            .layer(Extension(self.state.clone()));
+        guarded(self.state.clone(), api, Router::new())
+    }
+
     /// Serves on `listener` until `signal` completes, then ends every
     /// stream and terminal and waits for requests in flight.
     pub async fn serve(
@@ -182,13 +193,32 @@ impl Server {
         listener: TcpListener,
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let stop = self.stop;
-        axum::serve(listener, app)
+        let stop = self.stop.clone();
+        let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 signal.await;
                 let _ = stop.send(true);
             })
-            .await
+            .await;
+        self.shutdown().await;
+        result
+    }
+
+    /// Upgraded connections outlive the HTTP task. Signal them and give
+    /// their handlers a bounded opportunity to reap children before exit.
+    pub async fn shutdown(&self) {
+        let _ = self.stop.send(true);
+        let count = self
+            .state
+            .max_terminals
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if let Ok(count) = u32::try_from(count) {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                self.state.terminals.acquire_many(count),
+            )
+            .await;
+        }
     }
 }
 
@@ -212,7 +242,7 @@ fn sandbox_routes() -> Router<Arc<AppState>> {
         .route("/stream/stats", get(streams::stats))
         .route("/stream/history", get(streams::history))
         .route("/stream/activity", get(streams::activity))
-        .route("/stream/network", get(streams::network))
+        .route("/stream/network", get(streams::network::<false>))
         .route("/stream/logs/{sandbox}", get(streams::logs))
         .route("/terminal/{sandbox}", get(terminal::open))
 }
@@ -235,9 +265,29 @@ async fn select_host(
     Ok(next.run(req).await)
 }
 
+fn cluster_api<const STANDALONE: bool>() -> Router<Arc<AppState>> {
+    let mut api = Router::new();
+    for method in ["Get", "AddRules", "RemoveRules"] {
+        api = api.route(
+            &format!("/api/v1/rpc/Policies/{method}"),
+            post(kubernetes::rules::handle::<STANDALONE>).layer(Extension(method)),
+        );
+    }
+    api.route("/api/v1/me", get(me::<STANDALONE>))
+        .route(
+            "/api/v1/rpc/Policies/Log",
+            post(kubernetes::network::log::<STANDALONE>),
+        )
+        .route("/api/v1/kubernetes", get(kubernetes::index))
+        .route("/api/v1/kubernetes/{cluster}", post(kubernetes::post))
+        .route(
+            "/api/v1/kubernetes/{cluster}/terminal/{id}",
+            get(kubernetes::open),
+        )
+}
+
 fn router(state: Arc<AppState>, extra: Router, fleet: Option<Arc<dyn Fleet>>) -> Router {
-    let mut api = Router::new()
-        .route("/api/v1/me", get(me))
+    let mut api = cluster_api::<false>()
         .route("/api/v1/methods", get(|| async { Json(catalog()) }))
         .nest("/api/v1", sandbox_routes().layer(Extension(state.clone())));
     if let Some(fleet) = fleet
@@ -251,13 +301,19 @@ fn router(state: Arc<AppState>, extra: Router, fleet: Option<Arc<dyn Fleet>>) ->
             )),
         );
     }
+    let session = Router::new()
+        .route("/api/v1/session", post(session))
+        .with_state(state.clone());
+    guarded(state, api, session.merge(extra))
+}
+
+fn guarded(state: Arc<AppState>, api: Router<Arc<AppState>>, extra: Router) -> Router {
     let api = api.route_layer(middleware::from_fn_with_state(
         state.clone(),
         require_principal,
     ));
     let guard = state.guard.clone();
     Router::new()
-        .route("/api/v1/session", post(session))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
         .merge(api)
@@ -324,6 +380,8 @@ async fn session(State(app): State<Arc<AppState>>, Json(r): Json<SessionRequest>
 #[derive(Serialize)]
 struct Me<'a> {
     mode: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    standalone: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     email: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -335,12 +393,13 @@ struct Me<'a> {
 }
 
 /// `GET /api/v1/me`: who the app is talking to, and how it is served.
-async fn me(
+async fn me<const STANDALONE: bool>(
     State(app): State<Arc<AppState>>,
     axum::Extension(p): axum::Extension<Principal>,
 ) -> Response {
     Json(Me {
         mode: app.backend.mode().as_str(),
+        standalone: STANDALONE,
         email: p.email.as_deref(),
         tenant: p.tenant.as_deref(),
         admin: p.admin,

@@ -76,6 +76,10 @@ SBX_WEB_REQUIRE_UI=1 cargo build --release --locked -p sbx -p sbxd -p sbx-api
 bins=("${target_dir}/release/sbx" "${target_dir}/release/sbxd" "${target_dir}/release/git-remote-sbx")
 api="${target_dir}/release/sbx-api"
 [[ "$("${bins[0]}" --version)" == "sbx ${version}" ]] || { echo "sbx --version does not say ${version}" >&2; exit 1; }
+# Check both command paths without consulting the packager's login or profiles.
+env -u SBX_KUBE_PROFILES "${bins[0]}" --local --home "${dist}/test-home" kube clusters --json \
+  | python3 -c 'import json,sys; assert json.load(sys.stdin) == {"clusters": []}'
+"${bins[0]}" --local daemon install --print >/dev/null
 [[ "$("${api}" --version)" == "sbx-api ${version}" ]] || { echo "sbx-api --version does not say ${version}" >&2; exit 1; }
 
 echo "==> checking glibc symbol versions (<= ${max_glibc})"

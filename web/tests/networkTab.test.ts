@@ -98,4 +98,13 @@ it('keeps the global network page and sandbox picker available', async () => {
   await w.get('select').setValue(beta.id)
   expect(w.get('tbody').text()).toContain('beta.test')
   expect(w.get('tbody').text()).not.toContain('alpha.test')
+  await w.get('tbody button').trigger('click')
+  const { pending, answer } = useConfirmState()
+  expect(pending.value?.message).toContain('into policy shared')
+  answer(true)
+  await flushPromises()
+  expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/v1/rpc/Policies/AddRules', expect.anything())
+  expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0]![1]?.body))).toEqual({
+    policy: 'shared', decision: 'DECISION_ALLOW', resources: ['beta.test'],
+  })
 })

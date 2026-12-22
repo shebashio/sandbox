@@ -3,7 +3,7 @@ import { remote } from '../api/target'
 import { computed } from 'vue'
 import { useMe } from '../composables/useMe'
 
-const { mode } = useMe()
+const { mode, standalone } = useMe()
 const hosted = computed(() => mode.value === 'hosted')
 const reload = () => window.location.reload()
 </script>
@@ -18,7 +18,8 @@ const reload = () => window.location.reload()
         You are not signed in, or your account has not been provisioned for Sandbox yet. Sign in again, or ask an
         administrator to give you access.
       </p>
-      <button type="button" class="btn btn-primary" @click="reload">Try again</button>
+      <a v-if="standalone" class="btn btn-primary" href="/">Sign in again</a>
+      <button v-else type="button" class="btn btn-primary" @click="reload">Try again</button>
     </template>
     <template v-else>
       <h1 id="ended-title">Session ended</h1>

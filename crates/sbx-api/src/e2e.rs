@@ -116,6 +116,16 @@ struct H {
 }
 
 async fn harness() -> H {
+    let mut h = hosted_router();
+    for n in [1, 2] {
+        h.sbxds
+            .push(tenant_sbxd(h._dir.path(), &h.runtime, n).await);
+    }
+    h
+}
+
+// Kubernetes routes must work without any tenant daemon or listening socket.
+fn hosted_router() -> H {
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("run");
     let store = Arc::new(Store::memory().unwrap());
@@ -129,11 +139,6 @@ async fn harness() -> H {
     let me = nix::unistd::geteuid().as_raw();
     store.add(1, "pat@example.com", me, quota, 0).unwrap();
     store.add(2, "sam@example.com", me, quota, 0).unwrap();
-    let sbxds = vec![
-        tenant_sbxd(dir.path(), &runtime, 1).await,
-        tenant_sbxd(dir.path(), &runtime, 2).await,
-    ];
-
     let signer = Signer::new("k1");
     let keys = MemKeys::new(signer.jwks.clone());
     let access = Arc::new(CfAccess::new(
@@ -166,7 +171,7 @@ async fn harness() -> H {
         store,
         tenants,
         meter,
-        sbxds,
+        sbxds: Vec::new(),
         _dir: dir,
     }
 }
@@ -430,6 +435,129 @@ async fn sign_in_and_provisioning() {
 }
 
 #[tokio::test]
+async fn kubernetes_requires_an_active_hosted_tenant() {
+    const INDEX: &str = "/api/v1/kubernetes";
+    const CLUSTER: &str = "/api/v1/kubernetes/workbench";
+    const GET: &str = "/api/v1/rpc/Policies/Get?cluster=workbench";
+    const ADD: &str = "/api/v1/rpc/Policies/AddRules?cluster=workbench";
+    const EDIT: &str = "/api/v1/rpc/Policies/AddRules?cluster=workbench&replaceId=abcdef0123456789abcdef0123456789";
+    const REMOVE: &str = "/api/v1/rpc/Policies/RemoveRules?cluster=workbench";
+    let sandbox = json!({"sandbox":"0123456789abcdef0123456789abcdef"});
+    let removal = json!({"sandbox":"0123456789abcdef0123456789abcdef","resource":"example.com"});
+    let rule = json!({
+        "sandbox":"0123456789abcdef0123456789abcdef",
+        "decision":"DECISION_DENY", "resources":["example.com"]
+    });
+    let h = hosted_router();
+    let invalid = json!({"action": "list", "tenant": "t2"});
+
+    // Only exercise discovery and a dispatchable POST when profiles are
+    // disabled. Never use an operator's SSH configuration in this test.
+    if std::env::var_os("SBX_KUBE_PROFILES").is_none() {
+        assert_eq!(
+            h.call(Some(PAT), "GET", INDEX, Value::Null).await,
+            (StatusCode::OK, json!({"clusters": []}))
+        );
+        let (s, e) = h
+            .call(Some(PAT), "POST", CLUSTER, json!({"action": "list"}))
+            .await;
+        assert_eq!(
+            (s, e["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("NOT_FOUND"))
+        );
+        for (path, body) in [
+            (GET, &sandbox),
+            (ADD, &rule),
+            (EDIT, &rule),
+            (REMOVE, &removal),
+        ] {
+            let (s, e) = h.call(Some(PAT), "POST", path, body.clone()).await;
+            assert_eq!(
+                (s, e["message"].as_str()),
+                (StatusCode::NOT_FOUND, Some("Unknown Kubernetes cluster"))
+            );
+        }
+    }
+    let (s, e) = h.call(Some(PAT), "POST", CLUSTER, invalid.clone()).await;
+    assert_eq!(
+        (s, e["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("INVALID_ARGUMENT"))
+    );
+
+    // The same signed-in tenant loses access before body validation.
+    h.store
+        .set_state(1, crate::store::TenantState::Suspended)
+        .unwrap();
+    for (who, status, code) in [
+        (None, StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+        (
+            Some("nobody@example.com"),
+            StatusCode::FORBIDDEN,
+            "NOT_PROVISIONED",
+        ),
+        // Access admits the administrator, but it has no tenant mapping.
+        (Some(ADMIN), StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
+        (Some(PAT), StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
+    ] {
+        for (method, path, body) in [
+            ("GET", INDEX, Value::Null),
+            (
+                "GET",
+                "/api/v1/kubernetes/workbench/terminal/0123456789abcdef0123456789abcdef",
+                Value::Null,
+            ),
+            ("POST", CLUSTER, invalid.clone()),
+            ("POST", GET, sandbox.clone()),
+            ("POST", ADD, rule.clone()),
+            ("POST", EDIT, rule.clone()),
+            ("POST", REMOVE, removal.clone()),
+        ] {
+            let (s, e) = h.call(who, method, path, body).await;
+            assert_eq!(
+                (s, e["code"].as_str()),
+                (status, Some(code)),
+                "{who:?} {method} {path}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an explicit t1-only lab profile and a running disposable guest"]
+async fn kubernetes_live_lab() {
+    const CLUSTER: &str = "/api/v1/kubernetes/workbench";
+    let id = std::env::var("SBX_KUBE_LIVE_ID").expect("set the disposable guest ID");
+    let name = std::env::var("SBX_KUBE_LIVE_NAME").expect("set the disposable guest name");
+    let h = hosted_router();
+    let list = json!({"action":"list"});
+    let (status, inventory) = h.call(Some(PAT), "POST", CLUSTER, list).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        inventory["sandboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == id && s["state"] == "running" && s["name"] == name)
+    );
+    let command = json!({"action":"exec","id":id,"argv":["id","-u"]});
+    assert_eq!(
+        h.call(Some(SAM), "POST", CLUSTER, command.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, reply) = h.call(Some(PAT), "POST", CLUSTER, command.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["exitCode"], 0);
+    assert_eq!(reply["output"], "2001\n");
+    h.store
+        .set_state(1, crate::store::TenantState::Suspended)
+        .unwrap();
+    assert_eq!(
+        h.call(Some(PAT), "POST", CLUSTER, command).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn admins_change_quotas_and_suspend() {
     let h = harness().await;
     let (s, _) = h
@@ -630,4 +758,44 @@ async fn live_views_are_capped_per_tenant() {
     assert_eq!(open(PAT).await.unwrap().status(), StatusCode::OK);
     drop(held);
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn kubernetes_upgrade_shares_the_tenant_terminal_limit() {
+    use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+    use sbx_web::{Backend, Principal};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    let h = hosted_router();
+    let pat = Principal {
+        id: PAT.to_owned(),
+        email: Some(PAT.to_owned()),
+        tenant: Some("t1".into()),
+        admin: false,
+        suspended: false,
+    };
+    let _held: Vec<_> = (0..crate::backend::TERMINALS_PER_TENANT)
+        .map(|_| h.tenants.terminal_permit(&pat).unwrap())
+        .collect();
+    let (a, mut b) = duplex(16384);
+    let task = tokio::spawn(
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(a), TowerToHyperService::new(h.router.clone()))
+            .with_upgrades(),
+    );
+    const WS_NONCE: &str = "dGhlIHNhbXBsZSBub25jZQ=="; // RFC 6455 handshake example
+    let request = format!(
+        "GET /api/v1/kubernetes/workbench/terminal/0123456789abcdef0123456789abcdef HTTP/1.1\r\n\
+         Host: {HOST}\r\nOrigin: https://{HOST}\r\n{HEADER}: {}\r\n\
+         Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {WS_NONCE}\r\n\r\n",
+        h.signer.token(PAT)
+    );
+    b.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    b.read_to_string(&mut reply).await.unwrap();
+    task.await.unwrap().unwrap();
+    assert!(reply.starts_with("HTTP/1.1 429 "));
+    assert!(reply.contains("terminals are open"));
 }

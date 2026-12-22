@@ -43,7 +43,8 @@ const ready = computed(() => me.value !== null || error.value !== null)
 /** Hosted, signed in, and no tenant of one's own (an admin): only the admin API answers. */
 const noTenant = computed(() => me.value?.mode === 'hosted' && !me.value.tenant)
 /** `/me` has answered and tenant calls (sandboxes, policies, secrets) can be made. */
-const tenantReady = computed(() => ready.value && !noTenant.value)
+const standalone = computed(() => me.value?.standalone === true)
+const tenantReady = computed(() => !!me.value?.mode && !noTenant.value && !standalone.value)
 
 /** Who is signed in, and whether this is local `sbx web` or hosted `sbx-api`. Loaded once. */
 export function useMe() {
@@ -55,6 +56,7 @@ export function useMe() {
     mode,
     hosted: computed(() => mode.value === 'hosted'),
     ready,
+    standalone,
     noTenant,
     tenantReady,
     admin: computed(() => me.value?.admin === true),

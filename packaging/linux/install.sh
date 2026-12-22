@@ -123,5 +123,5 @@ esac
 
 echo "Next steps:"
 echo "  systemctl --user enable --now sbxd"
-echo "  sbx doctor"
+echo "  sbx --local doctor"
 echo "On a headless host, keep sbxd running after you log out: loginctl enable-linger ${user}"

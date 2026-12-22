@@ -57,7 +57,7 @@ pid=$!
 for _ in $(seq 50); do [[ -S "${SBX_HOME}/sbxd.sock" ]] && break; sleep 0.1; done
 [[ -S "${SBX_HOME}/sbxd.sock" ]] || fail "sbxd did not start"
 
-sbx() { "${bin}/sbx" "$@"; }
+sbx() { "${bin}/sbx" --local "$@"; }
 sbx policy init balanced >/dev/null || fail "policy init"
 
 # Exercise ordinary global installs without the bootstrap flags. A successful

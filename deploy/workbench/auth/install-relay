@@ -1,0 +1,41 @@
+#!/bin/bash
+# One-time bootstrap. Never copy a client or server private key from Kubernetes.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+[[ $(hostname -s) == workbench && $PWD == "$HOME/sbx-auth" ]]
+: "${P0_UID:?Set the verified workbench lab kube-system UID}"
+[[ $P0_UID =~ ^[0-9a-f-]{36}$ ]]
+unit=$HOME/.config/systemd/user/sbx-cluster-relay.service
+[[ ! -e $unit && ! -e relay && ! -e relay.env ]]
+src=$HOME/sbx-native-p0
+control() {
+    ssh -F /dev/null -i "$src/client" -p 52801 -o HostKeyAlgorithms=ssh-ed25519 \
+        -o UserKnownHostsFile="$src/known" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+        -o BatchMode=yes -o ConnectTimeout=8 ubuntu@127.0.0.1 "sudo bash -se -- $P0_UID"
+}
+pins=$(control <<'REMOTE'
+set -euo pipefail
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+[[ $(hostname -s) == sbx-p0-1 ]]
+[[ $(k3s kubectl get ns kube-system -o jsonpath='{.metadata.uid}') == "$1" ]]
+[[ $(k3s kubectl get ns sbx-control -o jsonpath='{.metadata.uid}') == "$(cat /opt/sbx-p2/namespace.uid)" ]]
+k3s kubectl -n sbx-control get svc sbx -o jsonpath='{.spec.clusterIP}{"\n"}'
+openssl x509 -in /run/sbx-p2/ca.pem
+REMOTE
+)
+address=$(head -1 <<<"$pins")
+[[ $address =~ ^10\.43\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+mkdir -m700 relay
+tail -n +2 <<<"$pins" | openssl x509 -out relay/ca.pem
+printf 'SBX_CLUSTER_IP=%s\n' "$address" >relay.env
+mkdir -p "$(dirname "$unit")"
+install -m600 sbx-cluster-relay.service "$unit"
+systemctl --user daemon-reload
+systemctl --user enable --now sbx-cluster-relay.service
+for _ in {1..12}; do
+    if [[ -S relay/cluster.sock ]]; then exit 0; fi
+    sleep 1
+done
+echo "Private socket unavailable. Check the user service." >&2
+exit 1

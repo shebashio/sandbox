@@ -11,7 +11,12 @@ export function target(e: LogEntry): string {
   return e.sni ? e.sni : (e.host ?? '')
 }
 
+export function displayHost(e: LogEntry): string {
+  return e.host || (e.reason === 'Destination redacted' ? e.reason : 'Destination unavailable (legacy gateway)')
+}
+
 export function destination(e: LogEntry): string {
+  if (!e.host) return displayHost(e)
   const t = target(e)
   return e.port ? `${t}:${e.port}` : `${t} (dns)`
 }
@@ -54,6 +59,24 @@ export function mergeEntries(rows: Map<string, LogEntry>, entries: readonly LogE
 
 const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/
 const LABEL = /^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$/
+
+const PUBLIC_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+const RESERVED_SUFFIX = /\.(?:localhost|local|internal|lan|home|corp|private|svc|cluster|arpa|onion|alt|invalid|test|example)$/
+
+/**
+ * A denied DNS lookup can be the only record before an HTTPS connection.
+ * Use the exact displayed DNS name. Never broaden or normalize guest input.
+ * The controller must also verify the addresses behind that name.
+ */
+export function clusterRuleTarget(e: LogEntry): string | null {
+  if (!e.host || (e.port !== undefined && e.port !== 0 && e.port !== 443)) return null
+  const name = target(e)
+  if (typeof name !== 'string' || name.length > 128 || RESERVED_SUFFIX.test(name)) return null
+  const labels = name.split('.')
+  if (labels.length < 2 || !labels.every(label => PUBLIC_LABEL.test(label))) return null
+  if (labels.includes('metadata') || /^(?:[0-9]+|0x[0-9a-f]+)$/.test(labels.at(-1)!)) return null
+  return name
+}
 
 function ipv6(s: string): string | null {
   // URL's parser validates and canonicalises IPv6 literals.
